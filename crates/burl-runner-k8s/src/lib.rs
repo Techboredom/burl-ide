@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use burl_core::{
     BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
-    RunningProcess, WorkspaceHandle,
+    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use futures_util::{AsyncBufReadExt, StreamExt};
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, EnvFromSource, EnvVar, PersistentVolumeClaimVolumeSource, Pod,
-    PodSecurityContext, PodSpec, ResourceRequirements, SeccompProfile, SecretEnvSource, Volume,
-    VolumeMount,
+    Capabilities, Container, EmptyDirVolumeSource, EnvFromSource, EnvVar,
+    PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, ResourceRequirements,
+    SeccompProfile, SecretEnvSource, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -90,10 +90,23 @@ pub fn pod_name_for_job(job_id: Uuid) -> String {
 
 fn is_remote_git_url(repo: &str) -> bool {
     let trimmed = repo.trim();
-    trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("ssh://")
-        || trimmed.starts_with("git@")
+    !trimmed.starts_with('-')
+        && (trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("ssh://")
+            || trimmed.starts_with("git@"))
+}
+
+fn hardened_container_security_context() -> SecurityContext {
+    SecurityContext {
+        allow_privilege_escalation: Some(false),
+        run_as_non_root: Some(true),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".to_string()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// Pure Pod builder so cluster Pod specs can be unit-tested deterministically offline.
@@ -116,6 +129,7 @@ pub fn build_pod_spec(
     let mut env_vars: Vec<EnvVar> = launch
         .env
         .iter()
+        .filter(|(k, _)| !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()))
         .map(|(k, v)| EnvVar {
             name: k.clone(),
             value: Some(v.clone()),
@@ -169,19 +183,31 @@ pub fn build_pod_spec(
         },
     };
 
+    let container_sec_ctx = hardened_container_security_context();
+
     // If the job references a remote git URL, inject a git-clone initContainer.
     let mut init_containers = Vec::new();
     if let Some(repo_root) = &handle.repo_root {
         let repo_str = repo_root.to_string_lossy().to_string();
         if is_remote_git_url(&repo_str) {
             let mut clone_script = String::from("set -euo pipefail; ");
+            let mut init_env = vec![EnvVar {
+                name: "BURL_GIT_REPO".to_string(),
+                value: Some(repo_str),
+                ..Default::default()
+            }];
             if let Some(branch) = handle.branch.as_deref() {
+                init_env.push(EnvVar {
+                    name: "BURL_GIT_BRANCH".to_string(),
+                    value: Some(branch.to_string()),
+                    ..Default::default()
+                });
                 clone_script.push_str(&format!(
-                    "git clone --depth 1 \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH} && cd {WORKSPACE_MOUNT_PATH} && git checkout -B \"{branch}\""
+                    "git clone --depth 1 -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH} && cd {WORKSPACE_MOUNT_PATH} && git checkout -B \"$BURL_GIT_BRANCH\""
                 ));
             } else {
                 clone_script.push_str(&format!(
-                    "git clone --depth 1 \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}"
+                    "git clone --depth 1 -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}"
                 ));
             }
 
@@ -189,17 +215,10 @@ pub fn build_pod_spec(
                 name: "git-clone".to_string(),
                 image: Some(config.git_clone_image.clone()),
                 image_pull_policy: Some(config.image_pull_policy.clone()),
-                command: Some(vec![
-                    "/bin/sh".to_string(),
-                    "-c".to_string(),
-                    clone_script,
-                ]),
-                env: Some(vec![EnvVar {
-                    name: "BURL_GIT_REPO".to_string(),
-                    value: Some(repo_str),
-                    ..Default::default()
-                }]),
+                command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), clone_script]),
+                env: Some(init_env),
                 env_from: env_from.clone(),
+                security_context: Some(container_sec_ctx.clone()),
                 volume_mounts: Some(vec![volume_mount.clone()]),
                 ..Default::default()
             });
@@ -219,6 +238,7 @@ pub fn build_pod_spec(
         working_dir: Some(WORKSPACE_MOUNT_PATH.to_string()),
         env: Some(env_vars),
         env_from,
+        security_context: Some(container_sec_ctx),
         resources: Some(ResourceRequirements {
             requests: Some(requests),
             limits: Some(limits),
@@ -238,7 +258,12 @@ pub fn build_pod_spec(
         spec: Some(PodSpec {
             restart_policy: Some("Never".to_string()),
             service_account_name: config.service_account.clone(),
+            automount_service_account_token: Some(config.service_account.is_some()),
             security_context: Some(PodSecurityContext {
+                run_as_non_root: Some(true),
+                run_as_user: Some(10001),
+                run_as_group: Some(10001),
+                fs_group: Some(10001),
                 seccomp_profile: Some(SeccompProfile {
                     type_: "RuntimeDefault".to_string(),
                     ..Default::default()
@@ -261,9 +286,15 @@ pub fn build_pod_spec(
 #[async_trait]
 impl JobRunner for K8sPodRunner {
     async fn provision(&self, spec: &RunSpec) -> Result<WorkspaceHandle> {
+        let repo_display = spec.repo_path.display().to_string();
+        if repo_display.trim().starts_with('-') {
+            return Err(BurlError::InvalidRequest(
+                "repository URL or path cannot start with '-'".to_string(),
+            ));
+        }
+
         let short = &spec.job_id.simple().to_string()[..8];
         let branch = format!("burl/{short}");
-        let repo_display = spec.repo_path.display().to_string();
         let note = if is_remote_git_url(&repo_display) {
             format!(
                 "Kubernetes Pod workspace in namespace '{}' (init-container cloning {repo_display} onto {branch})",
@@ -459,7 +490,10 @@ async fn monitor_pod_lifecycle(
         if let Some(status) = &pod.status {
             if let Some(statuses) = &status.container_statuses {
                 if let Some(agent_st) = statuses.iter().find(|s| s.name == "agent") {
-                    if let Some(term) = agent_st.state.as_ref().and_then(|st| st.terminated.as_ref())
+                    if let Some(term) = agent_st
+                        .state
+                        .as_ref()
+                        .and_then(|st| st.terminated.as_ref())
                     {
                         return Ok(Some(term.exit_code));
                     }
@@ -508,6 +542,7 @@ mod tests {
         };
         let mut env = HashMap::new();
         env.insert("BURL_JOB_ID".to_string(), job_id.to_string());
+        env.insert("BURL_TOKEN".to_string(), "should-be-stripped".to_string());
         let launch = LaunchSpec {
             program: "claude".to_string(),
             args: vec!["-p".to_string(), "Fix tests".to_string()],
@@ -523,7 +558,10 @@ mod tests {
         );
 
         let labels = pod.metadata.labels.as_ref().unwrap();
-        assert_eq!(labels.get(MANAGED_BY_LABEL).map(String::as_str), Some("burl"));
+        assert_eq!(
+            labels.get(MANAGED_BY_LABEL).map(String::as_str),
+            Some("burl")
+        );
         assert_eq!(
             labels.get(JOB_ID_LABEL).map(String::as_str),
             Some(job_id.to_string().as_str())
@@ -531,6 +569,7 @@ mod tests {
 
         let spec = pod.spec.as_ref().unwrap();
         assert_eq!(spec.service_account_name.as_deref(), Some("burl-agent-sa"));
+        assert_eq!(spec.automount_service_account_token, Some(true));
         assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
 
         // Verify git-clone init container was created for remote URL
@@ -541,18 +580,27 @@ mod tests {
         // Verify PVC volume + subPath
         let vols = spec.volumes.as_ref().unwrap();
         assert_eq!(
-            vols[0]
-                .persistent_volume_claim
-                .as_ref()
-                .unwrap()
-                .claim_name,
+            vols[0].persistent_volume_claim.as_ref().unwrap().claim_name,
             "burl-workspaces"
         );
 
-        // Verify agent container spec & secretRef
+        // Verify agent container spec, stripped control-plane secrets & securityContext
         let c = &spec.containers[0];
         assert_eq!(c.name, "agent");
         assert_eq!(c.image.as_deref(), Some("ghcr.io/burl-dev/burl-agent:v1"));
+        assert!(c
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|ev| ev.name != "BURL_TOKEN"));
+        assert_eq!(
+            c.security_context
+                .as_ref()
+                .unwrap()
+                .allow_privilege_escalation,
+            Some(false)
+        );
         assert_eq!(
             c.env_from.as_ref().unwrap()[0]
                 .secret_ref
@@ -567,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_pod_spec_with_emptydir_for_local_path() {
+    fn builds_pod_spec_with_emptydir_and_disabled_sa_token_by_default() {
         let job_id = Uuid::new_v4();
         let cfg = K8sRunnerConfig::default();
         let handle = WorkspaceHandle {
@@ -588,6 +636,7 @@ mod tests {
         let pod = build_pod_spec(&cfg, &handle, &launch);
         let spec = pod.spec.as_ref().unwrap();
         assert!(spec.init_containers.is_none());
+        assert_eq!(spec.automount_service_account_token, Some(false));
         assert!(spec.volumes.as_ref().unwrap()[0].empty_dir.is_some());
     }
 }

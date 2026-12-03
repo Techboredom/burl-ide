@@ -1,19 +1,21 @@
 use crate::manager::JobManager;
 use crate::pty::{PtyManager, PtySession};
 use crate::workspace::{self, GitCommitRequest, GitCreatePrRequest, WriteFileRequest};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use burl_core::{
-    ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel, ResumeJobRequest,
-    SteerJobRequest,
+    constant_time_eq, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
+    ResumeJobRequest, SteerJobRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
@@ -25,6 +27,9 @@ pub struct AppState {
     pub pty: Arc<PtyManager>,
     pub auth_token: Option<String>,
     pub trusted_auth_header: Option<String>,
+    pub trusted_proxy_ips: Arc<Vec<IpAddr>>,
+    pub allowed_origins: Arc<Vec<String>>,
+    pub is_loopback_bind: bool,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -61,7 +66,146 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(protected)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            origin_and_host_guard,
+        ))
         .with_state(state)
+}
+
+fn is_websocket_upgrade(req: &Request) -> bool {
+    req.headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let trimmed = authority.trim();
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if trimmed.matches(':').count() > 1 {
+        // Bare IPv6 literal without port brackets (e.g. `::1`)
+        trimmed
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+fn origin_is_allowed(
+    origin: &str,
+    host_header: Option<&str>,
+    allowed_origins: &[String],
+    is_loopback_bind: bool,
+) -> bool {
+    let origin_trimmed = origin.trim().trim_end_matches('/');
+    if origin_trimmed.is_empty() || origin_trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+
+    if allowed_origins.iter().any(|ao| {
+        ao.trim_end_matches('/')
+            .eq_ignore_ascii_case(origin_trimmed)
+    }) {
+        return true;
+    }
+
+    let Some(authority) = origin_trimmed
+        .strip_prefix("http://")
+        .or_else(|| origin_trimmed.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return false;
+    };
+
+    if let Some(host) = host_header.map(str::trim) {
+        if authority.eq_ignore_ascii_case(host) {
+            return true;
+        }
+    }
+
+    // Support local Vite dev proxy (`http://localhost:5173` -> `http://127.0.0.1:3080`)
+    // while blocking all external web origins (`https://evil.example`).
+    if is_loopback_bind && is_loopback_authority(authority) {
+        return true;
+    }
+
+    false
+}
+
+/// Protects local dev mode and authenticated sessions against DNS rebinding,
+/// cross-site WebSocket hijacking (CSWSH), and drive-by cross-origin requests.
+async fn origin_and_host_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+
+    // 1. Prevent DNS rebinding when bound to loopback without an explicit token.
+    if state.is_loopback_bind && state.auth_token.is_none() {
+        let host_ok = host_header.is_some_and(is_loopback_authority);
+        if !host_ok {
+            warn!(host = ?host_header, "blocked potential DNS rebinding request with non-loopback Host header");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden: invalid Host header for loopback listener" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Enforce Origin check whenever an `Origin` header is sent by a browser.
+    if let Some(origin_val) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !origin_is_allowed(
+            origin_val,
+            host_header,
+            &state.allowed_origins,
+            state.is_loopback_bind,
+        ) {
+            warn!(origin = %origin_val, host = ?host_header, "blocked cross-origin API/WebSocket request");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden: cross-origin request rejected" })),
+            )
+                .into_response();
+        }
+    } else {
+        // 3. Even if `Origin` was stripped, reject browser `Sec-Fetch-Site: cross-site` on mutations or WS upgrades.
+        let is_sensitive = is_websocket_upgrade(&req)
+            || matches!(
+                *req.method(),
+                Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+            );
+        if is_sensitive {
+            let is_cross_site = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"));
+            if is_cross_site {
+                warn!("blocked cross-site browser request via Sec-Fetch-Site");
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "forbidden: cross-site request rejected" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -69,45 +213,52 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
         return next.run(req).await;
     }
 
+    // 1. Trusted reverse-proxy identity header (ONLY honored from explicitly trusted proxy IPs)
     if let Some(trusted_header) = state.trusted_auth_header.as_deref() {
-        let trusted_ok = req
-            .headers()
-            .get(trusted_header)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
-        if trusted_ok {
-            return next.run(req).await;
+        let peer_trusted = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| state.trusted_proxy_ips.contains(&ci.0.ip()));
+
+        if peer_trusted {
+            let trusted_ok = req
+                .headers()
+                .get(trusted_header)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.trim().is_empty());
+            if trusted_ok {
+                return next.run(req).await;
+            }
         }
     }
 
+    // 2. Constant-time Bearer token check (`Authorization: Bearer <token>`)
     if let Some(expected) = state.auth_token.as_deref() {
         let header_ok = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|tok| tok == expected)
-            .unwrap_or(false);
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
 
         if header_ok {
             return next.run(req).await;
         }
 
-        let query_ok = req
-            .uri()
-            .query()
-            .map(|q| {
+        // Only allow `?token=<secret>` query parameter on WebSocket upgrade handshakes
+        // (since browser `WebSocket` API cannot set custom `Authorization` headers).
+        if is_websocket_upgrade(&req) {
+            let query_ok = req.uri().query().is_some_and(|q| {
                 q.split('&').any(|pair| {
-                    pair.split_once('=')
-                        .map(|(k, v)| k == "token" && v == expected)
-                        .unwrap_or(false)
+                    pair.split_once('=').is_some_and(|(k, v)| {
+                        k == "token" && constant_time_eq(v.as_bytes(), expected.as_bytes())
+                    })
                 })
-            })
-            .unwrap_or(false);
+            });
 
-        if query_ok {
-            return next.run(req).await;
+            if query_ok {
+                return next.run(req).await;
+            }
         }
     }
 
@@ -764,5 +915,66 @@ impl IntoResponse for ApiError {
             Json(serde_json::json!({ "error": self.0.to_string() })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_authority_check_handles_ports_and_rejects_rebind_domains() {
+        assert!(is_loopback_authority("127.0.0.1:3080"));
+        assert!(is_loopback_authority("localhost:3080"));
+        assert!(is_loopback_authority("[::1]:3080"));
+        assert!(is_loopback_authority("localhost"));
+
+        assert!(!is_loopback_authority("evil-rebind.example.com:3080"));
+        assert!(!is_loopback_authority("127.0.0.1.evil.com:3080"));
+    }
+
+    #[test]
+    fn origin_validation_blocks_cross_site_and_null_origins() {
+        let allow: Vec<String> = vec!["https://burl.corp.internal".to_string()];
+
+        // Same-origin & dev loopback allowed
+        assert!(origin_is_allowed(
+            "http://127.0.0.1:3080",
+            Some("127.0.0.1:3080"),
+            &allow,
+            true
+        ));
+        assert!(origin_is_allowed(
+            "http://localhost:5173",
+            Some("127.0.0.1:3080"),
+            &allow,
+            true
+        ));
+        assert!(origin_is_allowed(
+            "https://burl.corp.internal",
+            Some("10.0.0.5:3080"),
+            &allow,
+            false
+        ));
+
+        // Drive-by external & sandboxed `null` origins blocked
+        assert!(!origin_is_allowed(
+            "https://evil.example",
+            Some("127.0.0.1:3080"),
+            &allow,
+            true
+        ));
+        assert!(!origin_is_allowed(
+            "null",
+            Some("127.0.0.1:3080"),
+            &allow,
+            true
+        ));
+        assert!(!origin_is_allowed(
+            "http://localhost:5173",
+            Some("burl.prod.example"),
+            &allow,
+            false
+        ));
     }
 }

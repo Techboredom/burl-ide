@@ -1,4 +1,4 @@
-use burl_core::{BurlError, Result};
+use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -72,6 +72,21 @@ fn canonicalize_nearest(path: &Path) -> Result<PathBuf> {
         base.push(part);
     }
     Ok(base)
+}
+
+/// Checks whether a directory entry stays strictly inside `canonical_root` (blocking external symlinks).
+fn entry_stays_in_root(canonical_root: &Path, entry: &std::fs::DirEntry) -> Option<(bool, bool)> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_symlink() {
+        let target = std::fs::canonicalize(entry.path()).ok()?;
+        if !target.starts_with(canonical_root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&target).ok()?;
+        Some((meta.is_dir(), meta.is_file()))
+    } else {
+        Some((ft.is_dir(), ft.is_file()))
+    }
 }
 
 /// JSON Schema definitions for the built-in Rust agent tools.
@@ -171,12 +186,16 @@ pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value)
 fn tool_list_dir(workspace_root: &Path, input: &Value) -> Result<String> {
     let rel = input.get("path").and_then(Value::as_str).unwrap_or(".");
     let dir = resolve_jailed_path(workspace_root, rel)?;
+    let canonical_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
+        let Some((is_dir, _)) = entry_stays_in_root(&canonical_root, &entry) else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().to_string();
-        let meta = entry.metadata()?;
-        let suffix = if meta.is_dir() { "/" } else { "" };
+        let suffix = if is_dir { "/" } else { "" };
         entries.push(format!("{name}{suffix}"));
     }
     entries.sort();
@@ -310,10 +329,15 @@ fn grep_walk(root: &Path, dir: &Path, query_lower: &str, matches: &mut Vec<Strin
         ) {
             continue;
         }
-        if path.is_dir() {
+        let Some((is_dir, is_file)) = entry_stays_in_root(root, &entry) else {
+            continue;
+        };
+        if is_dir {
             grep_walk(root, &path, query_lower, matches);
-        } else if path.is_file() {
-            let Ok(meta) = entry.metadata() else { continue };
+        } else if is_file {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
             if meta.len() > 512 * 1024 {
                 continue;
             }
@@ -339,7 +363,11 @@ async fn tool_run_command(workspace_root: &Path, input: &Value) -> Result<String
         .and_then(Value::as_str)
         .ok_or_else(|| BurlError::InvalidRequest("run_command requires 'command'".into()))?;
 
-    let fut = Command::new("/bin/sh")
+    let mut cmd = Command::new("/bin/sh");
+    for secret_key in CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(secret_key);
+    }
+    let fut = cmd
         .args(["-lc", command])
         .current_dir(workspace_root)
         .stdin(Stdio::null())
@@ -400,5 +428,28 @@ mod tests {
         assert!(resolve_jailed_path(&root, "/etc/passwd").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_ignores_symlinks_pointing_outside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("burl-grep-sym-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(ws.join("safe.txt"), "safe needle here\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret needle here\n").unwrap();
+        symlink(outside.join("secret.txt"), ws.join("escape_link.txt")).unwrap();
+
+        let out = tool_grep_search(&ws, &json!({ "query": "needle" })).unwrap();
+        assert!(out.contains("safe.txt"));
+        assert!(!out.contains("topsecret"));
+        assert!(!out.contains("escape_link.txt"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

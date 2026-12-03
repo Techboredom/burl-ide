@@ -3,6 +3,18 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 
+function isSafeLinkHref(href?: string): boolean {
+  if (!href) return false;
+  const trimmed = href.trim().toLowerCase();
+  return (
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("mailto:") ||
+    trimmed.startsWith("#") ||
+    (trimmed.startsWith("/") && !trimmed.startsWith("//"))
+  );
+}
+
 export function MarkdownContent({ content }: { content: string }) {
   return (
     <div className="space-y-2.5 text-sm leading-relaxed text-zinc-100">
@@ -30,16 +42,19 @@ export function MarkdownContent({ content }: { content: string }) {
             <ol className="list-decimal space-y-1 pl-5 text-zinc-200">{children}</ol>
           ),
           li: ({ children }) => <li className="leading-relaxed">{children}</li>,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-amber-400 underline decoration-amber-500/40 hover:text-amber-300"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) =>
+            isSafeLinkHref(href) ? (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-amber-400 underline decoration-amber-500/40 hover:text-amber-300"
+              >
+                {children}
+              </a>
+            ) : (
+              <span className="text-zinc-400">{children}</span>
+            ),
           blockquote: ({ children }) => (
             <blockquote className="border-l-2 border-amber-500/50 pl-3 text-zinc-400 italic">
               {children}

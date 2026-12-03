@@ -1,5 +1,5 @@
 use burl_agent::tools::resolve_jailed_path;
-use burl_core::{BurlError, Result};
+use burl_core::{validate_git_ref_name, BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
@@ -8,6 +8,41 @@ use tokio::process::Command;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_UNTRACKED_DIFF_FILES: usize = 25;
 const MAX_INDEX_FILES: usize = 3000;
+
+fn sanitized_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for secret_key in CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(secret_key);
+    }
+    cmd
+}
+
+/// Checks whether a directory entry stays strictly inside `canonical_root` (blocking external symlinks).
+fn entry_stays_in_root(
+    canonical_root: &Path,
+    entry: &std::fs::DirEntry,
+) -> Option<(bool, bool, u64)> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_symlink() {
+        let target = std::fs::canonicalize(entry.path()).ok()?;
+        if !target.starts_with(canonical_root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&target).ok()?;
+        Some((
+            meta.is_dir(),
+            meta.is_file(),
+            if meta.is_file() { meta.len() } else { 0 },
+        ))
+    } else {
+        let meta = entry.metadata().ok()?;
+        Some((
+            ft.is_dir(),
+            ft.is_file(),
+            if ft.is_file() { meta.len() } else { 0 },
+        ))
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct FileEntry {
@@ -111,11 +146,10 @@ pub fn list_directory(workspace: &Path, rel_path: &str) -> Result<Vec<FileEntry>
         if name == ".git" {
             continue;
         }
-        let path = item.path();
-        let meta = match item.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Some((is_dir, _, size)) = entry_stays_in_root(&canonical_root, &item) else {
+            continue;
         };
+        let path = item.path();
         let rel_display = path
             .strip_prefix(&canonical_root)
             .unwrap_or(&path)
@@ -125,8 +159,8 @@ pub fn list_directory(workspace: &Path, rel_path: &str) -> Result<Vec<FileEntry>
         entries.push(FileEntry {
             name,
             path: rel_display,
-            is_dir: meta.is_dir(),
-            size: if meta.is_file() { meta.len() } else { 0 },
+            is_dir,
+            size,
         });
     }
 
@@ -163,12 +197,11 @@ pub fn list_file_index(workspace: &Path) -> Result<Vec<String>> {
             if name == ".git" {
                 continue;
             }
-            let path = item.path();
-            let meta = match item.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Some((is_dir, is_file, _)) = entry_stays_in_root(&canonical_root, &item) else {
+                continue;
             };
-            if meta.is_dir() {
+            let path = item.path();
+            if is_dir {
                 if matches!(
                     name.as_str(),
                     "node_modules"
@@ -184,7 +217,7 @@ pub fn list_file_index(workspace: &Path) -> Result<Vec<String>> {
                     continue;
                 }
                 stack.push(path);
-            } else if meta.is_file() {
+            } else if is_file {
                 if let Ok(rel) = path.strip_prefix(&canonical_root) {
                     files.push(rel.to_string_lossy().replace('\\', "/"));
                 }
@@ -232,6 +265,12 @@ pub fn read_workspace_file(workspace: &Path, rel_path: &str) -> Result<FileConte
 }
 
 pub fn write_workspace_file(workspace: &Path, req: &WriteFileRequest) -> Result<()> {
+    if req.content.len() as u64 > MAX_READ_BYTES {
+        return Err(BurlError::InvalidRequest(format!(
+            "content exceeds 2 MiB editor limit ({} bytes)",
+            req.content.len()
+        )));
+    }
     let target = resolve_jailed_path(workspace, &req.path)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -241,7 +280,7 @@ pub fn write_workspace_file(workspace: &Path, req: &WriteFileRequest) -> Result<
 }
 
 async fn is_git_workspace(workspace: &Path) -> bool {
-    Command::new("git")
+    sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -263,7 +302,7 @@ pub async fn git_status(workspace: &Path) -> Result<GitStatusResponse> {
         });
     }
 
-    let branch_out = Command::new("git")
+    let branch_out = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -282,7 +321,7 @@ pub async fn git_status(workspace: &Path) -> Result<GitStatusResponse> {
         })
         .filter(|s| !s.is_empty());
 
-    let out = Command::new("git")
+    let out = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["status", "--porcelain=v1", "-uall"])
@@ -335,7 +374,7 @@ async fn synthesize_untracked_diff(workspace: &Path, rel_path: &str) -> Result<S
     if !full.is_file() {
         return Ok(String::new());
     }
-    let synth = Command::new("git")
+    let synth = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["diff", "--no-index", "--", "/dev/null", rel_path])
@@ -358,7 +397,7 @@ pub async fn git_diff(workspace: &Path, path_filter: Option<&str>) -> Result<Git
     let clean_path = path_filter.map(str::trim).filter(|s| !s.is_empty());
 
     // Diff against HEAD if HEAD exists, otherwise working tree diff
-    let has_head = Command::new("git")
+    let has_head = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -369,7 +408,7 @@ pub async fn git_diff(workspace: &Path, path_filter: Option<&str>) -> Result<Git
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let mut cmd = Command::new("git");
+    let mut cmd = sanitized_cmd("git");
     cmd.arg("-C").arg(workspace).arg("diff");
     if has_head {
         cmd.arg("HEAD");
@@ -394,7 +433,7 @@ pub async fn git_diff(workspace: &Path, path_filter: Option<&str>) -> Result<Git
         }
     } else {
         // Append synthesized diffs for untracked new files when viewing all changes
-        let untracked_out = Command::new("git")
+        let untracked_out = sanitized_cmd("git")
             .arg("-C")
             .arg(workspace)
             .args(["ls-files", "--others", "--exclude-standard"])
@@ -442,7 +481,7 @@ pub async fn git_commit(workspace: &Path, req: &GitCommitRequest) -> Result<GitA
     }
 
     if req.stage_all {
-        let add_out = Command::new("git")
+        let add_out = sanitized_cmd("git")
             .arg("-C")
             .arg(workspace)
             .args(["add", "-A"])
@@ -455,7 +494,7 @@ pub async fn git_commit(workspace: &Path, req: &GitCommitRequest) -> Result<GitA
         }
     }
 
-    let out = Command::new("git")
+    let out = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["commit", "-m", req.message.trim()])
@@ -491,7 +530,7 @@ pub async fn git_push(workspace: &Path) -> Result<GitActionResponse> {
         ));
     }
 
-    let branch_out = Command::new("git")
+    let branch_out = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -506,11 +545,12 @@ pub async fn git_push(workspace: &Path) -> Result<GitActionResponse> {
             "cannot push detached HEAD".to_string(),
         ));
     }
+    validate_git_ref_name(&branch)?;
 
-    let out = Command::new("git")
+    let out = sanitized_cmd("git")
         .arg("-C")
         .arg(workspace)
-        .args(["push", "-u", "origin", &branch])
+        .args(["push", "-u", "origin", "--", &branch])
         .output()
         .await?;
 
@@ -552,11 +592,12 @@ pub async fn git_create_pr(
         ));
     }
 
-    let mut cmd = Command::new("gh");
+    let mut cmd = sanitized_cmd("gh");
     cmd.current_dir(workspace)
         .args(["pr", "create", "--title", title, "--body", req.body.trim()]);
 
     if let Some(base) = req.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_ref_name(base)?;
         cmd.args(["--base", base]);
     }
     if req.draft {

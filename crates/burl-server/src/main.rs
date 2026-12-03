@@ -12,6 +12,10 @@ use crate::notify::{NotificationConfig, Notifier};
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
 use anyhow::{bail, Result};
+use axum::extract::Request;
+use axum::http::{header, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::Router;
 use burl_core::JobRunner;
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
@@ -21,9 +25,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::{info, info_span, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -76,6 +80,10 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DEFAULT_REPO")]
     default_repo: Option<PathBuf>,
 
+    /// Optional comma-separated list of parent directories allowed as local `repo_path` targets
+    #[arg(long, env = "BURL_ALLOWED_REPO_ROOTS", value_delimiter = ',')]
+    allowed_repo_roots: Vec<PathBuf>,
+
     /// Bearer token required to access the API and WebSocket streams
     #[arg(long, env = "BURL_TOKEN")]
     token: Option<String>,
@@ -83,6 +91,19 @@ struct ServeArgs {
     /// Trusted identity HTTP header set by an auth proxy (e.g. Tailscale-User-Login, Cf-Access-Authenticated-User-Email)
     #[arg(long, env = "BURL_TRUSTED_AUTH_HEADER")]
     trusted_auth_header: Option<String>,
+
+    /// Comma-separated proxy IP addresses allowed to supply `--trusted-auth-header`
+    #[arg(
+        long,
+        env = "BURL_TRUSTED_PROXY_IPS",
+        value_delimiter = ',',
+        default_value = "127.0.0.1,::1"
+    )]
+    trusted_proxy_ips: Vec<IpAddr>,
+
+    /// Optional comma-separated list of allowed cross-origin browser Origins (same-origin is always allowed)
+    #[arg(long, env = "BURL_CORS_ALLOWED_ORIGINS", value_delimiter = ',')]
+    cors_allowed_origins: Vec<String>,
 
     /// Allow binding to a non-loopback address without --token (only use behind trusted auth proxy)
     #[arg(long, env = "BURL_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
@@ -158,6 +179,27 @@ struct ServeArgs {
     /// Public base URL of this Burl instance (used for links inside notifications)
     #[arg(long, env = "BURL_PUBLIC_URL")]
     public_url: Option<String>,
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    res
 }
 
 #[tokio::main]
@@ -311,12 +353,34 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     .collect();
     let redactor = Arc::new(SecretRedactor::new(runtime_secrets));
 
-    let notifier = Notifier::new(NotificationConfig {
-        webhook_url,
-        webhook_secret,
-        slack_webhook_url,
-        public_url,
-    });
+    let notifier = Notifier::new(
+        NotificationConfig {
+            webhook_url,
+            webhook_secret,
+            slack_webhook_url,
+            public_url: public_url.clone(),
+        },
+        Arc::clone(&redactor),
+    );
+
+    let allowed_repo_roots: Vec<PathBuf> = args
+        .allowed_repo_roots
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+
+    let mut allowed_origins: Vec<String> = args
+        .cors_allowed_origins
+        .into_iter()
+        .map(|o| o.trim().trim_end_matches('/').to_string())
+        .filter(|o| !o.is_empty())
+        .collect();
+    if let Some(pub_url) = &public_url {
+        let trimmed = pub_url.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() && !allowed_origins.contains(&trimmed) {
+            allowed_origins.push(trimmed);
+        }
+    }
 
     let pty = PtyManager::new();
     let store_backend = store.backend_name();
@@ -330,28 +394,56 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         JobManagerConfig {
             runner_name,
             default_repo_path: default_repo.clone(),
+            allowed_repo_roots,
             max_concurrent_jobs: args.max_concurrent_jobs,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
         },
     );
+
     let state = AppState {
         manager,
         pty,
         auth_token: token.clone(),
         trusted_auth_header: trusted_auth_header.clone(),
+        trusted_proxy_ips: Arc::new(args.trusted_proxy_ips.clone()),
+        allowed_origins: Arc::new(allowed_origins.clone()),
+        is_loopback_bind: args.host.is_loopback(),
     };
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
+        info_span!(
+            "http",
+            method = %req.method(),
+            path = %req.uri().path(),
+        )
+    });
 
-    let app = Router::new()
+    let mut app = Router::new()
         .nest("/api/v1", api::router(state))
         .fallback(assets::static_handler)
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(trace_layer);
+
+    // Only attach explicit CORS headers when `--cors-allowed-origins` is configured (no wildcard `*`).
+    let cors_header_vals: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    if !cors_header_vals.is_empty() {
+        let cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list(cors_header_vals))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        app = app.layer(cors);
+    }
 
     let addr = SocketAddr::new(args.host, args.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -370,12 +462,17 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         info!(
             bearer = token.is_some(),
             trusted_header = ?trusted_auth_header,
+            trusted_proxies = ?args.trusted_proxy_ips,
             "Authentication enabled"
         );
     } else {
-        info!("Authentication: disabled (loopback dev mode)");
+        info!("Authentication: loopback same-origin mode (Host + Origin CSRF/DNS-rebinding guards active)");
     }
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

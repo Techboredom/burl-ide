@@ -8,9 +8,9 @@
 
 - **Decoupled Long-Running Execution** — Jobs outlive closed browser tabs, sleeping laptops, and dropped mobile connections. Every event is persisted with a monotonic sequence number (`seq`), and WebSocket clients reconnect via `?after_seq=N` with zero missed events.
 - **Hybrid Agent Runtime** — Run external CLI agents (**Claude Code**, **OpenCode**, **Pi**, **Antigravity**), **ACP JSON-RPC 2.0** servers, the built-in **Native Rust Agent** (Anthropic / OpenAI-compatible / Ollama with jailed tools & turn checkpoints), or **Custom Shell** scripts.
-- **Built-in Browser IDE** — Code-first workspace with a lazy file tree, **CodeMirror 6** editor (`Cmd/Ctrl+S`), unified & split **Git Diff / Commit / Push** viewer, persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), and side-by-side **Split View**.
+- **Built-in Browser IDE** — Code-first workspace with a lazy file tree, Quick File Finder (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+K`), **CodeMirror 6** editor (`Cmd/Ctrl+S`), unified & split **Git Diff / Commit / Push / Create PR (`gh`)** viewer, persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), draggable **Split View**, and saved **Job Templates**.
 - **Human-in-the-Loop Controls** — Pause/unpause between turns, inject live mid-run steering instructions, and gate mutating file edits or shell commands behind interactive **Approve / Deny** prompts.
-- **Security & Guardrails** — Automatic **secret redaction** (API keys, GitHub/GitLab/Slack/AWS tokens, PEM keys, `Authorization` headers, DB URL passwords, and runtime server tokens) before persistence or WebSocket broadcast, **concurrency queue limits** with cancellation-aware queueing, and per-job **turn & USD cost budgets**.
+- **Hardened Security & Guardrails** — Constant-time bearer auth, same-origin `Host`/`Origin`/`Sec-Fetch-Site` guards against DNS rebinding & CSWSH, child-process control-plane secret stripping, automatic **secret redaction** across timelines/checkpoints/webhooks, `--allowed-repo-roots` workspace boundaries, **concurrency queue limits**, and per-job **turn & USD cost budgets**.
 - **Single-Binary to Kubernetes Scale** — Defaults to embedded **SQLite WAL** + local **`git worktree`** isolation; scales cleanly to stateless HA replicas backed by **PostgreSQL** and **`K8sPodRunner`** (`kube-rs`) with Helm manifests, RBAC, NetworkPolicies, and Webhook / Slack alerts.
 
 ---
@@ -22,7 +22,7 @@ flowchart TB
     UI["Burl Web IDE (React 19 · Vite · Tailwind · CodeMirror 6 · xterm.js)"]
 
     subgraph Server["burl-server (Single Rust Binary — Axum + Tokio)"]
-        API["REST + WebSocket Gateway (Auth · Multiplexed Streams · Embedded UI)"]
+        API["REST + WebSocket Gateway (Auth · Host/Origin Guards · Embedded UI)"]
         MGR["JobManager (Queue · Redaction · Budgets · HITL · PTY · Webhooks/Slack)"]
         STORE["JobStore (SQLite WAL default · PostgreSQL for HA)"]
         AGENTS["burl-agent (Claude · OpenCode · Pi · Antigravity · ACP · Native Rust)"]
@@ -42,10 +42,10 @@ flowchart TB
 Burl/
 ├── Cargo.toml                  # Rust workspace root
 ├── crates/
-│   ├── burl-core/              # Domain types, Job state machine, JobEvent schema, JobRunner trait
+│   ├── burl-core/              # Domain types, Job state machine, JobEvent schema, JobRunner trait, security validators
 │   ├── burl-store/             # Unified JobStore (SQLite WAL default + PostgreSQL HA backend)
 │   ├── burl-runner-local/      # LocalWorktreeRunner (git worktree isolation + Unix process groups)
-│   ├── burl-runner-k8s/        # K8sPodRunner via kube-rs (Pod specs, init git-clone, log stream, reconcile)
+│   ├── burl-runner-k8s/        # K8sPodRunner via kube-rs (hardened Pod specs, init git-clone, log stream, reconcile)
 │   ├── burl-agent/             # CLI stream parsers, ACP JSON-RPC client, Native Rust agent & HITL controls
 │   └── burl-server/            # Axum HTTP/WS server, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded UI
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS frontend
@@ -64,7 +64,7 @@ Burl/
 
 - **Rust** toolchain (`cargo` / `rustc`)
 - **Node.js** 20+ and `npm`
-- **Git**
+- **Git** (plus optional GitHub CLI `gh` for one-click PR creation)
 
 ### Build & Run
 
@@ -116,15 +116,18 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--database-url` | `BURL_DATABASE_URL` | *(SQLite)* | PostgreSQL DSN for stateless/HA mode |
 | `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` or `k8s` |
 | `--default-repo` | `BURL_DEFAULT_REPO` | *(cwd)* | Default repository path or git URL in UI |
-| `--token` | `BURL_TOKEN` | *(none)* | Bearer token (`Authorization: Bearer` / `?token=`) |
+| `--allowed-repo-roots` | `BURL_ALLOWED_REPO_ROOTS` | *(unrestricted)* | Comma-separated parent directories permitted as local `repo_path` targets |
+| `--token` | `BURL_TOKEN` | *(none)* | Constant-time bearer token (`Authorization: Bearer`, or `?token=` on WS upgrades) |
 | `--trusted-auth-header` | `BURL_TRUSTED_AUTH_HEADER` | *(none)* | Trusted identity header from Tailscale / Cloudflare Access / OAuth2 Proxy |
+| `--trusted-proxy-ips` | `BURL_TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | Comma-separated proxy IPs permitted to assert `--trusted-auth-header` |
+| `--cors-allowed-origins` | `BURL_CORS_ALLOWED_ORIGINS` | *(same-origin)* | Optional comma-separated allowed browser `Origin`s |
 | `--allow-insecure-no-auth` | `BURL_ALLOW_INSECURE_NO_AUTH` | `false` | Permit non-loopback bind without auth |
 | `--max-concurrent-jobs` | `BURL_MAX_CONCURRENT_JOBS` | `4` | Max concurrently executing jobs (excess jobs wait in queue; `0` = unlimited) |
 | `--default-max-turns` | `BURL_DEFAULT_MAX_TURNS` | *(none)* | Default turn budget applied to new jobs when unset |
 | `--default-max-cost-usd` | `BURL_DEFAULT_MAX_COST_USD` | *(none)* | Default estimated cost budget (USD) applied to new jobs when unset |
 | `--k8s-namespace` | `BURL_K8S_NAMESPACE` | `default` | Namespace for spawned Kubernetes agent Pods |
 | `--k8s-image` | `BURL_K8S_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Agent Pod container image |
-| `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods |
+| `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods (`automountServiceAccountToken` disabled when unset) |
 | `--k8s-secret-name` | `BURL_K8S_SECRET_NAME` | *(none)* | K8s Secret injected via `envFrom` into agent Pods |
 | `--k8s-pvc-name` | `BURL_K8S_PVC_NAME` | *(emptyDir)* | RWX PVC mounted at `/workspace` (per-job `subPath`) |
 | `--k8s-cpu-request` / `--k8s-cpu-limit` | `BURL_K8S_CPU_REQUEST` / `BURL_K8S_CPU_LIMIT` | `250m` / `2` | CPU resources per agent Pod |
@@ -136,11 +139,21 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 
 ---
 
+## Security Model
+
+- **Network & Browser Defenses** — Refuses non-loopback binds without auth; enforces `Host`, `Origin`, and `Sec-Fetch-Site` validation on API/WebSocket routes (blocking localhost drive-by CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding); serves strict `Content-Security-Policy` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY` headers; omits query strings from HTTP trace logs; restricts `--trusted-auth-header` to `--trusted-proxy-ips`.
+- **Secret Isolation & Redaction** — Control-plane secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_WEBHOOK_SECRET`, `BURL_SLACK_WEBHOOK_URL`, `POSTGRES_PASSWORD`) are stripped from spawned agent, Git, tool, and PTY child environments. `SecretRedactor` scrubs API keys, cloud/git/Slack tokens, PEM private keys, `Authorization` headers, URL passwords, and exact runtime secrets across events, native checkpoints, and outbound webhooks.
+- **Filesystem & Argument Jailing** — Workspace file/search/diff endpoints enforce canonicalized worktree jails, ignore symlinks pointing outside the worktree, block protected system directories, optionally enforce `--allowed-repo-roots`, and validate git refs/models/prompts against CLI flag injection.
+- **Kubernetes Pod Hardening** — Agent Pods run non-root (`uid/gid 10001`), drop `ALL` Linux capabilities, set `allowPrivilegeEscalation: false` and `RuntimeDefault` seccomp, disable ServiceAccount token auto-mounting unless explicitly requested, block cloud metadata egress (`169.254.169.254/32`), and disable control-plane host execution when `--runner k8s` is active.
+
+---
+
 ## Deployment
 
 ### Docker & Docker Compose (with PostgreSQL)
 
 ```bash
+export POSTGRES_PASSWORD="replace-with-strong-db-password"
 export BURL_TOKEN="replace-with-strong-token"
 export ANTHROPIC_API_KEY="sk-ant-..."
 
@@ -197,10 +210,34 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 | `GET /api/v1/jobs/{id}/events` | Fetch persisted (secret-redacted) job events (`?after_seq=N&limit=M`) |
 | `WS /api/v1/jobs/{id}/stream?after_seq=N` | Zero-gap replay + live job event stream |
 | `WS /api/v1/stream` | Multiplexed live dashboard snapshot & job updates |
-| `GET /api/v1/jobs/{id}/files`, `GET/PUT /file` | Jailed workspace file tree & editor read/write |
-| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `POST /commit`, `/push` | Worktree Git status, unified/untracked diffs, commit & push |
+| `GET /api/v1/jobs/{id}/files`, `/files/index`, `GET/PUT /file` | Jailed workspace file tree, `Cmd+P` recursive file index & editor read/write |
+| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `POST /commit`, `/push`, `/pr` | Worktree Git status, unified/untracked diffs, commit, push & `gh pr create` |
 | `WS /api/v1/jobs/{id}/terminal` | Attachable persistent PTY shell (`input`, `output`, `resize`) |
 | `POST /api/v1/notifications/test` | Send a test ping to configured Webhook / Slack channels |
+
+---
+
+## Roadmap
+
+### Phase 5C & 5D — True HA & Live CLI Token Streaming
+- **5C — Kubernetes Parity & Cross-Replica Fan-Out:** Interactive Pod `exec` terminal (`kube-rs` `pods.exec`) for remote K8s agent Pods, plus PostgreSQL `LISTEN/NOTIFY` cross-replica WebSocket fan-out without sticky sessions.
+- **5D — Streaming UX for External CLIs:** Coalesced live-updating assistant message bubble for `agy` / Claude token-by-token `text_delta` streams.
+
+### Phase 6 — Multi-User Identity, RBAC & Enterprise OIDC
+- **6A — Multi-User Identity, Sessions & Ownership Attribution:**
+  - `users`, `sessions`, and `api_tokens` tables in `burl-store` (SQLite & PostgreSQL) with `GET /api/v1/me` and `HttpOnly; SameSite=Lax; Secure` session cookies (eliminating URL `?token=` params for browser WebSockets while supporting scoped Personal Access Tokens for CLI/CI).
+  - Job ownership (`created_by`) and `visibility` (`private` | `shared`), actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs), per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection, server-persisted per-user **Job Templates**, "My Jobs / Team Jobs" filters, and live multi-user presence indicators.
+- **6B — Role-Based Access Control (RBAC) & Audit Logging:**
+  - Built-in roles enforced across REST & WebSocket handlers:
+    - **`Viewer`:** Read-only access to shared job timelines, code explorer, and diffs.
+    - **`Approver`:** `Viewer` + permission to approve/deny `ApprovalRequested` gates and pause/cancel runaway jobs without host/PTY write access.
+    - **`Developer`:** Launch/manage own jobs, edit worktree files, commit/push/create PRs, steer/approve own runs, and attach to own job terminals within permitted repository roots.
+    - **`Operator` / `Admin`:** Manage all team jobs, global concurrency/cost budgets, allowed repository roots, notification webhooks, user role assignments, and audit logs.
+  - Append-only `audit_events` table recording logins, token lifecycle events, role changes, tool approvals, terminal attaches, and `git push` / `pr create` actions.
+- **6C — OIDC / OAuth2 Single Sign-On (SSO):**
+  - Standards-based OpenID Connect Authorization Code Flow with PKCE (`openidconnect`) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`).
+  - Automatic `/.well-known/openid-configuration` discovery + JWKS verification, Just-In-Time (JIT) user provisioning, and configurable `groups` / `roles` claim mapping onto Burl RBAC roles (`--oidc-admin-group`, `--oidc-developer-group`, `--oidc-viewer-group`).
+  - Built-in SSO login UI, profile/logout menu, and self-service Personal Access Token management while keeping zero-config single-user loopback mode frictionless.
 
 ---
 

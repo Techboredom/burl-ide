@@ -1,11 +1,11 @@
-pub mod control;
 pub mod acp;
+pub mod control;
 pub mod native;
 pub mod tools;
 
 use burl_core::{
-    AgentKind, AgentPresetInfo, BurlError, EventPayload, Job, LaunchSpec, NoticeLevel,
-    OutputStream, Result,
+    validate_model_name, AgentKind, AgentPresetInfo, BurlError, EventPayload, Job, LaunchSpec,
+    NoticeLevel, OutputStream, Result,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -160,6 +160,15 @@ fn find_executable(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Ensures a prompt passed as a CLI argument cannot be misinterpreted as a CLI option flag.
+fn safe_cli_prompt_arg(prompt: &str) -> String {
+    if prompt.starts_with('-') {
+        format!(" {prompt}")
+    } else {
+        prompt.to_string()
+    }
+}
+
 /// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`.
 pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec> {
     let mut env_vars = HashMap::new();
@@ -197,6 +206,19 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
         )));
     }
 
+    let validated_model = match job
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => {
+            validate_model_name(m)?;
+            Some(m.to_string())
+        }
+        None => None,
+    };
+
     let binary = resolve_binary(job.agent, job.command_override.as_deref()).ok_or_else(|| {
         BurlError::Agent(format!(
             "agent '{}' executable not found on PATH (set command_override or BURL_*_BIN env var)",
@@ -204,18 +226,20 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
         ))
     })?;
 
+    let prompt_arg = safe_cli_prompt_arg(&job.prompt);
+
     let mut args = match job.agent {
         AgentKind::ClaudeCode => {
             let mut a = vec![
                 "-p".to_string(),
-                job.prompt.clone(),
+                prompt_arg,
                 "--output-format".to_string(),
                 "stream-json".to_string(),
                 "--verbose".to_string(),
             ];
-            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if let Some(model) = validated_model {
                 a.push("--model".to_string());
-                a.push(model.to_string());
+                a.push(model);
             }
             a
         }
@@ -225,32 +249,32 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
                 "--format".to_string(),
                 "json".to_string(),
             ];
-            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if let Some(model) = validated_model {
                 a.push("--model".to_string());
-                a.push(model.to_string());
+                a.push(model);
             }
-            a.push(job.prompt.clone());
+            a.push(prompt_arg);
             a
         }
         AgentKind::Pi => {
             let mut a = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
-            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if let Some(model) = validated_model {
                 a.push("--model".to_string());
-                a.push(model.to_string());
+                a.push(model);
             }
-            a.push(job.prompt.clone());
+            a.push(prompt_arg);
             a
         }
         AgentKind::Antigravity => {
             let mut a = vec![
                 "-p".to_string(),
-                job.prompt.clone(),
+                prompt_arg,
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
-            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if let Some(model) = validated_model {
                 a.push("--model".to_string());
-                a.push(model.to_string());
+                a.push(model);
             }
             a
         }
@@ -275,8 +299,8 @@ pub fn parse_output_line(agent: AgentKind, stream: OutputStream, line: &str) -> 
     let trimmed = line.trim();
     if stream == OutputStream::Stdout && trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(events) = parse_antigravity_event_json(&json)
-                .or_else(|| parse_structured_json(agent, &json))
+            if let Some(events) =
+                parse_antigravity_event_json(&json).or_else(|| parse_structured_json(agent, &json))
             {
                 return events;
             }
@@ -346,7 +370,10 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
 
             // Suppress per-token streaming text_delta noise; final markdown arrives in `result`.
             if su.get("text_delta").is_some()
-                || matches!(step_type, "agent_response" | "thinking" | "planner_response")
+                || matches!(
+                    step_type,
+                    "agent_response" | "thinking" | "planner_response"
+                )
             {
                 if state == "DONE" {
                     if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
@@ -717,5 +744,12 @@ mod tests {
                 text
             } if text == "hello world"
         ));
+    }
+
+    #[test]
+    fn guards_leading_dash_prompts_from_flag_injection() {
+        assert_eq!(safe_cli_prompt_arg("- fix bug"), " - fix bug");
+        assert_eq!(safe_cli_prompt_arg("--help"), " --help");
+        assert_eq!(safe_cli_prompt_arg("normal prompt"), "normal prompt");
     }
 }

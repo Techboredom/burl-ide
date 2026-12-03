@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use burl_core::{
-    BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
-    RunningProcess, WorkspaceHandle,
+    validate_git_ref_name, BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream,
+    RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,25 @@ struct ActiveProcess {
 pub struct LocalWorktreeRunner {
     worktrees_dir: PathBuf,
     active: Arc<Mutex<HashMap<Uuid, ActiveProcess>>>,
+}
+
+fn is_forbidden_system_path(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "/etc"
+            | "/private/etc"
+            | "/System"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/boot"
+            | "/sbin"
+            | "/usr/sbin"
+    )
 }
 
 impl LocalWorktreeRunner {
@@ -81,6 +100,12 @@ impl JobRunner for LocalWorktreeRunner {
         }
 
         let canonical = std::fs::canonicalize(&spec.repo_path).unwrap_or(spec.repo_path.clone());
+        if is_forbidden_system_path(&canonical) {
+            return Err(BurlError::InvalidRequest(format!(
+                "refusing to use protected system directory as workspace: {}",
+                canonical.display()
+            )));
+        }
 
         let Some(repo_root) = Self::detect_git_repo(&canonical).await else {
             return Ok(WorkspaceHandle {
@@ -119,11 +144,12 @@ impl JobRunner for LocalWorktreeRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("HEAD");
+        validate_git_ref_name(base_ref)?;
 
         let out = Command::new("git")
             .arg("-C")
             .arg(&repo_root)
-            .args(["worktree", "add", "-b", &branch])
+            .args(["worktree", "add", "-b", &branch, "--"])
             .arg(&worktree_path)
             .arg(base_ref)
             .stdout(Stdio::piped())
@@ -160,6 +186,9 @@ impl JobRunner for LocalWorktreeRunner {
 
     async fn start(&self, handle: &WorkspaceHandle, launch: LaunchSpec) -> Result<RunningProcess> {
         let mut std_cmd = std::process::Command::new(&launch.program);
+        for secret_key in CONTROL_PLANE_SECRET_ENVS {
+            std_cmd.env_remove(secret_key);
+        }
         std_cmd
             .args(&launch.args)
             .current_dir(&launch.cwd)

@@ -2,6 +2,7 @@ use crate::control::AgentControl;
 use crate::tools::resolve_jailed_path;
 use burl_core::{
     BurlError, EventPayload, Job, NoticeLevel, OutputStream, PlanEntry, PlanEntryStatus, Result,
+    CONTROL_PLANE_SECRET_ENVS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -72,6 +73,9 @@ pub async fn run_acp_job(
         .await;
 
     let mut std_cmd = std::process::Command::new(&program);
+    for secret_key in CONTROL_PLANE_SECRET_ENVS {
+        std_cmd.env_remove(secret_key);
+    }
     std_cmd
         .args(&args)
         .current_dir(&workspace_dir)

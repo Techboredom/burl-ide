@@ -1,7 +1,9 @@
+use crate::redact::SecretRedactor;
 use burl_core::{Job, JobStatus};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -22,6 +24,7 @@ impl NotificationConfig {
 #[derive(Clone)]
 pub struct Notifier {
     config: NotificationConfig,
+    redactor: Arc<SecretRedactor>,
     client: reqwest::Client,
 }
 
@@ -37,12 +40,16 @@ struct WebhookEnvelope<'a> {
 }
 
 impl Notifier {
-    pub fn new(config: NotificationConfig) -> Self {
+    pub fn new(config: NotificationConfig, redactor: Arc<SecretRedactor>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { config, client }
+        Self {
+            config,
+            redactor,
+            client,
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -54,6 +61,15 @@ impl Notifier {
             let trimmed = base.trim_end_matches('/');
             format!("{trimmed}/?job={}", job.id)
         })
+    }
+
+    fn redact_job(&self, job: &Job) -> Job {
+        let mut clean = job.clone();
+        clean.title = self.redactor.redact_str(&clean.title);
+        clean.prompt = self.redactor.redact_str(&clean.prompt);
+        clean.command_override = clean.command_override.map(|c| self.redactor.redact_str(&c));
+        clean.error_message = clean.error_message.map(|e| self.redactor.redact_str(&e));
+        clean
     }
 
     pub fn notify_terminal(&self, job: &Job) {
@@ -73,33 +89,34 @@ impl Notifier {
             _ => ":information_source:",
         };
 
+        let safe_job = self.redact_job(job);
+
         let mut summary = format!(
             "{emoji} *Burl job {status}*: *{title}* (`{agent}`)",
-            status = job.status.as_str(),
-            title = job.title,
-            agent = job.agent.as_str(),
+            status = safe_job.status.as_str(),
+            title = safe_job.title,
+            agent = safe_job.agent.as_str(),
         );
-        if let Some(branch) = &job.worktree_branch {
+        if let Some(branch) = &safe_job.worktree_branch {
             summary.push_str(&format!("\n• Branch: `{branch}`"));
         }
-        let total_tokens = job.input_tokens + job.output_tokens;
+        let total_tokens = safe_job.input_tokens + safe_job.output_tokens;
         if total_tokens > 0 {
             summary.push_str(&format!("\n• Tokens: `{total_tokens}`"));
-            if let Some(cost) = job.estimated_cost_usd {
+            if let Some(cost) = safe_job.estimated_cost_usd {
                 summary.push_str(&format!(" (`${cost:.4}`)"));
             }
         }
-        if let Some(err) = &job.error_message {
+        if let Some(err) = &safe_job.error_message {
             summary.push_str(&format!("\n• Error: `{err}`"));
         }
-        if let Some(link) = self.job_link(job) {
+        if let Some(link) = self.job_link(&safe_job) {
             summary.push_str(&format!("\n• <{link}|Open in Burl>"));
         }
 
-        let job_clone = job.clone();
         let this = self.clone();
         tokio::spawn(async move {
-            this.dispatch(event_name, &job_clone, None, summary).await;
+            this.dispatch(event_name, &safe_job, None, summary).await;
         });
     }
 
@@ -107,23 +124,25 @@ impl Notifier {
         if !self.is_enabled() {
             return;
         }
+        let safe_job = self.redact_job(job);
+        let safe_title = self.redactor.redact_str(title);
+
         let mut summary = format!(
-            ":shield: *Burl approval required* for *{job_title}*\n• Action: {title} (`{tool}`)",
-            job_title = job.title,
+            ":shield: *Burl approval required* for *{job_title}*\n• Action: {safe_title} (`{tool}`)",
+            job_title = safe_job.title,
         );
-        if let Some(link) = self.job_link(job) {
+        if let Some(link) = self.job_link(&safe_job) {
             summary.push_str(&format!("\n• <{link}|Review & Approve in Burl>"));
         }
 
-        let detail = Some(json!({
+        let detail = Some(self.redactor.redact_json(json!({
             "request_id": request_id,
             "tool": tool,
-            "title": title,
-        }));
-        let job_clone = job.clone();
+            "title": safe_title,
+        })));
         let this = self.clone();
         tokio::spawn(async move {
-            this.dispatch("job.approval_requested", &job_clone, detail, summary)
+            this.dispatch("job.approval_requested", &safe_job, detail, summary)
                 .await;
         });
     }
@@ -208,7 +227,8 @@ impl Notifier {
         }
 
         if let Some(slack_url) = &self.config.slack_webhook_url {
-            let body = json!({ "text": slack_text });
+            let safe_slack = self.redactor.redact_str(&slack_text);
+            let body = json!({ "text": safe_slack });
             match self.client.post(slack_url).json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     info!(event, job_id = %job.id, "delivered Slack notification");

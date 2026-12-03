@@ -144,8 +144,9 @@ pub trait JobRunner: Send + Sync {
 
 ### E. Security Baseline
 
-- Mandatory authentication (bearer token / session cookie, plus header-trust mode for Tailscale / Cloudflare Access / OAuth2 Proxy) whenever binding beyond `127.0.0.1`.
-- Secret profiles for LLM API keys and git credentials injected at runtime and redacted before persisting events.
+- Mandatory authentication (constant-time bearer token / session cookie, plus trusted-proxy header mode restricted by `--trusted-proxy-ips` for Tailscale / Cloudflare Access / OAuth2 Proxy) whenever binding beyond `127.0.0.1`.
+- Same-origin `Host` + `Origin` + `Sec-Fetch-Site` guards protecting local dev mode and WebSocket handshakes against DNS rebinding and Cross-Site WebSocket Hijacking (CSWSH), paired with strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
+- Control-plane runtime secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, webhook secrets) stripped from child agent/PTY environments and redacted before persisting events, checkpoints, or firing outbound notifications.
 
 ---
 
@@ -195,11 +196,11 @@ pub trait JobRunner: Send + Sync {
 
 *Goal: Turn Burl into a battle-tested daily driver and production-grade multi-replica control plane.*
 
-- **5A — Security & Guardrails:**
-  - Automatic secret redaction before persisting events or broadcasting over WebSockets (regex patterns for Anthropic/OpenAI/GitHub/GitLab/Slack/AWS keys, Bearer/Basic headers, URL credentials, private keys, plus exact-match redaction of server runtime secrets).
-  - Concurrency queue limit (`--max-concurrent-jobs` / `BURL_MAX_CONCURRENT_JOBS`) with cancellation-aware queueing.
-  - Per-job turn and USD cost budgets (`max_turns`, `max_cost_usd`, plus server defaults `--default-max-turns` / `--default-max-cost-usd`) with clean checkpoint preservation on budget exhaustion.
-- **5B — Web IDE Ergonomics:**
+- **5A — Security & Guardrails (Completed + Hardened):**
+  - Automatic secret redaction before persisting events, checkpoints, or firing notifications (regex patterns for Anthropic/OpenAI/GitHub/GitLab/Slack/AWS keys, Bearer/Basic headers, URL credentials, private keys, plus exact-match redaction of server runtime secrets).
+  - Control-plane secret stripping (`BURL_TOKEN`, `BURL_DATABASE_URL`, webhook secrets), `Host`/`Origin` CSRF + DNS-rebinding + CSWSH protection, `--allowed-repo-roots` boundary enforcement, git/CLI flag-injection validation, and hardened K8s Pod `securityContext`.
+  - Concurrency queue limit (`--max-concurrent-jobs` / `BURL_MAX_CONCURRENT_JOBS`) with cancellation-aware queueing, plus per-job turn and USD cost budgets (`max_turns`, `max_cost_usd`).
+- **5B — Web IDE Ergonomics (Completed):**
   - Draggable split-pane divider + `localStorage` layout persistence (split ratio, sidebar state, active tabs).
   - Quick File Finder (`Cmd+P` / `Ctrl+P`) & Command Palette (`Cmd+K` / `Ctrl+K`).
   - One-click **Create PR** in `GitDiffPane` (`gh pr create`) + in-browser Settings / Notification test drawer and saved **Job Templates**.
@@ -208,3 +209,23 @@ pub trait JobRunner: Send + Sync {
   - PostgreSQL `LISTEN/NOTIFY` cross-replica live WebSocket fan-out without sticky sessions.
 - **5D — Streaming UX for External CLIs:**
   - Coalesced live-updating assistant message bubble for `agy` / Claude token-by-token `text_delta` streams.
+
+### Phase 6 — Multi-User Identity, RBAC & Enterprise OIDC
+
+*Goal: Evolve Burl from a single-tenant control plane into a collaborative, auditable multi-user engineering platform while keeping single-user local dev frictionless.*
+
+- **6A — Multi-User Identity, Sessions & Ownership Attribution:**
+  - Add `users`, `sessions`, and `api_tokens` tables in `burl-store` (SQLite & PostgreSQL migrations) plus `GET /api/v1/me` and `HttpOnly; SameSite=Lax; Secure` session cookies (replacing URL `?token=` query params for browser WebSockets while retaining personal API bearer tokens for CLI/automation).
+  - Stamp actor identity across the lifecycle: `created_by` and `visibility` (`private` | `shared`) on `jobs`, actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs), and server-backed per-user saved **Job Templates**.
+  - Add user attribution badges, "My Jobs / Team Jobs" sidebar filters, live multi-user presence indicators on open job streams/terminals, and per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection on worktree commits.
+- **6B — Role-Based Access Control (RBAC) & Scoped Permissions:**
+  - Introduce built-in roles (`Admin`, `Operator`, `Developer`, `Approver`, `Viewer`) enforced centrally in Axum middleware and WebSocket upgrade handlers:
+    - **`Viewer`:** Read-only access to shared job timelines, code explorer, and diffs (no job creation, file edits, steering, approvals, or PTY shell access).
+    - **`Approver`:** `Viewer` + permission to resolve `ApprovalRequested` gates and pause/cancel runaway jobs without full host/PTY write access.
+    - **`Developer`:** Launch/manage own jobs, edit worktree files, commit/push/create PRs, steer/approve own runs, and attach to own job terminals within permitted repository roots.
+    - **`Operator` / `Admin`:** Manage all team jobs, global concurrency/cost budgets, allowed repository roots, notification webhooks, user role assignments, and audit logs.
+  - Add an append-only `audit_events` log recording sensitive control-plane actions (logins, token creation/revocation, role changes, tool approvals, terminal attaches, and `git push`/`pr create`).
+- **6C — OIDC / OAuth2 Single Sign-On (SSO):**
+  - Implement standards-based OpenID Connect Authorization Code Flow with PKCE (`openidconnect` crate) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`).
+  - Automatic OIDC Discovery (`/.well-known/openid-configuration`) + JWKS signature verification, Just-In-Time (JIT) user provisioning on first login, and configurable OIDC `groups` / `roles` claim mapping onto Burl RBAC roles (e.g. `--oidc-admin-group`, `--oidc-developer-group`, `--oidc-viewer-group`).
+  - Seamless Web UI login flow ("Sign in with SSO" screen, user profile menu, session expiry/logout handling, and self-service Personal Access Token generation) while preserving zero-config loopback mode and `--trusted-auth-header` compatibility.

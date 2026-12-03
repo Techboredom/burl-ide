@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: burl
       POSTGRES_USER: burl
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-burl-dev-password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment}
     volumes:
       - burl-pg-data:/var/lib/postgresql/data
     healthcheck:
@@ -23,15 +23,16 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${BURL_PORT:-3080}:3080"
+      - "${BURL_BIND_IP:-127.0.0.1}:${BURL_PORT:-3080}:3080"
     environment:
       BURL_HOST: 0.0.0.0
       BURL_PORT: 3080
       BURL_RUNNER: local
       BURL_DATA_DIR: /data
       BURL_DEFAULT_REPO: /workspace
-      BURL_DATABASE_URL: postgres://burl:${POSTGRES_PASSWORD:-burl-dev-password}@postgres:5432/burl
-      BURL_TOKEN: ${BURL_TOKEN:-change-me-in-production}
+      BURL_ALLOWED_REPO_ROOTS: /workspace
+      BURL_DATABASE_URL: postgres://burl:${POSTGRES_PASSWORD}@postgres:5432/burl
+      BURL_TOKEN: ${BURL_TOKEN:?Set BURL_TOKEN in .env or environment}
       BURL_PUBLIC_URL: ${BURL_PUBLIC_URL:-http://localhost:3080}
       BURL_WEBHOOK_URL: ${BURL_WEBHOOK_URL:-}
       BURL_WEBHOOK_SECRET: ${BURL_WEBHOOK_SECRET:-}

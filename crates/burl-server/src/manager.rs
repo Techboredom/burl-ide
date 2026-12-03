@@ -4,14 +4,14 @@ use crate::redact::SecretRedactor;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
-    AgentKind, ApprovalDecisionRequest, BurlError, CreateJobRequest, DashboardEvent, EventPayload,
-    Job, JobEvent, JobRunner, JobStatus, NoticeLevel, Result, ResumeJobRequest, RunSpec,
-    SteerJobRequest, WorkspaceHandle,
+    validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest, BurlError,
+    CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus,
+    NoticeLevel, Result, ResumeJobRequest, RunSpec, SteerJobRequest, WorkspaceHandle,
 };
 use burl_store::JobStore;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,7 @@ const DASHBOARD_CHANNEL_CAPACITY: usize = 512;
 pub struct JobManagerConfig {
     pub runner_name: &'static str,
     pub default_repo_path: PathBuf,
+    pub allowed_repo_roots: Vec<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
@@ -43,6 +44,7 @@ pub struct JobManager {
     notifier: Notifier,
     redactor: Arc<SecretRedactor>,
     default_repo_path: PathBuf,
+    allowed_repo_roots: Vec<PathBuf>,
     max_concurrent_jobs: usize,
     concurrency_limit: Option<Arc<Semaphore>>,
     default_max_turns: Option<u32>,
@@ -54,6 +56,15 @@ pub struct JobManager {
     active_controls: RwLock<HashMap<Uuid, ActiveControl>>,
     pending_approvals: RwLock<HashMap<(Uuid, String), oneshot::Sender<ApprovalDecision>>>,
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
+}
+
+fn is_remote_git_url(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    !trimmed.starts_with('-')
+        && (trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("ssh://")
+            || trimmed.starts_with("git@"))
 }
 
 impl JobManager {
@@ -69,6 +80,12 @@ impl JobManager {
         let concurrency_limit = (config.max_concurrent_jobs > 0)
             .then(|| Arc::new(Semaphore::new(config.max_concurrent_jobs)));
 
+        let allowed_repo_roots = config
+            .allowed_repo_roots
+            .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+
         Arc::new(Self {
             store,
             runner,
@@ -77,6 +94,7 @@ impl JobManager {
             notifier,
             redactor,
             default_repo_path: config.default_repo_path,
+            allowed_repo_roots,
             max_concurrent_jobs: config.max_concurrent_jobs,
             concurrency_limit,
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
@@ -117,6 +135,30 @@ impl JobManager {
 
     pub fn default_max_cost_usd(&self) -> Option<f64> {
         self.default_max_cost_usd
+    }
+
+    fn verify_allowed_repo_path(&self, candidate: &Path) -> Result<()> {
+        if self.allowed_repo_roots.is_empty() {
+            return Ok(());
+        }
+        let canonical = std::fs::canonicalize(candidate).map_err(|_| {
+            BurlError::InvalidRequest(format!(
+                "repository path does not exist or is inaccessible: {}",
+                candidate.display()
+            ))
+        })?;
+        if self
+            .allowed_repo_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            Ok(())
+        } else {
+            Err(BurlError::InvalidRequest(format!(
+                "repository path '{}' is outside configured --allowed-repo-roots",
+                candidate.display()
+            )))
+        }
     }
 
     pub fn subscribe_dashboard(&self) -> broadcast::Receiver<DashboardEvent> {
@@ -253,11 +295,23 @@ impl JobManager {
     }
 
     pub async fn resolve_job_workspace(&self, job_id: Uuid) -> Result<PathBuf> {
+        if self.runner_name == "k8s-pod" {
+            return Err(BurlError::InvalidRequest(
+                "host workspace and PTY access is disabled when running in k8s-pod mode"
+                    .to_string(),
+            ));
+        }
+
         let job = self
             .store
             .get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))?;
+
+        let has_provisioned_ws = job
+            .workspace_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
 
         let path = job
             .workspace_path
@@ -265,6 +319,10 @@ impl JobManager {
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&job.repo_path));
+
+        if !has_provisioned_ws {
+            self.verify_allowed_repo_path(&path)?;
+        }
 
         if !path.exists() {
             return Err(BurlError::InvalidState(format!(
@@ -290,6 +348,38 @@ impl JobManager {
             ));
         }
 
+        if self.runner_name == "k8s-pod" && matches!(req.agent, AgentKind::Native | AgentKind::Acp)
+        {
+            return Err(BurlError::InvalidRequest(format!(
+                "agent '{}' executes on the control-plane host and is disabled in k8s-pod mode; select a containerized CLI agent",
+                req.agent
+            )));
+        }
+
+        let base_branch = match req
+            .base_branch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                validate_git_ref_name(&b)?;
+                Some(b)
+            }
+            None => None,
+        };
+
+        let model = match req
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(m) => {
+                validate_model_name(&m)?;
+                Some(m)
+            }
+            None => None,
+        };
+
         let repo_path = req
             .repo_path
             .as_deref()
@@ -297,6 +387,16 @@ impl JobManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| self.default_repo_path.display().to_string());
+
+        if repo_path.starts_with('-') {
+            return Err(BurlError::InvalidRequest(
+                "repo_path cannot start with '-'".to_string(),
+            ));
+        }
+
+        if !(self.runner_name == "k8s-pod" && is_remote_git_url(&repo_path)) {
+            self.verify_allowed_repo_path(Path::new(&repo_path))?;
+        }
 
         let title = req
             .title
@@ -318,11 +418,11 @@ impl JobManager {
             prompt: req.prompt,
             agent: req.agent,
             repo_path,
-            base_branch: req.base_branch.filter(|s| !s.trim().is_empty()),
+            base_branch,
             worktree_branch: None,
             workspace_path: None,
             command_override: req.command_override.filter(|s| !s.trim().is_empty()),
-            model: req.model.filter(|s| !s.trim().is_empty()),
+            model,
             status: JobStatus::Queued,
             exit_code: None,
             error_message: None,
@@ -960,7 +1060,10 @@ impl JobManager {
                             }
                         }
                         Some(NativeRuntimeUpdate::Checkpoint(cp_json)) => {
-                            if let Err(e) = self.store.save_checkpoint(job_id, &cp_json).await {
+                            let safe_cp = serde_json::from_str::<serde_json::Value>(&cp_json)
+                                .map(|val| self.redactor.redact_json(val).to_string())
+                                .unwrap_or_else(|_| self.redactor.redact_str(&cp_json));
+                            if let Err(e) = self.store.save_checkpoint(job_id, &safe_cp).await {
                                 warn!(job_id = %job_id, error = %e, "failed to save turn checkpoint");
                             }
                         }

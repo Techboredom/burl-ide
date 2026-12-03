@@ -1,4 +1,4 @@
-use burl_core::{BurlError, Result};
+use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -37,6 +37,9 @@ impl PtySession {
             .unwrap_or_else(|| "/bin/sh".to_string());
 
         let mut cmd = CommandBuilder::new(&shell);
+        for secret_key in CONTROL_PLANE_SECRET_ENVS {
+            cmd.env_remove(secret_key);
+        }
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

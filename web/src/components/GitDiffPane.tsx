@@ -27,6 +27,12 @@ interface DiffLine {
   newNum?: number;
 }
 
+function isSafeHttpUrl(url: string | null): url is string {
+  if (!url) return false;
+  const lower = url.trim().toLowerCase();
+  return lower.startsWith("https://") || lower.startsWith("http://");
+}
+
 function parseUnifiedDiff(raw: string): DiffLine[] {
   const lines = raw.split("\n");
   const out: DiffLine[] = [];
@@ -212,7 +218,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         draft: prDraft,
       });
       setPrOpen(false);
-      setPrUrl(res.url);
+      setPrUrl(isSafeHttpUrl(res.url) ? res.url : null);
       setNotice(res.url ? `Pull request created` : res.output || "Pull request created");
     } catch (err) {
       setError(err instanceof Error ? err.message : "PR creation failed");
@@ -452,11 +458,11 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         {(notice || prUrl) && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-900/60 bg-emerald-950/40 px-3 py-1.5 font-mono text-xs text-emerald-200">
             <span>{notice}</span>
-            {prUrl && (
+            {isSafeHttpUrl(prUrl) && (
               <a
                 href={prUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-sans font-medium text-emerald-300 underline hover:text-emerald-200"
               >
                 Open PR
