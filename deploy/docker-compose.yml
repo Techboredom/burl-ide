@@ -1,0 +1,50 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: burl
+      POSTGRES_USER: burl
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-burl-dev-password}
+    volumes:
+      - burl-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U burl -d burl"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  burl:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${BURL_PORT:-3080}:3080"
+    environment:
+      BURL_HOST: 0.0.0.0
+      BURL_PORT: 3080
+      BURL_RUNNER: local
+      BURL_DATA_DIR: /data
+      BURL_DEFAULT_REPO: /workspace
+      BURL_DATABASE_URL: postgres://burl:${POSTGRES_PASSWORD:-burl-dev-password}@postgres:5432/burl
+      BURL_TOKEN: ${BURL_TOKEN:-change-me-in-production}
+      BURL_PUBLIC_URL: ${BURL_PUBLIC_URL:-http://localhost:3080}
+      BURL_WEBHOOK_URL: ${BURL_WEBHOOK_URL:-}
+      BURL_WEBHOOK_SECRET: ${BURL_WEBHOOK_SECRET:-}
+      BURL_SLACK_WEBHOOK_URL: ${BURL_SLACK_WEBHOOK_URL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      BURL_LLM_BASE_URL: ${BURL_LLM_BASE_URL:-}
+      BURL_LLM_API_KEY: ${BURL_LLM_API_KEY:-}
+      BURL_LLM_MODEL: ${BURL_LLM_MODEL:-}
+    volumes:
+      - burl-data:/data
+      - ${BURL_HOST_REPO:-..}:/workspace
+
+volumes:
+  burl-pg-data:
+  burl-data:

@@ -72,7 +72,10 @@ export function App() {
 
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("job");
+  });
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [newJobOpen, setNewJobOpen] = useState(false);
@@ -461,7 +464,8 @@ export function App() {
             <span className="font-semibold tracking-tight text-zinc-100">Burl</span>
             {serverInfo && (
               <span className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 sm:inline">
-                {serverInfo.runner} · v{serverInfo.version}
+                {serverInfo.runner} · {serverInfo.store} · v{serverInfo.version}
+                {serverInfo.notifications_enabled ? " · alerts on" : ""}
               </span>
             )}
           </div>

@@ -1,0 +1,39 @@
+{{- if .Values.networkPolicy.enabled }}
+# Isolate spawned Burl agent Pods: deny all inbound traffic and block cloud metadata egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "burl.fullname" . }}-agent-isolation
+  namespace: {{ default .Release.Namespace .Values.config.k8s.namespace }}
+  labels:
+    {{- include "burl.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: burl
+      app.kubernetes.io/component: agent-job
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    # Allow DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow outbound HTTPS/SSH/Git while blocking cloud instance metadata IP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- if .Values.networkPolicy.blockMetadataIp }}
+            except:
+              - 169.254.169.254/32
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 22
+{{- end }}

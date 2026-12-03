@@ -1,3 +1,4 @@
+use crate::notify::Notifier;
 use crate::pty::PtyManager;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
@@ -6,7 +7,7 @@ use burl_core::{
     Job, JobEvent, JobRunner, JobStatus, NoticeLevel, Result, ResumeJobRequest, RunSpec,
     SteerJobRequest, WorkspaceHandle,
 };
-use burl_store::SqliteStore;
+use burl_store::JobStore;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,9 +27,11 @@ struct ActiveControl {
 }
 
 pub struct JobManager {
-    store: SqliteStore,
+    store: JobStore,
     runner: Arc<dyn JobRunner>,
+    runner_name: &'static str,
     pty: Arc<PtyManager>,
+    notifier: Notifier,
     default_repo_path: PathBuf,
     job_channels: RwLock<HashMap<Uuid, broadcast::Sender<JobEvent>>>,
     dashboard_tx: broadcast::Sender<DashboardEvent>,
@@ -40,16 +43,20 @@ pub struct JobManager {
 
 impl JobManager {
     pub fn new(
-        store: SqliteStore,
+        store: JobStore,
         runner: Arc<dyn JobRunner>,
+        runner_name: &'static str,
         default_repo_path: PathBuf,
         pty: Arc<PtyManager>,
+        notifier: Notifier,
     ) -> Arc<Self> {
         let (dashboard_tx, _) = broadcast::channel(DASHBOARD_CHANNEL_CAPACITY);
         Arc::new(Self {
             store,
             runner,
+            runner_name,
             pty,
+            notifier,
             default_repo_path,
             job_channels: RwLock::new(HashMap::new()),
             dashboard_tx,
@@ -60,8 +67,16 @@ impl JobManager {
         })
     }
 
-    pub fn store(&self) -> &SqliteStore {
+    pub fn store(&self) -> &JobStore {
         &self.store
+    }
+
+    pub fn runner_name(&self) -> &'static str {
+        self.runner_name
+    }
+
+    pub fn notifier(&self) -> &Notifier {
+        &self.notifier
     }
 
     pub fn default_repo_path(&self) -> &PathBuf {
@@ -159,6 +174,9 @@ impl JobManager {
         let _ = self.dashboard_tx.send(DashboardEvent::JobUpdated {
             job: updated.clone(),
         });
+        if to.is_terminal() {
+            self.notifier.notify_terminal(&updated);
+        }
         Ok(updated)
     }
 
@@ -534,7 +552,7 @@ impl JobManager {
             .await
             .insert((job_id, req.request_id.clone()), req.reply_tx);
 
-        let _ = self
+        if let Ok(updated) = self
             .transition_status(
                 job_id,
                 Some(JobStatus::Running),
@@ -543,7 +561,15 @@ impl JobManager {
                 None,
                 None,
             )
-            .await;
+            .await
+        {
+            self.notifier.notify_approval_requested(
+                &updated,
+                &req.request_id,
+                &req.tool,
+                &req.title,
+            );
+        }
     }
 
     async fn execute_job(

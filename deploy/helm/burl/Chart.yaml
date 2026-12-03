@@ -1,0 +1,12 @@
+apiVersion: v2
+name: burl
+description: Rust-based web IDE and control plane for long-running agentic coding jobs
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - ai
+  - coding-agent
+  - ide
+  - rust
+  - kubernetes

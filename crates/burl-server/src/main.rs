@@ -1,17 +1,21 @@
 mod api;
 mod assets;
 mod manager;
+mod notify;
 mod pty;
 mod workspace;
 
 use crate::api::AppState;
 use crate::manager::JobManager;
+use crate::notify::{NotificationConfig, Notifier};
 use crate::pty::PtyManager;
 use anyhow::{bail, Result};
 use axum::Router;
+use burl_core::JobRunner;
+use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
 use burl_runner_local::LocalWorktreeRunner;
-use burl_store::SqliteStore;
-use clap::{Parser, Subcommand};
+use burl_store::JobStore;
+use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +41,12 @@ enum Commands {
     Serve(ServeArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RunnerMode {
+    Local,
+    K8s,
+}
+
 #[derive(Parser, Clone)]
 struct ServeArgs {
     /// Host IP to bind to
@@ -47,11 +57,20 @@ struct ServeArgs {
     #[arg(short, long, env = "BURL_PORT", default_value_t = 3080)]
     port: u16,
 
-    /// Directory for SQLite state and git worktrees
+    /// Directory for SQLite state and local git worktrees
     #[arg(long, env = "BURL_DATA_DIR", default_value = ".burl-data")]
     data_dir: PathBuf,
 
-    /// Default repository path pre-filled in the UI
+    /// Optional PostgreSQL connection URL (e.g. postgres://user:pass@host/burl) for stateless/HA mode.
+    /// Defaults to embedded SQLite WAL at <data-dir>/burl.db.
+    #[arg(long, env = "BURL_DATABASE_URL")]
+    database_url: Option<String>,
+
+    /// Execution runner backend: `local` (git worktrees) or `k8s` (Kubernetes Pods)
+    #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
+    runner: RunnerMode,
+
+    /// Default repository path or git URL pre-filled in the UI
     #[arg(long, env = "BURL_DEFAULT_REPO")]
     default_repo: Option<PathBuf>,
 
@@ -59,16 +78,80 @@ struct ServeArgs {
     #[arg(long, env = "BURL_TOKEN")]
     token: Option<String>,
 
+    /// Trusted identity HTTP header set by an auth proxy (e.g. Tailscale-User-Login, Cf-Access-Authenticated-User-Email)
+    #[arg(long, env = "BURL_TRUSTED_AUTH_HEADER")]
+    trusted_auth_header: Option<String>,
+
     /// Allow binding to a non-loopback address without --token (only use behind trusted auth proxy)
     #[arg(long, env = "BURL_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
     allow_insecure_no_auth: bool,
+
+    // --- Kubernetes Runner options ---
+    /// Kubernetes namespace for spawned agent Pods
+    #[arg(long, env = "BURL_K8S_NAMESPACE", default_value = "default")]
+    k8s_namespace: String,
+
+    /// Container image for Kubernetes agent Pods
+    #[arg(
+        long,
+        env = "BURL_K8S_IMAGE",
+        default_value = "ghcr.io/burl-dev/burl-agent:latest"
+    )]
+    k8s_image: String,
+
+    /// Optional ServiceAccount name attached to agent Pods
+    #[arg(long, env = "BURL_K8S_SERVICE_ACCOUNT")]
+    k8s_service_account: Option<String>,
+
+    /// Optional Kubernetes Secret name injected via envFrom into agent Pods
+    #[arg(long, env = "BURL_K8S_SECRET_NAME")]
+    k8s_secret_name: Option<String>,
+
+    /// Optional PVC name mounted at /workspace (with per-job subPath)
+    #[arg(long, env = "BURL_K8S_PVC_NAME")]
+    k8s_pvc_name: Option<String>,
+
+    /// CPU request per agent Pod
+    #[arg(long, env = "BURL_K8S_CPU_REQUEST", default_value = "250m")]
+    k8s_cpu_request: String,
+
+    /// CPU limit per agent Pod
+    #[arg(long, env = "BURL_K8S_CPU_LIMIT", default_value = "2")]
+    k8s_cpu_limit: String,
+
+    /// Memory request per agent Pod
+    #[arg(long, env = "BURL_K8S_MEMORY_REQUEST", default_value = "512Mi")]
+    k8s_memory_request: String,
+
+    /// Memory limit per agent Pod
+    #[arg(long, env = "BURL_K8S_MEMORY_LIMIT", default_value = "4Gi")]
+    k8s_memory_limit: String,
+
+    // --- Outbound Notification options ---
+    /// Generic JSON webhook URL fired on job completion and approval requests
+    #[arg(long, env = "BURL_WEBHOOK_URL")]
+    webhook_url: Option<String>,
+
+    /// Optional shared secret sent in the `X-Burl-Webhook-Secret` header
+    #[arg(long, env = "BURL_WEBHOOK_SECRET")]
+    webhook_secret: Option<String>,
+
+    /// Slack Incoming Webhook URL for rich job completion & approval alerts
+    #[arg(long, env = "BURL_SLACK_WEBHOOK_URL")]
+    slack_webhook_url: Option<String>,
+
+    /// Public base URL of this Burl instance (used for links inside notifications)
+    #[arg(long, env = "BURL_PUBLIC_URL")]
+    public_url: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("burl_server=info,burl_runner_local=info,tower_http=info")
+            EnvFilter::new(
+                "burl_server=info,burl_runner_local=info,burl_runner_k8s=info,tower_http=info",
+            )
         }))
         .init();
 
@@ -86,46 +169,138 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let trusted_auth_header = args
+        .trusted_auth_header
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
 
-    if !args.host.is_loopback() && token.is_none() && !args.allow_insecure_no_auth {
+    let has_auth = token.is_some() || trusted_auth_header.is_some();
+    if !args.host.is_loopback() && !has_auth && !args.allow_insecure_no_auth {
         bail!(
-            "Refusing to bind to non-loopback address {} without --token (or BURL_TOKEN). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
+            "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN) or --trusted-auth-header (BURL_TRUSTED_AUTH_HEADER). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
             args.host
         );
     }
 
-    if token.is_none() && !args.host.is_loopback() {
+    if !has_auth && !args.host.is_loopback() {
         warn!(
             "Running without authentication on non-loopback address {}",
             args.host
         );
     }
 
-    std::fs::create_dir_all(&args.data_dir)?;
-    let db_path = args.data_dir.join("burl.db");
-    let worktrees_dir = args.data_dir.join("worktrees");
+    let store = match args
+        .database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pg_url) => {
+            info!("Connecting to PostgreSQL job store…");
+            JobStore::connect_postgres(pg_url).await?
+        }
+        None => {
+            std::fs::create_dir_all(&args.data_dir)?;
+            let db_path = args.data_dir.join("burl.db");
+            JobStore::connect_sqlite(&db_path).await?
+        }
+    };
 
-    let store = SqliteStore::connect(&db_path).await?;
-    let interrupted = store.mark_interrupted_jobs().await?;
-    if !interrupted.is_empty() {
-        warn!(
-            count = interrupted.len(),
-            "marked active local jobs from previous server run as interrupted"
+    let (runner, runner_name): (Arc<dyn JobRunner>, &'static str) = match args.runner {
+        RunnerMode::Local => {
+            std::fs::create_dir_all(&args.data_dir)?;
+            let worktrees_dir = args.data_dir.join("worktrees");
+            (
+                Arc::new(LocalWorktreeRunner::new(worktrees_dir)?),
+                "local-worktree",
+            )
+        }
+        RunnerMode::K8s => {
+            let cfg = K8sRunnerConfig {
+                namespace: args.k8s_namespace.clone(),
+                image: args.k8s_image.clone(),
+                service_account: args.k8s_service_account.clone(),
+                secret_name: args.k8s_secret_name.clone(),
+                pvc_name: args.k8s_pvc_name.clone(),
+                cpu_request: args.k8s_cpu_request.clone(),
+                cpu_limit: args.k8s_cpu_limit.clone(),
+                memory_request: args.k8s_memory_request.clone(),
+                memory_limit: args.k8s_memory_limit.clone(),
+                ..Default::default()
+            };
+            info!(
+                namespace = %cfg.namespace,
+                image = %cfg.image,
+                "initializing Kubernetes Pod runner"
+            );
+            (Arc::new(K8sPodRunner::try_default(cfg).await?), "k8s-pod")
+        }
+    };
+
+    let recovered = runner.reconcile().await.unwrap_or_else(|e| {
+        warn!(error = %e, "startup runner reconciliation failed");
+        Vec::new()
+    });
+    let keep_active_ids: Vec<_> = recovered
+        .iter()
+        .filter(|r| r.still_running)
+        .map(|r| r.job_id)
+        .collect();
+    if !keep_active_ids.is_empty() {
+        info!(
+            count = keep_active_ids.len(),
+            "reconciled still-running cluster jobs on startup"
         );
     }
 
-    let runner = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
+    let interrupted = store.mark_interrupted_jobs(&keep_active_ids).await?;
+    if !interrupted.is_empty() {
+        warn!(
+            count = interrupted.len(),
+            "marked stale active jobs from previous server run as interrupted"
+        );
+    }
+
     let default_repo = match args.default_repo {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
 
+    let notifier = Notifier::new(NotificationConfig {
+        webhook_url: args
+            .webhook_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        webhook_secret: args
+            .webhook_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        slack_webhook_url: args
+            .slack_webhook_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        public_url: args
+            .public_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    });
+
     let pty = PtyManager::new();
-    let manager = JobManager::new(store, runner, default_repo.clone(), Arc::clone(&pty));
+    let store_backend = store.backend_name();
+    let notifications_enabled = notifier.is_enabled();
+    let manager = JobManager::new(
+        store,
+        runner,
+        runner_name,
+        default_repo.clone(),
+        Arc::clone(&pty),
+        notifier,
+    );
     let state = AppState {
         manager,
         pty,
         auth_token: token.clone(),
+        trusted_auth_header: trusted_auth_header.clone(),
     };
 
     let cors = CorsLayer::new()
@@ -143,10 +318,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     info!("Burl server listening on http://{addr}");
+    info!(
+        "Runner: {runner_name} · Store: {store_backend} · Notifications: {notifications_enabled}"
+    );
     info!("Default repository path: {}", default_repo.display());
-    info!("Data directory: {}", args.data_dir.display());
-    if token.is_some() {
-        info!("Authentication: Bearer token enabled");
+    if token.is_some() || trusted_auth_header.is_some() {
+        info!(
+            bearer = token.is_some(),
+            trusted_header = ?trusted_auth_header,
+            "Authentication enabled"
+        );
     } else {
         info!("Authentication: disabled (loopback dev mode)");
     }

@@ -1,0 +1,84 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/burl-dev/burl
+  pullPolicy: IfNotPresent
+  tag: "0.1.0"
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 3080
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/websocket-services: "burl"
+  hosts:
+    - host: burl.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1
+    memory: 512Mi
+
+config:
+  # Runner backend: "k8s" (recommended in Kubernetes) or "local"
+  runner: k8s
+  # Default repository URL or path pre-filled in the Web UI
+  defaultRepo: ""
+  # Public URL used for clickable links in Slack/webhook notifications
+  publicUrl: ""
+  # Optional trusted proxy header (e.g. "Cf-Access-Authenticated-User-Email" or "Tailscale-User-Login")
+  trustedAuthHeader: ""
+
+  # Kubernetes agent Pod configuration (used when runner == "k8s")
+  k8s:
+    # Leave empty to use the Helm release namespace
+    namespace: ""
+    image: ghcr.io/burl-dev/burl-agent:0.1.0
+    serviceAccount: ""
+    # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
+    secretName: ""
+    # Optional RWX PVC mounted at /workspace (with per-job subPath); emptyDir is used if omitted
+    pvcName: ""
+    cpuRequest: "250m"
+    cpuLimit: "2"
+    memoryRequest: "512Mi"
+    memoryLimit: "4Gi"
+
+# Existing Kubernetes Secret containing sensitive runtime variables:
+#   BURL_TOKEN, BURL_DATABASE_URL, BURL_WEBHOOK_URL, BURL_WEBHOOK_SECRET,
+#   BURL_SLACK_WEBHOOK_URL, ANTHROPIC_API_KEY, OPENAI_API_KEY
+existingSecret: ""
+
+# Inline secret values (only used when existingSecret is empty; prefer existingSecret / ExternalSecrets in prod)
+secrets:
+  burlToken: ""
+  databaseUrl: ""
+  webhookUrl: ""
+  webhookSecret: ""
+  slackWebhookUrl: ""
+
+networkPolicy:
+  enabled: true
+  # Block cloud instance metadata service (169.254.169.254/32) from agent Pods
+  blockMetadataIp: true

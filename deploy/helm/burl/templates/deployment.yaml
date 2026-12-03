@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "burl.fullname" . }}
+  labels:
+    {{- include "burl.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "burl.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "burl.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "burl.serviceAccountName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: burl
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
+          env:
+            - name: BURL_HOST
+              value: "0.0.0.0"
+            - name: BURL_PORT
+              value: {{ .Values.service.targetPort | quote }}
+            - name: BURL_RUNNER
+              value: {{ .Values.config.runner | quote }}
+            - name: BURL_K8S_NAMESPACE
+              value: {{ default .Release.Namespace .Values.config.k8s.namespace | quote }}
+            - name: BURL_K8S_IMAGE
+              value: {{ .Values.config.k8s.image | quote }}
+            - name: BURL_K8S_CPU_REQUEST
+              value: {{ .Values.config.k8s.cpuRequest | quote }}
+            - name: BURL_K8S_CPU_LIMIT
+              value: {{ .Values.config.k8s.cpuLimit | quote }}
+            - name: BURL_K8S_MEMORY_REQUEST
+              value: {{ .Values.config.k8s.memoryRequest | quote }}
+            - name: BURL_K8S_MEMORY_LIMIT
+              value: {{ .Values.config.k8s.memoryLimit | quote }}
+            {{- if .Values.config.defaultRepo }}
+            - name: BURL_DEFAULT_REPO
+              value: {{ .Values.config.defaultRepo | quote }}
+            {{- end }}
+            {{- if .Values.config.publicUrl }}
+            - name: BURL_PUBLIC_URL
+              value: {{ .Values.config.publicUrl | quote }}
+            {{- end }}
+            {{- if .Values.config.trustedAuthHeader }}
+            - name: BURL_TRUSTED_AUTH_HEADER
+              value: {{ .Values.config.trustedAuthHeader | quote }}
+            {{- end }}
+            {{- if .Values.config.k8s.serviceAccount }}
+            - name: BURL_K8S_SERVICE_ACCOUNT
+              value: {{ .Values.config.k8s.serviceAccount | quote }}
+            {{- end }}
+            {{- if .Values.config.k8s.secretName }}
+            - name: BURL_K8S_SECRET_NAME
+              value: {{ .Values.config.k8s.secretName | quote }}
+            {{- end }}
+            {{- if .Values.config.k8s.pvcName }}
+            - name: BURL_K8S_PVC_NAME
+              value: {{ .Values.config.k8s.pvcName | quote }}
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "burl.secretName" . }}
+                optional: true
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

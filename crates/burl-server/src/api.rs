@@ -24,11 +24,13 @@ pub struct AppState {
     pub manager: Arc<JobManager>,
     pub pty: Arc<PtyManager>,
     pub auth_token: Option<String>,
+    pub trusted_auth_header: Option<String>,
 }
 
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/info", get(server_info))
+        .route("/notifications/test", post(test_notifications))
         .route("/agents", get(list_agents))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}", get(get_job).delete(delete_job))
@@ -61,36 +63,50 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(expected) = state.auth_token.as_deref() else {
-        return next.run(req).await;
-    };
-
-    let header_ok = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|tok| tok == expected)
-        .unwrap_or(false);
-
-    if header_ok {
+    if state.auth_token.is_none() && state.trusted_auth_header.is_none() {
         return next.run(req).await;
     }
 
-    let query_ok = req
-        .uri()
-        .query()
-        .map(|q| {
-            q.split('&').any(|pair| {
-                pair.split_once('=')
-                    .map(|(k, v)| k == "token" && v == expected)
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+    if let Some(trusted_header) = state.trusted_auth_header.as_deref() {
+        let trusted_ok = req
+            .headers()
+            .get(trusted_header)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if trusted_ok {
+            return next.run(req).await;
+        }
+    }
 
-    if query_ok {
-        return next.run(req).await;
+    if let Some(expected) = state.auth_token.as_deref() {
+        let header_ok = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|tok| tok == expected)
+            .unwrap_or(false);
+
+        if header_ok {
+            return next.run(req).await;
+        }
+
+        let query_ok = req
+            .uri()
+            .query()
+            .map(|q| {
+                q.split('&').any(|pair| {
+                    pair.split_once('=')
+                        .map(|(k, v)| k == "token" && v == expected)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+
+        if query_ok {
+            return next.run(req).await;
+        }
     }
 
     (
@@ -111,7 +127,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        auth_required: state.auth_token.is_some(),
+        auth_required: state.auth_token.is_some() || state.trusted_auth_header.is_some(),
     })
 }
 
@@ -120,14 +136,28 @@ struct ServerInfoResponse {
     version: &'static str,
     default_repo_path: String,
     runner: &'static str,
+    store: &'static str,
+    notifications_enabled: bool,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
     Json(ServerInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
         default_repo_path: state.manager.default_repo_path().display().to_string(),
-        runner: "local-worktree",
+        runner: state.manager.runner_name(),
+        store: state.manager.store().backend_name(),
+        notifications_enabled: state.manager.notifier().is_enabled(),
     })
+}
+
+async fn test_notifications(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    match state.manager.notifier().send_test_ping().await {
+        Ok(channels) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "delivered": channels,
+        }))),
+        Err(msg) => Err(ApiError(BurlError::InvalidRequest(msg))),
+    }
 }
 
 async fn list_agents() -> Json<serde_json::Value> {
