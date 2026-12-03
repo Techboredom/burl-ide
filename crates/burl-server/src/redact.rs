@@ -1,0 +1,299 @@
+use burl_core::EventPayload;
+use regex::Regex;
+use serde_json::Value;
+
+struct RedactRule {
+    regex: Regex,
+    replacement: &'static str,
+}
+
+/// Redacts well-known secret formats (API keys, cloud/git/Slack tokens, Bearer headers,
+/// URL passwords, PEM private keys) as well as exact server runtime secrets before
+/// events are stored in SQLite/Postgres or broadcast over WebSockets.
+pub struct SecretRedactor {
+    exact_secrets: Vec<String>,
+    rules: Vec<RedactRule>,
+}
+
+impl SecretRedactor {
+    pub fn new(extra_secrets: impl IntoIterator<Item = String>) -> Self {
+        let mut exact_secrets: Vec<String> = extra_secrets
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 8)
+            .collect();
+
+        // Automatically capture sensitive process environment variables
+        for env_key in [
+            "BURL_TOKEN",
+            "BURL_WEBHOOK_SECRET",
+            "BURL_DATABASE_URL",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "BURL_LLM_API_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GITLAB_TOKEN",
+        ] {
+            if let Ok(val) = std::env::var(env_key) {
+                let trimmed = val.trim();
+                if trimmed.len() >= 8 {
+                    exact_secrets.push(trimmed.to_string());
+                }
+            }
+        }
+
+        // Longest secrets first so substrings don't partially redact longer tokens
+        exact_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        exact_secrets.dedup();
+
+        let rules = vec![
+            RedactRule {
+                regex: Regex::new(
+                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                replacement: "[REDACTED:PRIVATE_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"sk-ant-[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:ANTHROPIC_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}").unwrap(),
+                replacement: "[REDACTED:OPENAI_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}").unwrap(),
+                replacement: "[REDACTED:GITHUB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
+                replacement: "[REDACTED:GITHUB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"glpat-[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:GITLAB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
+                replacement: "[REDACTED:SLACK_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
+                replacement: "[REDACTED:SLACK_WEBHOOK]",
+            },
+            RedactRule {
+                regex: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+                replacement: "[REDACTED:AWS_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"(?i)(Authorization:\s*(?:Bearer|Basic)\s+)[^\s\x22']+").unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+            RedactRule {
+                regex: Regex::new(r"(postgres(?:ql)?|https?|ssh)://([^:/@\s]+):([^@\s]+)@").unwrap(),
+                replacement: "${1}://${2}:[REDACTED]@",
+            },
+            RedactRule {
+                regex: Regex::new(
+                    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|WEBHOOK_SECRET|PASSWORD)\s*=\s*)([^\s\x22';]{8,})",
+                )
+                .unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+        ];
+
+        Self {
+            exact_secrets,
+            rules,
+        }
+    }
+
+    pub fn redact_str(&self, input: &str) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+
+        let mut out = input.to_string();
+        for secret in &self.exact_secrets {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "[REDACTED:SECRET]");
+            }
+        }
+
+        for rule in &self.rules {
+            if rule.regex.is_match(&out) {
+                out = rule.regex.replace_all(&out, rule.replacement).into_owned();
+            }
+        }
+        out
+    }
+
+    pub fn redact_json(&self, val: Value) -> Value {
+        match val {
+            Value::String(s) => Value::String(self.redact_str(&s)),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|v| self.redact_json(v)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, self.redact_json(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    pub fn redact_payload(&self, payload: EventPayload) -> EventPayload {
+        match payload {
+            EventPayload::StatusChanged { from, to, message } => EventPayload::StatusChanged {
+                from,
+                to,
+                message: message.map(|m| self.redact_str(&m)),
+            },
+            EventPayload::RawOutput { stream, text } => EventPayload::RawOutput {
+                stream,
+                text: self.redact_str(&text),
+            },
+            EventPayload::AgentMessage { role, text } => EventPayload::AgentMessage {
+                role,
+                text: self.redact_str(&text),
+            },
+            EventPayload::Thinking { text } => EventPayload::Thinking {
+                text: self.redact_str(&text),
+            },
+            EventPayload::PlanUpdated { entries } => EventPayload::PlanUpdated {
+                entries: entries
+                    .into_iter()
+                    .map(|mut e| {
+                        e.content = self.redact_str(&e.content);
+                        e
+                    })
+                    .collect(),
+            },
+            EventPayload::ToolCallStarted {
+                call_id,
+                tool,
+                input,
+            } => EventPayload::ToolCallStarted {
+                call_id,
+                tool,
+                input: self.redact_json(input),
+            },
+            EventPayload::ToolCallFinished {
+                call_id,
+                tool,
+                output,
+                is_error,
+            } => EventPayload::ToolCallFinished {
+                call_id,
+                tool,
+                output: output.map(|o| self.redact_str(&o)),
+                is_error,
+            },
+            EventPayload::ApprovalRequested {
+                request_id,
+                tool,
+                title,
+                input,
+            } => EventPayload::ApprovalRequested {
+                request_id,
+                tool,
+                title: self.redact_str(&title),
+                input: self.redact_json(input),
+            },
+            EventPayload::ApprovalResolved {
+                request_id,
+                approved,
+                note,
+            } => EventPayload::ApprovalResolved {
+                request_id,
+                approved,
+                note: note.map(|n| self.redact_str(&n)),
+            },
+            EventPayload::SteeringInjected { message } => EventPayload::SteeringInjected {
+                message: self.redact_str(&message),
+            },
+            EventPayload::UsageUpdated { .. } => payload,
+            EventPayload::SystemNotice { level, message } => EventPayload::SystemNotice {
+                level,
+                message: self.redact_str(&message),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burl_core::OutputStream;
+    use serde_json::json;
+
+    #[test]
+    fn redacts_provider_keys_tokens_and_urls() {
+        let r = SecretRedactor::new(["my-custom-runtime-token-999".to_string()]);
+
+        let sample = concat!(
+            "ANTHROPIC=sk-ant-api03-abcdefghijklmnopqrstuvwx ",
+            "OPENAI=sk-proj-1234567890abcdefghijklmno ",
+            "GH=ghp_1234567890abcdefghijklmnop ",
+            "AWS=AKIAIOSFODNN7EXAMPLE ",
+            "PG=postgres://burl:superpass@db.internal:5432/burl ",
+            "HDR=Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc ",
+            "EXACT=my-custom-runtime-token-999"
+        );
+        let redacted = r.redact_str(sample);
+
+        assert!(redacted.contains("[REDACTED:ANTHROPIC_KEY]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED:OPENAI_KEY]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED:GITHUB_TOKEN]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED:AWS_KEY]"), "{redacted}");
+        assert!(
+            redacted.contains("postgres://burl:[REDACTED]@db.internal:5432/burl"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("Authorization: Bearer [REDACTED]"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("[REDACTED:SECRET]"), "{redacted}");
+        assert!(!redacted.contains("superpass"));
+        assert!(!redacted.contains("my-custom-runtime-token-999"));
+    }
+
+    #[test]
+    fn redacts_nested_json_tool_inputs_without_mangling_normal_text() {
+        let r = SecretRedactor::new(Vec::<String>::new());
+        let ev = EventPayload::ToolCallStarted {
+            call_id: Some("c1".to_string()),
+            tool: "run_command".to_string(),
+            input: json!({
+                "command": "curl -H 'Authorization: Bearer topsecret12345' https://api.example.com",
+                "note": "normal text stays intact"
+            }),
+        };
+
+        let out = r.redact_payload(ev);
+        match out {
+            EventPayload::ToolCallStarted { input, .. } => {
+                let cmd = input["command"].as_str().unwrap();
+                assert!(!cmd.contains("topsecret12345"));
+                assert!(cmd.contains("Authorization: Bearer [REDACTED]"));
+                assert_eq!(input["note"].as_str().unwrap(), "normal text stays intact");
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let plain = r.redact_payload(EventPayload::RawOutput {
+            stream: OutputStream::Stdout,
+            text: "cargo test --workspace passed 10 tests".to_string(),
+        });
+        match plain {
+            EventPayload::RawOutput { text, .. } => {
+                assert_eq!(text, "cargo test --workspace passed 10 tests");
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+}

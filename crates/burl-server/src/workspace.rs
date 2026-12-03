@@ -7,6 +7,7 @@ use tokio::process::Command;
 
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const MAX_UNTRACKED_DIFF_FILES: usize = 25;
+const MAX_INDEX_FILES: usize = 3000;
 
 #[derive(Debug, Serialize)]
 pub struct FileEntry {
@@ -70,6 +71,23 @@ pub struct GitActionResponse {
     pub output: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GitCreatePrRequest {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub base: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitCreatePrResponse {
+    pub ok: bool,
+    pub url: Option<String>,
+    pub output: String,
+}
+
 pub fn list_directory(workspace: &Path, rel_path: &str) -> Result<Vec<FileEntry>> {
     let rel = if rel_path.trim().is_empty() {
         "."
@@ -119,6 +137,63 @@ pub fn list_directory(workspace: &Path, rel_path: &str) -> Result<Vec<FileEntry>
     });
 
     Ok(entries)
+}
+
+/// Recursively indexes up to `MAX_INDEX_FILES` relative file paths inside `workspace`
+/// for instant `Cmd+P` quick file search, skipping noisy build/dependency directories.
+pub fn list_file_index(workspace: &Path) -> Result<Vec<String>> {
+    let canonical_root =
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut files = Vec::new();
+    let mut stack = vec![canonical_root.clone()];
+
+    while let Some(dir) = stack.pop() {
+        if files.len() >= MAX_INDEX_FILES {
+            break;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for item in entries.flatten() {
+            if files.len() >= MAX_INDEX_FILES {
+                break;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let path = item.path();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    "node_modules"
+                        | "target"
+                        | ".burl-data"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if meta.is_file() {
+                if let Ok(rel) = path.strip_prefix(&canonical_root) {
+                    files.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+
+    files.sort_by_key(|a| a.to_lowercase());
+    Ok(files)
 }
 
 pub fn read_workspace_file(workspace: &Path, rel_path: &str) -> Result<FileContentResponse> {
@@ -457,6 +532,72 @@ pub async fn git_push(workspace: &Path) -> Result<GitActionResponse> {
 
     Ok(GitActionResponse {
         ok: true,
+        output: combined,
+    })
+}
+
+pub async fn git_create_pr(
+    workspace: &Path,
+    req: &GitCreatePrRequest,
+) -> Result<GitCreatePrResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(BurlError::InvalidRequest(
+            "PR title cannot be empty".to_string(),
+        ));
+    }
+
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(workspace)
+        .args(["pr", "create", "--title", title, "--body", req.body.trim()]);
+
+    if let Some(base) = req.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--base", base]);
+    }
+    if req.draft {
+        cmd.arg("--draft");
+    }
+
+    let out = cmd.output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BurlError::InvalidRequest(
+                "GitHub CLI (`gh`) not found on PATH. Install `gh` and run `gh auth login` to create PRs directly from Burl."
+                    .to_string(),
+            )
+        } else {
+            BurlError::Io(e)
+        }
+    })?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let combined = [stdout.as_str(), stderr.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if !out.status.success() {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            "gh pr create failed".to_string()
+        } else {
+            combined
+        }));
+    }
+
+    let url = combined
+        .split_whitespace()
+        .find(|tok| tok.starts_with("https://") || tok.starts_with("http://"))
+        .map(ToString::to_string);
+
+    Ok(GitCreatePrResponse {
+        ok: true,
+        url,
         output: combined,
     })
 }

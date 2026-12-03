@@ -21,6 +21,7 @@ clap.workspace = true
 futures-util.workspace = true
 mime_guess.workspace = true
 portable-pty.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true

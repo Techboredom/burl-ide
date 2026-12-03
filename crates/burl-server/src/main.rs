@@ -3,12 +3,14 @@ mod assets;
 mod manager;
 mod notify;
 mod pty;
+mod redact;
 mod workspace;
 
 use crate::api::AppState;
-use crate::manager::JobManager;
+use crate::manager::{JobManager, JobManagerConfig};
 use crate::notify::{NotificationConfig, Notifier};
 use crate::pty::PtyManager;
+use crate::redact::SecretRedactor;
 use anyhow::{bail, Result};
 use axum::Router;
 use burl_core::JobRunner;
@@ -85,6 +87,19 @@ struct ServeArgs {
     /// Allow binding to a non-loopback address without --token (only use behind trusted auth proxy)
     #[arg(long, env = "BURL_ALLOW_INSECURE_NO_AUTH", default_value_t = false)]
     allow_insecure_no_auth: bool,
+
+    // --- Guardrails & Concurrency options ---
+    /// Maximum number of concurrently executing jobs (excess jobs wait in queue; 0 = unlimited)
+    #[arg(long, env = "BURL_MAX_CONCURRENT_JOBS", default_value_t = 4)]
+    max_concurrent_jobs: usize,
+
+    /// Optional default maximum turns per job when not explicitly set on job creation
+    #[arg(long, env = "BURL_DEFAULT_MAX_TURNS")]
+    default_max_turns: Option<u32>,
+
+    /// Optional default maximum estimated cost (USD) per job when not explicitly set on job creation
+    #[arg(long, env = "BURL_DEFAULT_MAX_COST_USD")]
+    default_max_cost_usd: Option<f64>,
 
     // --- Kubernetes Runner options ---
     /// Kubernetes namespace for spawned agent Pods
@@ -189,12 +204,14 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         );
     }
 
-    let store = match args
+    let database_url_clean = args
         .database_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .map(ToString::to_string);
+
+    let store = match database_url_clean.as_deref() {
         Some(pg_url) => {
             info!("Connecting to PostgreSQL job store…");
             JobStore::connect_postgres(pg_url).await?
@@ -266,23 +283,39 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         None => std::env::current_dir()?,
     };
 
+    let webhook_url = args
+        .webhook_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let webhook_secret = args
+        .webhook_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let slack_webhook_url = args
+        .slack_webhook_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let public_url = args
+        .public_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let runtime_secrets: Vec<String> = [
+        token.clone(),
+        webhook_secret.clone(),
+        database_url_clean.clone(),
+        slack_webhook_url.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let redactor = Arc::new(SecretRedactor::new(runtime_secrets));
+
     let notifier = Notifier::new(NotificationConfig {
-        webhook_url: args
-            .webhook_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        webhook_secret: args
-            .webhook_secret
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        slack_webhook_url: args
-            .slack_webhook_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        public_url: args
-            .public_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        webhook_url,
+        webhook_secret,
+        slack_webhook_url,
+        public_url,
     });
 
     let pty = PtyManager::new();
@@ -291,10 +324,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let manager = JobManager::new(
         store,
         runner,
-        runner_name,
-        default_repo.clone(),
         Arc::clone(&pty),
         notifier,
+        redactor,
+        JobManagerConfig {
+            runner_name,
+            default_repo_path: default_repo.clone(),
+            max_concurrent_jobs: args.max_concurrent_jobs,
+            default_max_turns: args.default_max_turns,
+            default_max_cost_usd: args.default_max_cost_usd,
+        },
     );
     let state = AppState {
         manager,
@@ -319,7 +358,12 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     info!("Burl server listening on http://{addr}");
     info!(
-        "Runner: {runner_name} · Store: {store_backend} · Notifications: {notifications_enabled}"
+        "Runner: {runner_name} · Store: {store_backend} · Notifications: {notifications_enabled} · Max concurrency: {}",
+        if args.max_concurrent_jobs == 0 {
+            "unlimited".to_string()
+        } else {
+            args.max_concurrent_jobs.to_string()
+        }
     );
     info!("Default repository path: {}", default_repo.display());
     if token.is_some() || trusted_auth_header.is_some() {

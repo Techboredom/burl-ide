@@ -22,6 +22,7 @@ import type { FileEntry } from "../types";
 
 interface Props {
   jobId: string;
+  openFileRequest?: { path: string; nonce: number } | null;
 }
 
 function languageExtensionFor(filePath: string) {
@@ -43,7 +44,7 @@ function languageExtensionFor(filePath: string) {
   return [];
 }
 
-export function CodeExplorerPane({ jobId }: Props) {
+export function CodeExplorerPane({ jobId, openFileRequest }: Props) {
   const [dirMap, setDirMap] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["."]));
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -104,6 +105,12 @@ export function CodeExplorerPane({ jobId }: Props) {
     },
     [jobId]
   );
+
+  // Support external Quick File Finder (Cmd+P) jump requests
+  useEffect(() => {
+    if (!openFileRequest?.path) return;
+    void openFile(openFileRequest.path);
+  }, [openFileRequest, openFile]);
 
   const toggleDir = (dirPath: string) => {
     setExpanded((prev) => {
@@ -242,7 +249,7 @@ export function CodeExplorerPane({ jobId }: Props) {
         <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate font-mono text-xs text-zinc-200">
-              {selectedPath ?? "Select a file to view or edit"}
+              {selectedPath ?? "Select a file or press ⌘P to quick-open"}
             </span>
             {isDirty && (
               <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
@@ -277,7 +284,7 @@ export function CodeExplorerPane({ jobId }: Props) {
           {!selectedPath ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
               <FileCode2 className="h-7 w-7 opacity-40" />
-              <p className="text-xs">Choose a file from the workspace tree to inspect or edit.</p>
+              <p className="text-xs">Choose a file from the workspace tree or press ⌘P / Ctrl+P.</p>
             </div>
           ) : loadingFile ? (
             <div className="flex h-full items-center justify-center text-xs text-zinc-500">

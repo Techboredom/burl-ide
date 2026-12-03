@@ -1,5 +1,6 @@
 use crate::notify::Notifier;
 use crate::pty::PtyManager;
+use crate::redact::SecretRedactor;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
@@ -12,13 +13,21 @@ use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 const JOB_CHANNEL_CAPACITY: usize = 2048;
 const DASHBOARD_CHANNEL_CAPACITY: usize = 512;
+
+pub struct JobManagerConfig {
+    pub runner_name: &'static str,
+    pub default_repo_path: PathBuf,
+    pub max_concurrent_jobs: usize,
+    pub default_max_turns: Option<u32>,
+    pub default_max_cost_usd: Option<f64>,
+}
 
 struct ActiveControl {
     cancel: CancellationToken,
@@ -32,10 +41,16 @@ pub struct JobManager {
     runner_name: &'static str,
     pty: Arc<PtyManager>,
     notifier: Notifier,
+    redactor: Arc<SecretRedactor>,
     default_repo_path: PathBuf,
+    max_concurrent_jobs: usize,
+    concurrency_limit: Option<Arc<Semaphore>>,
+    default_max_turns: Option<u32>,
+    default_max_cost_usd: Option<f64>,
     job_channels: RwLock<HashMap<Uuid, broadcast::Sender<JobEvent>>>,
     dashboard_tx: broadcast::Sender<DashboardEvent>,
     cancelled_jobs: RwLock<HashSet<Uuid>>,
+    queued_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
     active_controls: RwLock<HashMap<Uuid, ActiveControl>>,
     pending_approvals: RwLock<HashMap<(Uuid, String), oneshot::Sender<ApprovalDecision>>>,
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
@@ -45,22 +60,31 @@ impl JobManager {
     pub fn new(
         store: JobStore,
         runner: Arc<dyn JobRunner>,
-        runner_name: &'static str,
-        default_repo_path: PathBuf,
         pty: Arc<PtyManager>,
         notifier: Notifier,
+        redactor: Arc<SecretRedactor>,
+        config: JobManagerConfig,
     ) -> Arc<Self> {
         let (dashboard_tx, _) = broadcast::channel(DASHBOARD_CHANNEL_CAPACITY);
+        let concurrency_limit = (config.max_concurrent_jobs > 0)
+            .then(|| Arc::new(Semaphore::new(config.max_concurrent_jobs)));
+
         Arc::new(Self {
             store,
             runner,
-            runner_name,
+            runner_name: config.runner_name,
             pty,
             notifier,
-            default_repo_path,
+            redactor,
+            default_repo_path: config.default_repo_path,
+            max_concurrent_jobs: config.max_concurrent_jobs,
+            concurrency_limit,
+            default_max_turns: config.default_max_turns.filter(|&t| t > 0),
+            default_max_cost_usd: config.default_max_cost_usd.filter(|&c| c > 0.0),
             job_channels: RwLock::new(HashMap::new()),
             dashboard_tx,
             cancelled_jobs: RwLock::new(HashSet::new()),
+            queued_cancels: RwLock::new(HashMap::new()),
             active_controls: RwLock::new(HashMap::new()),
             pending_approvals: RwLock::new(HashMap::new()),
             workspaces: RwLock::new(HashMap::new()),
@@ -81,6 +105,18 @@ impl JobManager {
 
     pub fn default_repo_path(&self) -> &PathBuf {
         &self.default_repo_path
+    }
+
+    pub fn max_concurrent_jobs(&self) -> usize {
+        self.max_concurrent_jobs
+    }
+
+    pub fn default_max_turns(&self) -> Option<u32> {
+        self.default_max_turns
+    }
+
+    pub fn default_max_cost_usd(&self) -> Option<f64> {
+        self.default_max_cost_usd
     }
 
     pub fn subscribe_dashboard(&self) -> broadcast::Receiver<DashboardEvent> {
@@ -107,6 +143,18 @@ impl JobManager {
             .await;
     }
 
+    async fn persist_and_broadcast(&self, job_id: Uuid, payload: EventPayload) -> Result<JobEvent> {
+        let redacted = self.redactor.redact_payload(payload);
+        let event = self.store.append_event(job_id, redacted).await?;
+        {
+            let map = self.job_channels.read().await;
+            if let Some(tx) = map.get(&job_id) {
+                let _ = tx.send(event.clone());
+            }
+        }
+        Ok(event)
+    }
+
     async fn emit_event(&self, job_id: Uuid, payload: EventPayload) -> Result<JobEvent> {
         let usage_update = match &payload {
             EventPayload::UsageUpdated {
@@ -119,13 +167,7 @@ impl JobManager {
             _ => None,
         };
 
-        let event = self.store.append_event(job_id, payload).await?;
-        {
-            let map = self.job_channels.read().await;
-            if let Some(tx) = map.get(&job_id) {
-                let _ = tx.send(event.clone());
-            }
-        }
+        let event = self.persist_and_broadcast(job_id, payload).await?;
 
         if let Some((turns, input_tokens, output_tokens, cost)) = usage_update {
             if let Ok(updated) = self
@@ -133,9 +175,38 @@ impl JobManager {
                 .update_job_telemetry(job_id, turns, input_tokens, output_tokens, cost)
                 .await
             {
-                let _ = self
-                    .dashboard_tx
-                    .send(DashboardEvent::JobUpdated { job: updated });
+                let _ = self.dashboard_tx.send(DashboardEvent::JobUpdated {
+                    job: updated.clone(),
+                });
+
+                // For non-native agents that emit UsageUpdated telemetry, enforce max_cost_usd
+                // by stopping the process when the budget is exceeded. (Native agent enforces
+                // its own budget cleanly with checkpoint preservation.)
+                if updated.agent != AgentKind::Native {
+                    if let (Some(current_cost), Some(max_cost)) = (cost, updated.max_cost_usd) {
+                        if max_cost > 0.0
+                            && current_cost >= max_cost
+                            && !self.is_cancelled(job_id).await
+                        {
+                            self.cancelled_jobs.write().await.insert(job_id);
+                            let _ = self
+                                .persist_and_broadcast(
+                                    job_id,
+                                    EventPayload::SystemNotice {
+                                        level: NoticeLevel::Warn,
+                                        message: format!(
+                                            "Cost budget reached (${current_cost:.4} >= ${max_cost:.4}) — stopping job"
+                                        ),
+                                    },
+                                )
+                                .await;
+                            if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
+                                ctrl.cancel.cancel();
+                            }
+                            let _ = self.runner.cancel(job_id).await;
+                        }
+                    }
+                }
             }
         }
 
@@ -154,6 +225,7 @@ impl JobManager {
         let now = Utc::now();
         let started_at = (to == JobStatus::Running).then_some(now);
         let finished_at = to.is_terminal().then_some(now);
+        let redacted_error = error_message.map(|m| self.redactor.redact_str(m));
 
         let _ = self
             .emit_event(job_id, EventPayload::StatusChanged { from, to, message })
@@ -167,7 +239,7 @@ impl JobManager {
                 started_at,
                 finished_at,
                 exit_code,
-                error_message,
+                redacted_error.as_deref(),
             )
             .await?;
 
@@ -234,6 +306,12 @@ impl JobManager {
             .map(ToString::to_string)
             .unwrap_or_else(|| derive_title(&req.prompt));
 
+        let max_turns = req.max_turns.filter(|&t| t > 0).or(self.default_max_turns);
+        let max_cost_usd = req
+            .max_cost_usd
+            .filter(|&c| c > 0.0)
+            .or(self.default_max_cost_usd);
+
         let job = Job {
             id: Uuid::new_v4(),
             title,
@@ -258,6 +336,8 @@ impl JobManager {
             estimated_cost_usd: None,
             has_checkpoint: false,
             require_approval: req.require_approval,
+            max_turns,
+            max_cost_usd,
         };
 
         self.store.create_job(&job).await?;
@@ -266,6 +346,10 @@ impl JobManager {
             map.entry(job.id)
                 .or_insert_with(|| broadcast::channel(JOB_CHANNEL_CAPACITY).0);
         }
+        self.queued_cancels
+            .write()
+            .await
+            .insert(job.id, CancellationToken::new());
 
         let _ = self
             .emit_event(
@@ -314,6 +398,11 @@ impl JobManager {
         })?;
 
         self.cancelled_jobs.write().await.remove(&job_id);
+        self.queued_cancels
+            .write()
+            .await
+            .insert(job_id, CancellationToken::new());
+
         let updated = self
             .transition_status(
                 job_id,
@@ -581,7 +670,66 @@ impl JobManager {
         let job_id = job.id;
         info!(job_id = %job_id, agent = %job.agent, resuming = resume_checkpoint.is_some(), "starting job execution");
 
+        let queued_cancel = {
+            let mut map = self.queued_cancels.write().await;
+            map.entry(job_id)
+                .or_insert_with(CancellationToken::new)
+                .clone()
+        };
+
+        // Enforce concurrency queue limit with cancellation-aware waiting
+        let _concurrency_permit = if let Some(sem) = &self.concurrency_limit {
+            match sem.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let _ = self
+                        .emit_event(
+                            job_id,
+                            EventPayload::SystemNotice {
+                                level: NoticeLevel::Info,
+                                message: format!(
+                                    "Queued: waiting for an open execution slot (max concurrency: {})",
+                                    self.max_concurrent_jobs
+                                ),
+                            },
+                        )
+                        .await;
+
+                    tokio::select! {
+                        _ = queued_cancel.cancelled() => {
+                            self.queued_cancels.write().await.remove(&job_id);
+                            self.cancelled_jobs.write().await.remove(&job_id);
+                            let _ = self
+                                .transition_status(
+                                    job_id,
+                                    Some(JobStatus::Queued),
+                                    JobStatus::Cancelled,
+                                    Some("Cancelled while queued".to_string()),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            return;
+                        }
+                        permit = sem.clone().acquire_owned() => {
+                            match permit {
+                                Ok(p) => Some(p),
+                                Err(_) => {
+                                    self.queued_cancels.write().await.remove(&job_id);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        self.queued_cancels.write().await.remove(&job_id);
+
         if self.is_cancelled(job_id).await {
+            self.cancelled_jobs.write().await.remove(&job_id);
             let _ = self
                 .transition_status(
                     job_id,
@@ -1106,6 +1254,9 @@ impl JobManager {
             )
             .await;
 
+        if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
+            tok.cancel();
+        }
         if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
             ctrl.cancel.cancel();
         }
@@ -1133,6 +1284,8 @@ impl JobManager {
             command_override: existing.command_override,
             model: existing.model,
             require_approval: existing.require_approval,
+            max_turns: existing.max_turns,
+            max_cost_usd: existing.max_cost_usd,
         };
 
         self.create_and_start_job(req).await
@@ -1159,6 +1312,7 @@ impl JobManager {
         }
 
         self.job_channels.write().await.remove(&job_id);
+        self.queued_cancels.write().await.remove(&job_id);
         self.store.delete_job(job_id).await?;
         let _ = self
             .dashboard_tx

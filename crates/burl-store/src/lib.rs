@@ -247,7 +247,9 @@ impl SqliteStore {
                 output_tokens INTEGER NOT NULL DEFAULT 0,
                 estimated_cost_usd REAL,
                 checkpoint_json TEXT,
-                require_approval INTEGER NOT NULL DEFAULT 0
+                require_approval INTEGER NOT NULL DEFAULT 0,
+                max_turns INTEGER,
+                max_cost_usd REAL
             );
             "#,
         )
@@ -288,6 +290,14 @@ impl SqliteStore {
             (
                 "require_approval",
                 "ALTER TABLE jobs ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "max_turns",
+                "ALTER TABLE jobs ADD COLUMN max_turns INTEGER",
+            ),
+            (
+                "max_cost_usd",
+                "ALTER TABLE jobs ADD COLUMN max_cost_usd REAL",
             ),
         ];
 
@@ -336,13 +346,13 @@ impl SqliteStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22
+                ?21, ?22, ?23, ?24
             )
             "#,
         )
@@ -368,6 +378,8 @@ impl SqliteStore {
         .bind(job.output_tokens as i64)
         .bind(job.estimated_cost_usd)
         .bind(if job.require_approval { 1_i64 } else { 0_i64 })
+        .bind(job.max_turns.map(|v| v as i64))
+        .bind(job.max_cost_usd)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -384,7 +396,7 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval
+                require_approval, max_turns, max_cost_usd
             FROM jobs
             WHERE id = ?1
             "#,
@@ -406,7 +418,7 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval
+                require_approval, max_turns, max_cost_usd
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -684,6 +696,7 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
     let output_tokens: i64 = row.get("output_tokens");
     let has_checkpoint: i64 = row.get("has_checkpoint");
     let require_approval: i64 = row.get("require_approval");
+    let max_turns: Option<i64> = row.get("max_turns");
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -710,6 +723,8 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         estimated_cost_usd: row.get("estimated_cost_usd"),
         has_checkpoint: has_checkpoint != 0,
         require_approval: require_approval != 0,
+        max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
+        max_cost_usd: row.get("max_cost_usd"),
     })
 }
 

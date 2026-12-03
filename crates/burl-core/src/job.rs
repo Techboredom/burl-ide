@@ -175,6 +175,10 @@ pub struct Job {
     pub has_checkpoint: bool,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +192,10 @@ pub struct CreateJobRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

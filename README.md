@@ -10,6 +10,7 @@
 - **Hybrid Agent Runtime** — Run external CLI agents (**Claude Code**, **OpenCode**, **Pi**, **Antigravity**), **ACP JSON-RPC 2.0** servers, the built-in **Native Rust Agent** (Anthropic / OpenAI-compatible / Ollama with jailed tools & turn checkpoints), or **Custom Shell** scripts.
 - **Built-in Browser IDE** — Code-first workspace with a lazy file tree, **CodeMirror 6** editor (`Cmd/Ctrl+S`), unified & split **Git Diff / Commit / Push** viewer, persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), and side-by-side **Split View**.
 - **Human-in-the-Loop Controls** — Pause/unpause between turns, inject live mid-run steering instructions, and gate mutating file edits or shell commands behind interactive **Approve / Deny** prompts.
+- **Security & Guardrails** — Automatic **secret redaction** (API keys, GitHub/GitLab/Slack/AWS tokens, PEM keys, `Authorization` headers, DB URL passwords, and runtime server tokens) before persistence or WebSocket broadcast, **concurrency queue limits** with cancellation-aware queueing, and per-job **turn & USD cost budgets**.
 - **Single-Binary to Kubernetes Scale** — Defaults to embedded **SQLite WAL** + local **`git worktree`** isolation; scales cleanly to stateless HA replicas backed by **PostgreSQL** and **`K8sPodRunner`** (`kube-rs`) with Helm manifests, RBAC, NetworkPolicies, and Webhook / Slack alerts.
 
 ---
@@ -22,7 +23,7 @@ flowchart TB
 
     subgraph Server["burl-server (Single Rust Binary — Axum + Tokio)"]
         API["REST + WebSocket Gateway (Auth · Multiplexed Streams · Embedded UI)"]
-        MGR["JobManager (Lifecycle · Pause/Steer/Approvals · PTY · Webhooks/Slack)"]
+        MGR["JobManager (Queue · Redaction · Budgets · HITL · PTY · Webhooks/Slack)"]
         STORE["JobStore (SQLite WAL default · PostgreSQL for HA)"]
         AGENTS["burl-agent (Claude · OpenCode · Pi · Antigravity · ACP · Native Rust)"]
         RUNNERS["trait JobRunner (LocalWorktreeRunner · K8sPodRunner)"]
@@ -46,7 +47,7 @@ Burl/
 │   ├── burl-runner-local/      # LocalWorktreeRunner (git worktree isolation + Unix process groups)
 │   ├── burl-runner-k8s/        # K8sPodRunner via kube-rs (Pod specs, init git-clone, log stream, reconcile)
 │   ├── burl-agent/             # CLI stream parsers, ACP JSON-RPC client, Native Rust agent & HITL controls
-│   └── burl-server/            # Axum HTTP/WS server, Workspace/Git/PTY APIs, Notifier, embedded UI binary
+│   └── burl-server/            # Axum HTTP/WS server, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded UI
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS frontend
 └── deploy/
     ├── Dockerfile              # Multi-stage production Burl server image
@@ -98,7 +99,7 @@ Burl auto-detects installed CLIs on the server's `PATH` (or inside your containe
 | **Pi** | `pi` | `pi` on `PATH` or `BURL_PI_BIN` | Runs `-p --mode json` |
 | **Antigravity** | `antigravity` | `agy` / `antigravity` on `PATH` or `BURL_ANTIGRAVITY_BIN` | Runs `-p ... --output-format stream-json` with structured Markdown + usage parsing |
 | **ACP Agent** | `acp` | `BURL_ACP_CMD` or auto-detected `agy acp` / `opencode acp` | Bidirectional JSON-RPC 2.0 stdio with plans, thoughts, file ops & HITL approvals |
-| **Native Rust Agent** | `native` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `BURL_LLM_BASE_URL` (+ `BURL_LLM_API_KEY`, `BURL_LLM_MODEL`), or `ollama/<model>` | Built-in tool loop (`list_dir`, `read_file`, `write_file`, `edit_file`, `grep_search`, `run_command`), token/cost telemetry, pause/steer/approvals & durable turn checkpoints |
+| **Native Rust Agent** | `native` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `BURL_LLM_BASE_URL` (+ `BURL_LLM_API_KEY`, `BURL_LLM_MODEL`), or `ollama/<model>` | Built-in tool loop (`list_dir`, `read_file`, `write_file`, `edit_file`, `grep_search`, `run_command`), token/cost telemetry, turn & USD budgets, pause/steer/approvals & durable turn checkpoints |
 | **Custom Shell** | `custom-shell` | `/bin/sh` | Runs any shell script or command in an isolated workspace |
 
 ---
@@ -118,6 +119,9 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--token` | `BURL_TOKEN` | *(none)* | Bearer token (`Authorization: Bearer` / `?token=`) |
 | `--trusted-auth-header` | `BURL_TRUSTED_AUTH_HEADER` | *(none)* | Trusted identity header from Tailscale / Cloudflare Access / OAuth2 Proxy |
 | `--allow-insecure-no-auth` | `BURL_ALLOW_INSECURE_NO_AUTH` | `false` | Permit non-loopback bind without auth |
+| `--max-concurrent-jobs` | `BURL_MAX_CONCURRENT_JOBS` | `4` | Max concurrently executing jobs (excess jobs wait in queue; `0` = unlimited) |
+| `--default-max-turns` | `BURL_DEFAULT_MAX_TURNS` | *(none)* | Default turn budget applied to new jobs when unset |
+| `--default-max-cost-usd` | `BURL_DEFAULT_MAX_COST_USD` | *(none)* | Default estimated cost budget (USD) applied to new jobs when unset |
 | `--k8s-namespace` | `BURL_K8S_NAMESPACE` | `default` | Namespace for spawned Kubernetes agent Pods |
 | `--k8s-image` | `BURL_K8S_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Agent Pod container image |
 | `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods |
@@ -183,14 +187,14 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /api/v1/health` | Unauthenticated liveness/readiness check |
-| `GET /api/v1/info` | Server version, active runner (`local-worktree` / `k8s-pod`), store (`sqlite` / `postgres`), notification status |
+| `GET /api/v1/info` | Server version, active runner (`local-worktree` / `k8s-pod`), store (`sqlite` / `postgres`), concurrency & budget defaults, notification status |
 | `GET /api/v1/agents` | Available agent runtimes & detected binaries/providers |
-| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List jobs or launch a new job |
+| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List jobs or launch a new job (with optional `max_turns` & `max_cost_usd` guardrails) |
 | `GET /api/v1/jobs/{id}`, `DELETE /api/v1/jobs/{id}` | Inspect job or delete job & clean up worktree/Pod |
-| `POST /api/v1/jobs/{id}/cancel`, `/retry`, `/resume` | Cancel, retry, or resume Native Rust job from checkpoint |
+| `POST /api/v1/jobs/{id}/cancel`, `/retry`, `/resume` | Cancel (including queued jobs), retry, or resume Native Rust job from checkpoint |
 | `POST /api/v1/jobs/{id}/pause`, `/unpause`, `/steer` | Live human-in-the-loop pause/unpause & mid-run steering |
 | `POST /api/v1/jobs/{id}/approvals/{request_id}` | Approve or deny a pending tool call |
-| `GET /api/v1/jobs/{id}/events` | Fetch persisted job events (`?after_seq=N&limit=M`) |
+| `GET /api/v1/jobs/{id}/events` | Fetch persisted (secret-redacted) job events (`?after_seq=N&limit=M`) |
 | `WS /api/v1/jobs/{id}/stream?after_seq=N` | Zero-gap replay + live job event stream |
 | `WS /api/v1/stream` | Multiplexed live dashboard snapshot & job updates |
 | `GET /api/v1/jobs/{id}/files`, `GET/PUT /file` | Jailed workspace file tree & editor read/write |

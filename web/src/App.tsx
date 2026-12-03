@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   Check,
   Clock,
   Code2,
   Columns2,
+  Command,
   Compass,
   Cpu,
   FileDiff,
@@ -20,6 +21,7 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Settings,
   ShieldAlert,
   Square,
   Terminal,
@@ -31,9 +33,15 @@ import {
 } from "lucide-react";
 import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
 import { CodeExplorerPane } from "./components/CodeExplorerPane";
+import {
+  CommandPalette,
+  type PaletteCommand,
+  type PaletteMode,
+} from "./components/CommandPalette";
 import { GitDiffPane } from "./components/GitDiffPane";
 import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
+import { SettingsDrawer } from "./components/SettingsDrawer";
 import { StatusBadge } from "./components/StatusBadge";
 import { TerminalPane } from "./components/TerminalPane";
 import { useDashboardStream } from "./hooks/useDashboardStream";
@@ -53,6 +61,12 @@ import {
   formatTokens,
   repoBasename,
 } from "./utils/format";
+import {
+  DEFAULT_TEMPLATES,
+  loadJobTemplates,
+  saveJobTemplates,
+  type JobTemplate,
+} from "./utils/templates";
 
 type FilterTab = "all" | "active" | "done" | "failed";
 type IdeTab = "timeline" | "code" | "diff" | "terminal";
@@ -64,7 +78,50 @@ interface PendingApproval {
   title: string;
 }
 
+interface PersistedLayout {
+  sidebarCollapsed: boolean;
+  splitView: boolean;
+  splitRatio: number;
+  activeTab: IdeTab;
+  rightPaneTab: RightPaneTab;
+}
+
+const LAYOUT_STORAGE_KEY = "burl_layout_v1";
+const DEFAULT_LAYOUT: PersistedLayout = {
+  sidebarCollapsed: false,
+  splitView: false,
+  splitRatio: 0.5,
+  activeTab: "code",
+  rightPaneTab: "code",
+};
+
+function loadLayout(): PersistedLayout {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_LAYOUT;
+    const p = JSON.parse(raw) as Partial<PersistedLayout>;
+    const ratio =
+      typeof p.splitRatio === "number" && p.splitRatio >= 0.25 && p.splitRatio <= 0.75
+        ? p.splitRatio
+        : 0.5;
+    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "terminal"];
+    const validRightTabs: RightPaneTab[] = ["code", "diff", "terminal"];
+    return {
+      sidebarCollapsed: Boolean(p.sidebarCollapsed),
+      splitView: Boolean(p.splitView),
+      splitRatio: ratio,
+      activeTab: p.activeTab && validIdeTabs.includes(p.activeTab) ? p.activeTab : "code",
+      rightPaneTab:
+        p.rightPaneTab && validRightTabs.includes(p.rightPaneTab) ? p.rightPaneTab : "code",
+    };
+  } catch {
+    return DEFAULT_LAYOUT;
+  }
+}
+
 export function App() {
+  const initialLayout = useMemo(loadLayout, []);
+
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [tokenInput, setTokenInput] = useState(getStoredToken);
@@ -79,13 +136,25 @@ export function App() {
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [newJobOpen, setNewJobOpen] = useState(false);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [initialTemplate, setInitialTemplate] = useState<JobTemplate | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [templates, setTemplates] = useState<JobTemplate[]>(loadJobTemplates);
 
-  // IDE view state
-  const [activeTab, setActiveTab] = useState<IdeTab>("code");
-  const [splitView, setSplitView] = useState(false);
-  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab>("code");
+  // Command Palette & Quick File Finder
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMode, setPaletteMode] = useState<PaletteMode>("commands");
+  const [openFileReq, setOpenFileReq] = useState<{ path: string; nonce: number } | null>(null);
+
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialLayout.sidebarCollapsed);
+
+  // IDE view state (persisted)
+  const [activeTab, setActiveTab] = useState<IdeTab>(initialLayout.activeTab);
+  const [splitView, setSplitView] = useState(initialLayout.splitView);
+  const [splitRatio, setSplitRatio] = useState(initialLayout.splitRatio);
+  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab>(initialLayout.rightPaneTab);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [actionBusy, setActionBusy] = useState(false);
   const [followupPrompt, setFollowupPrompt] = useState("");
@@ -93,6 +162,46 @@ export function App() {
   const [steerInput, setSteerInput] = useState("");
   const [steerError, setSteerError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Persist layout state
+  useEffect(() => {
+    try {
+      const payload: PersistedLayout = {
+        sidebarCollapsed,
+        splitView,
+        splitRatio,
+        activeTab,
+        rightPaneTab,
+      };
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed, splitView, splitRatio, activeTab, rightPaneTab]);
+
+  // Draggable split divider mouse handling
+  useEffect(() => {
+    if (!draggingSplit) return;
+    const onMove = (e: MouseEvent) => {
+      const el = splitContainerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const raw = (e.clientX - rect.left) / rect.width;
+      setSplitRatio(Math.min(0.75, Math.max(0.25, raw)));
+    };
+    const onUp = () => setDraggingSplit(false);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [draggingSplit]);
 
   // Tick every second so active job durations stay live
   useEffect(() => {
@@ -137,7 +246,27 @@ export function App() {
   useEffect(() => {
     setResumeError(null);
     setSteerError(null);
+    setOpenFileReq(null);
   }, [selectedJobId]);
+
+  // Global Cmd/Ctrl+K (Command Palette) and Cmd/Ctrl+P (Quick File Finder)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setPaletteMode("commands");
+        setPaletteOpen((prev) => (prev && paletteMode === "commands" ? false : true));
+      } else if (key === "p") {
+        e.preventDefault();
+        setPaletteMode("files");
+        setPaletteOpen((prev) => (prev && paletteMode === "files" ? false : true));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [paletteMode]);
 
   const selectedJob: Job | null = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
@@ -210,6 +339,34 @@ export function App() {
     setSelectedJobId(created.id);
     setActiveTab("code");
     setMobileSidebarOpen(false);
+  };
+
+  const handleSaveTemplate = (tpl: Omit<JobTemplate, "id">) => {
+    const next: JobTemplate[] = [
+      { ...tpl, id: `tpl-${Date.now()}` },
+      ...templates,
+    ];
+    setTemplates(next);
+    saveJobTemplates(next);
+  };
+
+  const handleDeleteTemplate = (id: string) => {
+    const next = templates.filter((t) => t.id !== id);
+    setTemplates(next);
+    saveJobTemplates(next);
+  };
+
+  const handleResetTemplates = () => {
+    setTemplates(DEFAULT_TEMPLATES);
+    saveJobTemplates(DEFAULT_TEMPLATES);
+  };
+
+  const handleResetLayout = () => {
+    setSidebarCollapsed(DEFAULT_LAYOUT.sidebarCollapsed);
+    setSplitView(DEFAULT_LAYOUT.splitView);
+    setSplitRatio(DEFAULT_LAYOUT.splitRatio);
+    setActiveTab(DEFAULT_LAYOUT.activeTab);
+    setRightPaneTab(DEFAULT_LAYOUT.rightPaneTab);
   };
 
   const handleCancel = async (job: Job) => {
@@ -298,6 +455,107 @@ export function App() {
       setRightPaneTab(tab);
     }
   };
+
+  const handleQuickOpenFile = (path: string) => {
+    setActiveTab("code");
+    setRightPaneTab("code");
+    setOpenFileReq({ path, nonce: Date.now() });
+  };
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const cmds: PaletteCommand[] = [
+      {
+        id: "new-job",
+        category: "Job",
+        label: "Launch New Agentic Job",
+        run: () => {
+          setInitialTemplate(null);
+          setNewJobOpen(true);
+        },
+      },
+      {
+        id: "view-code",
+        category: "View",
+        label: "Switch to Code Explorer",
+        run: () => selectIdeTab("code"),
+      },
+      {
+        id: "view-timeline",
+        category: "View",
+        label: "Switch to Event Timeline",
+        run: () => selectIdeTab("timeline"),
+      },
+      {
+        id: "view-diff",
+        category: "View",
+        label: "Switch to Diff & Git",
+        run: () => selectIdeTab("diff"),
+      },
+      {
+        id: "view-terminal",
+        category: "View",
+        label: "Switch to PTY Terminal",
+        run: () => selectIdeTab("terminal"),
+      },
+      {
+        id: "toggle-split",
+        category: "Layout",
+        label: splitView ? "Disable Split View" : "Enable Split View",
+        run: () => setSplitView((v) => !v),
+      },
+      {
+        id: "toggle-sidebar",
+        category: "Layout",
+        label: sidebarCollapsed ? "Show Jobs Sidebar" : "Collapse Jobs Sidebar",
+        run: () => setSidebarCollapsed((v) => !v),
+      },
+      {
+        id: "reset-split",
+        category: "Layout",
+        label: "Reset Split Ratio to 50/50",
+        run: () => setSplitRatio(0.5),
+      },
+      {
+        id: "open-settings",
+        category: "Settings",
+        label: "Open Settings, Notifications & Templates",
+        run: () => setSettingsOpen(true),
+      },
+    ];
+
+    if (selectedJob) {
+      if (isActiveStatus(selectedJob.status)) {
+        cmds.push({
+          id: "cancel-current",
+          category: "Job",
+          label: `Cancel "${selectedJob.title}"`,
+          run: () => void handleCancel(selectedJob),
+        });
+      } else {
+        cmds.push({
+          id: "retry-current",
+          category: "Job",
+          label: `Retry "${selectedJob.title}"`,
+          run: () => void handleRetry(selectedJob),
+        });
+      }
+    }
+
+    for (const job of jobs.slice(0, 25)) {
+      cmds.push({
+        id: `jump-job-${job.id}`,
+        category: "Switch Job",
+        label: job.title,
+        hint: `${job.agent} · ${job.status}`,
+        run: () => {
+          setSelectedJobId(job.id);
+          setMobileSidebarOpen(false);
+        },
+      });
+    }
+
+    return cmds;
+  }, [splitView, sidebarCollapsed, selectedJob, jobs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (needsAuth) {
     return (
@@ -425,8 +683,24 @@ export function App() {
 
   const renderIdeToolPane = (tab: RightPaneTab) => {
     if (!selectedJob) return null;
-    if (tab === "code") return <CodeExplorerPane key={`code-${selectedJob.id}`} jobId={selectedJob.id} />;
-    if (tab === "diff") return <GitDiffPane key={`diff-${selectedJob.id}`} jobId={selectedJob.id} />;
+    if (tab === "code") {
+      return (
+        <CodeExplorerPane
+          key={`code-${selectedJob.id}`}
+          jobId={selectedJob.id}
+          openFileRequest={openFileReq}
+        />
+      );
+    }
+    if (tab === "diff") {
+      return (
+        <GitDiffPane
+          key={`diff-${selectedJob.id}`}
+          jobId={selectedJob.id}
+          jobTitle={selectedJob.title}
+        />
+      );
+    }
     return <TerminalPane key={`term-${selectedJob.id}`} jobId={selectedJob.id} />;
   };
 
@@ -463,7 +737,10 @@ export function App() {
             </div>
             <span className="font-semibold tracking-tight text-zinc-100">Burl</span>
             {serverInfo && (
-              <span className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 sm:inline">
+              <span
+                className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 md:inline"
+                title={`Max concurrent jobs: ${serverInfo.max_concurrent_jobs === 0 ? "unlimited" : serverInfo.max_concurrent_jobs}`}
+              >
                 {serverInfo.runner} · {serverInfo.store} · v{serverInfo.version}
                 {serverInfo.notifications_enabled ? " · alerts on" : ""}
               </span>
@@ -471,7 +748,23 @@ export function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setPaletteMode(selectedJobId ? "files" : "commands");
+              setPaletteOpen(true);
+            }}
+            className="hidden items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/80 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 sm:inline-flex"
+            title="Quick File Finder (⌘P) & Command Palette (⌘K)"
+          >
+            <Command className="h-3.5 w-3.5 text-zinc-500" />
+            <span>Jump…</span>
+            <kbd className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-400">
+              ⌘P / ⌘K
+            </kbd>
+          </button>
+
           <div
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
               connectionState === "connected"
@@ -495,7 +788,19 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setNewJobOpen(true)}
+            onClick={() => setSettingsOpen(true)}
+            className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+            title="Settings, Notification Test & Saved Templates"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInitialTemplate(null);
+              setNewJobOpen(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
           >
             <Plus className="h-4 w-4" />
@@ -640,7 +945,10 @@ export function App() {
               </p>
               <button
                 type="button"
-                onClick={() => setNewJobOpen(true)}
+                onClick={() => {
+                  setInitialTemplate(null);
+                  setNewJobOpen(true);
+                }}
                 className="mt-5 inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
               >
                 <Plus className="h-4 w-4" />
@@ -665,6 +973,22 @@ export function App() {
                         >
                           <ShieldAlert className="h-3 w-3" />
                           Approval Gate
+                        </span>
+                      )}
+                      {(selectedJob.max_turns || selectedJob.max_cost_usd) && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-800/70 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                          title="Configured job guardrails"
+                        >
+                          cap{" "}
+                          {[
+                            selectedJob.max_turns ? `${selectedJob.max_turns}t` : null,
+                            selectedJob.max_cost_usd
+                              ? `$${selectedJob.max_cost_usd.toFixed(2)}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
                         </span>
                       )}
                     </div>
@@ -825,7 +1149,7 @@ export function App() {
                       ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
                       : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
                   }`}
-                  title="Show Timeline alongside Code, Diff, or Terminal"
+                  title="Show Timeline alongside Code, Diff, or Terminal (drag divider to resize)"
                 >
                   <Columns2 className="h-3.5 w-3.5" />
                   Split View
@@ -889,12 +1213,30 @@ export function App() {
               <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
                 {splitView ? (
                   <>
-                    {/* Desktop Split View (lg+): Code/Diff/Terminal on left, Timeline on right */}
-                    <div className="hidden min-h-0 min-w-0 flex-1 lg:grid lg:grid-cols-2">
-                      <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+                    {/* Desktop Split View (lg+): Draggable split with Code/Diff/Terminal on left, Timeline on right */}
+                    <div
+                      ref={splitContainerRef}
+                      className="hidden min-h-0 min-w-0 flex-1 overflow-hidden lg:flex"
+                    >
+                      <div
+                        style={{ width: `${splitRatio * 100}%` }}
+                        className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
+                      >
                         {renderIdeToolPane(rightPaneTab)}
                       </div>
-                      <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-l border-zinc-800">
+                      <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        onMouseDown={() => setDraggingSplit(true)}
+                        onDoubleClick={() => setSplitRatio(0.5)}
+                        title="Drag to resize · Double-click to reset 50/50"
+                        className={`w-1.5 shrink-0 cursor-col-resize border-x border-zinc-800/80 transition ${
+                          draggingSplit
+                            ? "bg-amber-500/60"
+                            : "bg-zinc-900 hover:bg-amber-500/40"
+                        }`}
+                      />
+                      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                         {renderTimelinePane()}
                       </div>
                     </div>
@@ -919,12 +1261,43 @@ export function App() {
         </main>
       </div>
 
+      {/* Quick File Finder (Cmd+P) & Command Palette (Cmd+K) */}
+      <CommandPalette
+        open={paletteOpen}
+        mode={paletteMode}
+        jobId={selectedJobId}
+        commands={paletteCommands}
+        onModeChange={setPaletteMode}
+        onSelectFile={handleQuickOpenFile}
+        onClose={() => setPaletteOpen(false)}
+      />
+
+      {/* Settings & Templates Drawer */}
+      <SettingsDrawer
+        open={settingsOpen}
+        serverInfo={serverInfo}
+        templates={templates}
+        onClose={() => setSettingsOpen(false)}
+        onResetLayout={handleResetLayout}
+        onDeleteTemplate={handleDeleteTemplate}
+        onResetTemplates={handleResetTemplates}
+        onLaunchTemplate={(tpl) => {
+          setInitialTemplate(tpl);
+          setNewJobOpen(true);
+        }}
+      />
+
       {/* New Job Modal */}
       {serverInfo && (
         <NewJobModal
           open={newJobOpen}
           agents={agents}
           defaultRepoPath={serverInfo.default_repo_path}
+          defaultMaxTurns={serverInfo.default_max_turns}
+          defaultMaxCostUsd={serverInfo.default_max_cost_usd}
+          templates={templates}
+          initialTemplate={initialTemplate}
+          onSaveTemplate={handleSaveTemplate}
           onClose={() => setNewJobOpen(false)}
           onSubmit={handleCreateJob}
         />

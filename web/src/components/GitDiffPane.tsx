@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import {
   CheckCircle2,
   Columns2,
+  ExternalLink,
   GitBranch,
   GitCommitHorizontal,
+  GitPullRequest,
   RefreshCw,
   Rows3,
   Upload,
@@ -13,6 +15,7 @@ import type { GitStatusResponse } from "../types";
 
 interface Props {
   jobId: string;
+  jobTitle?: string;
 }
 
 type DiffLayout = "unified" | "split";
@@ -105,7 +108,7 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
   return rows;
 }
 
-export function GitDiffPane({ jobId }: Props) {
+export function GitDiffPane({ jobId, jobTitle }: Props) {
   const [status, setStatus] = useState<GitStatusResponse | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [diffText, setDiffText] = useState("");
@@ -114,7 +117,15 @@ export function GitDiffPane({ jobId }: Props) {
   const [commitMsg, setCommitMsg] = useState("");
   const [busyAction, setBusyAction] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [prUrl, setPrUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Create PR inline panel
+  const [prOpen, setPrOpen] = useState(false);
+  const [prTitle, setPrTitle] = useState(jobTitle ?? "");
+  const [prBody, setPrBody] = useState("");
+  const [prBase, setPrBase] = useState("");
+  const [prDraft, setPrDraft] = useState(false);
 
   const loadGit = useCallback(
     async (fileOverride?: string | null) => {
@@ -142,6 +153,9 @@ export function GitDiffPane({ jobId }: Props) {
   useEffect(() => {
     setSelectedFile(null);
     setNotice(null);
+    setPrUrl(null);
+    setPrOpen(false);
+    setPrTitle(jobTitle ?? "");
     void loadGit(null);
   }, [jobId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -178,6 +192,30 @@ export function GitDiffPane({ jobId }: Props) {
       setNotice(res.output || "Pushed branch to origin");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Git push failed");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCreatePr = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!prTitle.trim()) return;
+    setBusyAction(true);
+    setError(null);
+    setNotice(null);
+    setPrUrl(null);
+    try {
+      const res = await api.gitCreatePr(jobId, {
+        title: prTitle.trim(),
+        body: prBody.trim(),
+        base: prBase.trim() || undefined,
+        draft: prDraft,
+      });
+      setPrOpen(false);
+      setPrUrl(res.url);
+      setNotice(res.url ? `Pull request created` : res.output || "Pull request created");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "PR creation failed");
     } finally {
       setBusyAction(false);
     }
@@ -225,6 +263,20 @@ export function GitDiffPane({ jobId }: Props) {
             </button>
             <button
               type="button"
+              onClick={() => setPrOpen((v) => !v)}
+              disabled={busyAction}
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                prOpen
+                  ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                  : "border-zinc-700 bg-zinc-800/80 text-zinc-200 hover:bg-zinc-700"
+              }`}
+              title="Create GitHub Pull Request via gh CLI"
+            >
+              <GitPullRequest className="h-3 w-3" />
+              PR
+            </button>
+            <button
+              type="button"
               onClick={() => void loadGit()}
               className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
               title="Refresh git status"
@@ -233,6 +285,67 @@ export function GitDiffPane({ jobId }: Props) {
             </button>
           </div>
         </div>
+
+        {/* Inline Create PR Form */}
+        {prOpen && (
+          <form
+            onSubmit={handleCreatePr}
+            className="border-b border-amber-500/30 bg-amber-950/15 p-2.5 space-y-2"
+          >
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+              Create Pull Request (`gh`)
+            </div>
+            <input
+              type="text"
+              value={prTitle}
+              onChange={(e) => setPrTitle(e.target.value)}
+              placeholder="PR title…"
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+            />
+            <textarea
+              rows={2}
+              value={prBody}
+              onChange={(e) => setPrBody(e.target.value)}
+              placeholder="Summary / notes (optional)…"
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <input
+                type="text"
+                value={prBase}
+                onChange={(e) => setPrBase(e.target.value)}
+                placeholder="base (default)"
+                className="w-28 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+              />
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={prDraft}
+                  onChange={(e) => setPrDraft(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                Draft
+              </label>
+            </div>
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPrOpen(false)}
+                className="rounded-md border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction || !prTitle.trim()}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+              >
+                <GitPullRequest className="h-3 w-3" />
+                {busyAction ? "Creating…" : "Create PR"}
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Commit Box */}
         <form onSubmit={handleCommit} className="border-b border-zinc-800/80 p-2.5 space-y-2">
@@ -264,7 +377,7 @@ export function GitDiffPane({ jobId }: Props) {
                 : "text-zinc-300 hover:bg-zinc-800/60"
             }`}
           >
-            <span className="font-medium">All tracked changes</span>
+            <span className="font-medium">All changes</span>
             <span className="font-mono text-[11px] text-zinc-500">
               {status?.files.length ?? 0}
             </span>
@@ -309,7 +422,7 @@ export function GitDiffPane({ jobId }: Props) {
       <div className="flex min-w-0 min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5">
           <span className="truncate font-mono text-xs text-zinc-300">
-            {selectedFile ? `Diff: ${selectedFile}` : "Diff: All tracked changes"}
+            {selectedFile ? `Diff: ${selectedFile}` : "Diff: All changes"}
           </span>
 
           <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
@@ -336,9 +449,20 @@ export function GitDiffPane({ jobId }: Props) {
           </div>
         </div>
 
-        {notice && (
-          <div className="border-b border-emerald-900/60 bg-emerald-950/40 px-3 py-1.5 font-mono text-xs text-emerald-200">
-            {notice}
+        {(notice || prUrl) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-900/60 bg-emerald-950/40 px-3 py-1.5 font-mono text-xs text-emerald-200">
+            <span>{notice}</span>
+            {prUrl && (
+              <a
+                href={prUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-sans font-medium text-emerald-300 underline hover:text-emerald-200"
+              >
+                Open PR
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
           </div>
         )}
         {error && (

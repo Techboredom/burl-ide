@@ -190,3 +190,21 @@ pub trait JobRunner: Send + Sync {
 - Implement `K8sPodRunner` via `kube-rs` (Pod/Job lifecycle, resource limits, secret mounts, log/exec streaming, and startup reconciliation).
 - Add Postgres backend support in `burl-store` for stateless/HA `burl-server` replicas.
 - Ship production `Dockerfile`, Helm chart / K8s manifests (RBAC, NetworkPolicies), and outbound notifications (webhooks / Slack / Web Push when a long-running job finishes or awaits approval).
+
+### Phase 5 — Hardening, IDE Ergonomics & HA Polish
+
+*Goal: Turn Burl into a battle-tested daily driver and production-grade multi-replica control plane.*
+
+- **5A — Security & Guardrails:**
+  - Automatic secret redaction before persisting events or broadcasting over WebSockets (regex patterns for Anthropic/OpenAI/GitHub/GitLab/Slack/AWS keys, Bearer/Basic headers, URL credentials, private keys, plus exact-match redaction of server runtime secrets).
+  - Concurrency queue limit (`--max-concurrent-jobs` / `BURL_MAX_CONCURRENT_JOBS`) with cancellation-aware queueing.
+  - Per-job turn and USD cost budgets (`max_turns`, `max_cost_usd`, plus server defaults `--default-max-turns` / `--default-max-cost-usd`) with clean checkpoint preservation on budget exhaustion.
+- **5B — Web IDE Ergonomics:**
+  - Draggable split-pane divider + `localStorage` layout persistence (split ratio, sidebar state, active tabs).
+  - Quick File Finder (`Cmd+P` / `Ctrl+P`) & Command Palette (`Cmd+K` / `Ctrl+K`).
+  - One-click **Create PR** in `GitDiffPane` (`gh pr create`) + in-browser Settings / Notification test drawer and saved **Job Templates**.
+- **5C — True HA & Kubernetes Parity:**
+  - Kubernetes Pod `exec` terminal (`kube-rs` `pods.exec`) for interactive shells inside remote agent Pods.
+  - PostgreSQL `LISTEN/NOTIFY` cross-replica live WebSocket fan-out without sticky sessions.
+- **5D — Streaming UX for External CLIs:**
+  - Coalesced live-updating assistant message bubble for `agy` / Claude token-by-token `text_delta` streams.

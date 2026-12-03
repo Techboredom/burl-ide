@@ -51,6 +51,8 @@ export interface Job {
   estimated_cost_usd: number | null;
   has_checkpoint: boolean;
   require_approval: boolean;
+  max_turns: number | null;
+  max_cost_usd: number | null;
 }
 
 export interface CreateJobRequest {
@@ -62,6 +64,8 @@ export interface CreateJobRequest {
   command_override?: string;
   model?: string;
   require_approval?: boolean;
+  max_turns?: number;
+  max_cost_usd?: number;
 }
 
 export interface PlanEntry {
@@ -168,6 +172,9 @@ export interface ServerInfo {
   runner: string;
   store: string;
   notifications_enabled: boolean;
+  max_concurrent_jobs: number;
+  default_max_turns: number | null;
+  default_max_cost_usd: number | null;
 }
 
 export interface FileEntry {
@@ -206,6 +213,12 @@ export interface GitDiffResponse {
 
 export interface GitActionResponse {
   ok: boolean;
+  output: string;
+}
+
+export interface GitCreatePrResponse {
+  ok: boolean;
+  url: string | null;
   output: string;
 }
 

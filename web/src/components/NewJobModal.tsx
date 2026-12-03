@@ -1,16 +1,33 @@
-import { useState, type FormEvent } from "react";
-import { CheckCircle2, Play, ShieldAlert, Sparkles, X, XCircle } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { Bookmark, CheckCircle2, Play, ShieldAlert, Sparkles, X, XCircle } from "lucide-react";
 import type { AgentKind, AgentPresetInfo, CreateJobRequest } from "../types";
+import type { JobTemplate } from "../utils/templates";
 
 interface Props {
   open: boolean;
   agents: AgentPresetInfo[];
   defaultRepoPath: string;
+  defaultMaxTurns?: number | null;
+  defaultMaxCostUsd?: number | null;
+  templates: JobTemplate[];
+  initialTemplate?: JobTemplate | null;
+  onSaveTemplate: (tpl: Omit<JobTemplate, "id">) => void;
   onClose: () => void;
   onSubmit: (req: CreateJobRequest) => Promise<void>;
 }
 
-export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }: Props) {
+export function NewJobModal({
+  open,
+  agents,
+  defaultRepoPath,
+  defaultMaxTurns,
+  defaultMaxCostUsd,
+  templates,
+  initialTemplate,
+  onSaveTemplate,
+  onClose,
+  onSubmit,
+}: Props) {
   const defaultAgent: AgentKind =
     agents.find((a) => a.available && a.kind !== "custom-shell")?.kind ?? "custom-shell";
 
@@ -21,20 +38,73 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
   const [baseBranch, setBaseBranch] = useState("");
   const [model, setModel] = useState("");
   const [commandOverride, setCommandOverride] = useState("");
+  const [maxTurns, setMaxTurns] = useState("");
+  const [maxCostUsd, setMaxCostUsd] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const applyTemplate = (tpl: JobTemplate) => {
+    setAgent(tpl.agent);
+    setTitle(tpl.name);
+    setPrompt(tpl.prompt);
+    setModel(tpl.model ?? "");
+    setMaxTurns(tpl.max_turns ? String(tpl.max_turns) : "");
+    setMaxCostUsd(tpl.max_cost_usd ? String(tpl.max_cost_usd) : "");
+    setRequireApproval(Boolean(tpl.require_approval));
+  };
+
+  useEffect(() => {
+    if (open && initialTemplate) {
+      applyTemplate(initialTemplate);
+    }
+  }, [open, initialTemplate]);
 
   if (!open) return null;
 
   const selectedPreset = agents.find((a) => a.kind === agent);
   const supportsHitl = agent === "native" || agent === "acp";
 
+  const handleSaveAsTemplate = () => {
+    if (!prompt.trim()) {
+      setError("Enter a prompt before saving as a template.");
+      return;
+    }
+    const name = title.trim() || prompt.trim().split("\n")[0].slice(0, 40);
+    const parsedTurns = maxTurns.trim() ? Number.parseInt(maxTurns.trim(), 10) : undefined;
+    const parsedCost = maxCostUsd.trim() ? Number.parseFloat(maxCostUsd.trim()) : undefined;
+    onSaveTemplate({
+      name,
+      agent,
+      prompt: prompt.trim(),
+      model: model.trim() || undefined,
+      max_turns: parsedTurns && parsedTurns > 0 ? parsedTurns : undefined,
+      max_cost_usd: parsedCost && parsedCost > 0 ? parsedCost : undefined,
+      require_approval: supportsHitl ? requireApproval : false,
+    });
+    setError(null);
+    setSavedNotice(`Saved template "${name}"`);
+    window.setTimeout(() => setSavedNotice(null), 2200);
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!prompt.trim() && !commandOverride.trim()) {
       setError("Please enter a prompt or command.");
+      return;
+    }
+
+    const parsedTurns = maxTurns.trim() ? Number.parseInt(maxTurns.trim(), 10) : undefined;
+    if (parsedTurns !== undefined && (!Number.isFinite(parsedTurns) || parsedTurns <= 0)) {
+      setError("Max Turns must be a positive integer.");
+      return;
+    }
+
+    const parsedCost = maxCostUsd.trim() ? Number.parseFloat(maxCostUsd.trim()) : undefined;
+    if (parsedCost !== undefined && (!Number.isFinite(parsedCost) || parsedCost <= 0)) {
+      setError("Max Cost must be a positive USD amount.");
       return;
     }
 
@@ -49,10 +119,14 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
         model: model.trim() || undefined,
         command_override: commandOverride.trim() || undefined,
         require_approval: supportsHitl ? requireApproval : false,
+        max_turns: parsedTurns,
+        max_cost_usd: parsedCost,
       });
       setTitle("");
       setPrompt("");
       setCommandOverride("");
+      setMaxTurns("");
+      setMaxCostUsd("");
       setRequireApproval(false);
       onClose();
     } catch (err) {
@@ -108,6 +182,26 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="overflow-y-auto px-5 py-4 space-y-4">
+          {/* Saved Templates Bar */}
+          {templates.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 mr-1">
+                <Bookmark className="h-3 w-3" />
+                Templates:
+              </span>
+              {templates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => applyTemplate(tpl)}
+                  className="rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-0.5 text-[11px] text-zinc-300 hover:border-amber-500/60 hover:text-amber-300 transition"
+                >
+                  {tpl.name}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Agent Preset Grid */}
           <div>
             <div className="mb-2 flex items-center justify-between">
@@ -239,6 +333,42 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
             )}
           </div>
 
+          {/* Turn & Cost Budgets */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">
+                Max Turns <span className="text-zinc-600">(optional guardrail)</span>
+              </label>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={maxTurns}
+                onChange={(e) => setMaxTurns(e.target.value)}
+                placeholder={
+                  defaultMaxTurns ? `Server default: ${defaultMaxTurns}` : "e.g. 20"
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">
+                Max Cost USD <span className="text-zinc-600">(optional guardrail)</span>
+              </label>
+              <input
+                type="number"
+                min={0.01}
+                step="any"
+                value={maxCostUsd}
+                onChange={(e) => setMaxCostUsd(e.target.value)}
+                placeholder={
+                  defaultMaxCostUsd ? `Server default: $${defaultMaxCostUsd.toFixed(2)}` : "e.g. 2.00"
+                }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
+          </div>
+
           {/* Human-in-the-Loop Approval Gate */}
           {supportsHitl && (
             <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 hover:border-zinc-700">
@@ -279,6 +409,12 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
             />
           </div>
 
+          {savedNotice && (
+            <div className="rounded-lg border border-emerald-800/70 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200">
+              {savedNotice}
+            </div>
+          )}
+
           {error && (
             <div className="rounded-lg border border-rose-800/80 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
               {error}
@@ -286,22 +422,33 @@ export function NewJobModal({ open, agents, defaultRepoPath, onClose, onSubmit }
           )}
 
           {/* Footer */}
-          <div className="flex items-center justify-end gap-2 border-t border-zinc-800 pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-3">
             <button
               type="button"
-              onClick={onClose}
-              className="rounded-lg border border-zinc-700 px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              onClick={handleSaveAsTemplate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
             >
-              Cancel
+              <Bookmark className="h-3.5 w-3.5 text-amber-400" />
+              Save as Template
             </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              {submitting ? "Launching…" : "Start Job"}
-            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-zinc-700 px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                {submitting ? "Launching…" : "Start Job"}
+              </button>
+            </div>
           </div>
         </form>
       </div>

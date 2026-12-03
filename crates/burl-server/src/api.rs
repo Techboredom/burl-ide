@@ -1,6 +1,6 @@
 use crate::manager::JobManager;
 use crate::pty::{PtyManager, PtySession};
-use crate::workspace::{self, GitCommitRequest, WriteFileRequest};
+use crate::workspace::{self, GitCommitRequest, GitCreatePrRequest, WriteFileRequest};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -44,11 +44,13 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/events", get(list_job_events))
         .route("/jobs/{id}/stream", get(job_stream_ws))
         .route("/jobs/{id}/files", get(list_files))
+        .route("/jobs/{id}/files/index", get(list_file_index))
         .route("/jobs/{id}/file", get(read_file).put(write_file))
         .route("/jobs/{id}/git/status", get(git_status))
         .route("/jobs/{id}/git/diff", get(git_diff))
         .route("/jobs/{id}/git/commit", post(git_commit))
         .route("/jobs/{id}/git/push", post(git_push))
+        .route("/jobs/{id}/git/pr", post(git_create_pr))
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -138,6 +140,9 @@ struct ServerInfoResponse {
     runner: &'static str,
     store: &'static str,
     notifications_enabled: bool,
+    max_concurrent_jobs: usize,
+    default_max_turns: Option<u32>,
+    default_max_cost_usd: Option<f64>,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -147,10 +152,15 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         runner: state.manager.runner_name(),
         store: state.manager.store().backend_name(),
         notifications_enabled: state.manager.notifier().is_enabled(),
+        max_concurrent_jobs: state.manager.max_concurrent_jobs(),
+        default_max_turns: state.manager.default_max_turns(),
+        default_max_cost_usd: state.manager.default_max_cost_usd(),
     })
 }
 
-async fn test_notifications(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn test_notifications(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     match state.manager.notifier().send_test_ping().await {
         Ok(channels) => Ok(Json(serde_json::json!({
             "ok": true,
@@ -283,6 +293,17 @@ async fn list_files(
     })))
 }
 
+async fn list_file_index(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = state.manager.resolve_job_workspace(id).await?;
+    let files = tokio::task::spawn_blocking(move || workspace::list_file_index(&ws))
+        .await
+        .map_err(|e| BurlError::Runner(format!("file index task failed: {e}")))??;
+    Ok(Json(serde_json::json!({ "files": files })))
+}
+
 async fn read_file(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -357,6 +378,27 @@ async fn git_push(
             id,
             NoticeLevel::Info,
             format!("Git push succeeded: {}", res.output),
+        )
+        .await;
+    Ok(Json(res))
+}
+
+async fn git_create_pr(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<GitCreatePrRequest>,
+) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
+    let ws = state.manager.resolve_job_workspace(id).await?;
+    let res = workspace::git_create_pr(&ws, &req).await?;
+    state
+        .manager
+        .emit_notice(
+            id,
+            NoticeLevel::Info,
+            match &res.url {
+                Some(url) => format!("Pull request created: {url}"),
+                None => format!("Pull request created: {}", req.title.trim()),
+            },
         )
         .await;
     Ok(Json(res))

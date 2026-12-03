@@ -51,7 +51,9 @@ impl PostgresStore {
                 output_tokens BIGINT NOT NULL DEFAULT 0,
                 estimated_cost_usd DOUBLE PRECISION,
                 checkpoint_json TEXT,
-                require_approval BOOLEAN NOT NULL DEFAULT FALSE
+                require_approval BOOLEAN NOT NULL DEFAULT FALSE,
+                max_turns INTEGER,
+                max_cost_usd DOUBLE PRECISION
             )
             "#,
         )
@@ -66,6 +68,8 @@ impl PostgresStore {
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION",
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS checkpoint_json TEXT",
             "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS require_approval BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_turns INTEGER",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION",
         ];
 
         for ddl in migrations {
@@ -110,13 +114,13 @@ impl PostgresStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
                 $11, $12, $13, $14, $15,
                 $16, $17, $18, $19, $20,
-                $21, $22
+                $21, $22, $23, $24
             )
             "#,
         )
@@ -142,6 +146,8 @@ impl PostgresStore {
         .bind(job.output_tokens as i64)
         .bind(job.estimated_cost_usd)
         .bind(job.require_approval)
+        .bind(job.max_turns.map(|v| v as i32))
+        .bind(job.max_cost_usd)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("postgres create_job failed: {e}")))?;
@@ -158,7 +164,7 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval
+                require_approval, max_turns, max_cost_usd
             FROM jobs
             WHERE id = $1
             "#,
@@ -180,7 +186,7 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval
+                require_approval, max_turns, max_cost_usd
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -459,6 +465,7 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
     let output_tokens: i64 = row.get("output_tokens");
     let has_checkpoint: bool = row.get("has_checkpoint");
     let require_approval: bool = row.get("require_approval");
+    let max_turns: Option<i32> = row.get("max_turns");
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -485,6 +492,8 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
         estimated_cost_usd: row.get("estimated_cost_usd"),
         has_checkpoint,
         require_approval,
+        max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
+        max_cost_usd: row.get("max_cost_usd"),
     })
 }
 

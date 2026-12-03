@@ -4,6 +4,7 @@ import type {
   FileContentResponse,
   FileEntry,
   GitActionResponse,
+  GitCreatePrResponse,
   GitDiffResponse,
   GitStatusResponse,
   HealthInfo,
@@ -80,6 +81,10 @@ export function buildWsUrl(path: string, params?: Record<string, string | number
 export const api = {
   health: () => apiFetch<HealthInfo>("/api/v1/health"),
   info: () => apiFetch<ServerInfo>("/api/v1/info"),
+  testNotifications: () =>
+    apiFetch<{ ok: boolean; delivered: string[] }>("/api/v1/notifications/test", {
+      method: "POST",
+    }),
   agents: async (): Promise<AgentPresetInfo[]> => {
     const res = await apiFetch<{ agents: AgentPresetInfo[] }>("/api/v1/agents");
     return res.agents;
@@ -157,6 +162,10 @@ export const api = {
     const res = await apiFetch<{ entries: FileEntry[] }>(`/api/v1/jobs/${id}/files?${q}`);
     return res.entries;
   },
+  fileIndex: async (id: string): Promise<string[]> => {
+    const res = await apiFetch<{ files: string[] }>(`/api/v1/jobs/${id}/files/index`);
+    return res.files;
+  },
   readFile: (id: string, path: string): Promise<FileContentResponse> => {
     const q = new URLSearchParams({ path });
     return apiFetch<FileContentResponse>(`/api/v1/jobs/${id}/file?${q}`);
@@ -180,5 +189,13 @@ export const api = {
   gitPush: (id: string): Promise<GitActionResponse> =>
     apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/push`, {
       method: "POST",
+    }),
+  gitCreatePr: (
+    id: string,
+    payload: { title: string; body?: string; base?: string; draft?: boolean }
+  ): Promise<GitCreatePrResponse> =>
+    apiFetch<GitCreatePrResponse>(`/api/v1/jobs/${id}/git/pr`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 };

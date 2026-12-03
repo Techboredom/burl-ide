@@ -257,12 +257,49 @@ pub async fn run_native_job(
     );
 
     let tools = tool_definitions();
+    let max_turns_budget = job.max_turns.filter(|&t| t > 0);
+    let max_cost_budget = job.max_cost_usd.filter(|&c| c > 0.0);
+    let steps_per_run = max_turns_budget.unwrap_or(MAX_TURNS_PER_RUN).max(1);
 
-    for _step in 0..MAX_TURNS_PER_RUN {
+    for _step in 0..steps_per_run {
         control.wait_if_paused().await?;
         if control.cancel.is_cancelled() {
             save_checkpoint(&update_tx, &checkpoint).await;
             return Err(BurlError::Agent("Native agent cancelled".to_string()));
+        }
+
+        if let Some(limit) = max_turns_budget {
+            if checkpoint.turn >= limit {
+                let msg = format!(
+                    "Turn budget reached ({}/{} turns). Checkpoint saved.",
+                    checkpoint.turn, limit
+                );
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    }))
+                    .await;
+                save_checkpoint(&update_tx, &checkpoint).await;
+                return Err(BurlError::Agent(msg));
+            }
+        }
+
+        if let Some(limit) = max_cost_budget {
+            let current = checkpoint.estimated_cost_usd.unwrap_or(0.0);
+            if current >= limit {
+                let msg = format!(
+                    "Cost budget reached (${current:.4} >= ${limit:.4}). Checkpoint saved."
+                );
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    }))
+                    .await;
+                save_checkpoint(&update_tx, &checkpoint).await;
+                return Err(BurlError::Agent(msg));
+            }
         }
 
         for steered in control.drain_steering() {
@@ -279,12 +316,24 @@ pub async fn run_native_job(
         let llm_fut = async {
             match config.provider {
                 LlmProvider::Anthropic => {
-                    call_anthropic(&client, &config, &system_prompt, &checkpoint.messages, &tools)
-                        .await
+                    call_anthropic(
+                        &client,
+                        &config,
+                        &system_prompt,
+                        &checkpoint.messages,
+                        &tools,
+                    )
+                    .await
                 }
                 LlmProvider::OpenAiCompatible => {
-                    call_openai(&client, &config, &system_prompt, &checkpoint.messages, &tools)
-                        .await
+                    call_openai(
+                        &client,
+                        &config,
+                        &system_prompt,
+                        &checkpoint.messages,
+                        &tools,
+                    )
+                    .await
                 }
             }
         };
@@ -337,6 +386,38 @@ pub async fn run_native_job(
                 .await;
         }
 
+        if let Some(limit) = max_cost_budget {
+            let current = checkpoint.estimated_cost_usd.unwrap_or(0.0);
+            if current >= limit {
+                // Save checkpoint without unexecuted tool_calls so Anthropic/OpenAI resume stays valid
+                if response
+                    .text
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    checkpoint.messages.push(NativeMessage {
+                        role: "assistant".to_string(),
+                        text: response.text.clone(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        is_error: false,
+                    });
+                }
+                let msg = format!(
+                    "Cost budget reached (${current:.4} >= ${limit:.4}). Checkpoint saved."
+                );
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    }))
+                    .await;
+                save_checkpoint(&update_tx, &checkpoint).await;
+                return Err(BurlError::Agent(msg));
+            }
+        }
+
         checkpoint.messages.push(NativeMessage {
             role: "assistant".to_string(),
             text: response.text.clone(),
@@ -376,7 +457,10 @@ pub async fn run_native_job(
             }
 
             let needs_approval = control.require_approval
-                && matches!(call.name.as_str(), "write_file" | "edit_file" | "run_command");
+                && matches!(
+                    call.name.as_str(),
+                    "write_file" | "edit_file" | "run_command"
+                );
 
             let (output, is_error) = if needs_approval {
                 let title = format!("Approve `{}` tool call", call.name);
@@ -453,6 +537,20 @@ pub async fn run_native_job(
         }
 
         save_checkpoint(&update_tx, &checkpoint).await;
+    }
+
+    if let Some(limit) = max_turns_budget {
+        let msg = format!(
+            "Turn budget reached ({}/{} turns). Checkpoint saved.",
+            checkpoint.turn, limit
+        );
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                level: NoticeLevel::Warn,
+                message: msg.clone(),
+            }))
+            .await;
+        return Err(BurlError::Agent(msg));
     }
 
     let _ = update_tx
