@@ -1,0 +1,721 @@
+pub mod control;
+pub mod acp;
+pub mod native;
+pub mod tools;
+
+use burl_core::{
+    AgentKind, AgentPresetInfo, BurlError, EventPayload, Job, LaunchSpec, NoticeLevel,
+    OutputStream, Result,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+
+/// Returns all supported agent presets with live availability detection on this host.
+pub fn list_presets() -> Vec<AgentPresetInfo> {
+    AgentKind::all().iter().copied().map(preset_info).collect()
+}
+
+pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
+    match kind {
+        AgentKind::Acp => {
+            let resolved = acp::resolve_acp_command(None);
+            return AgentPresetInfo {
+                kind,
+                display_name: "ACP Agent".to_string(),
+                description:
+                    "Agent Client Protocol (JSON-RPC) with structured plans, thoughts, and tool calls"
+                        .to_string(),
+                default_binary: "agy acp".to_string(),
+                available: resolved.is_some(),
+                resolved_binary: resolved.map(|(p, a)| {
+                    if a.is_empty() {
+                        p
+                    } else {
+                        format!("{p} {}", a.join(" "))
+                    }
+                }),
+                supports_model: false,
+            };
+        }
+        AgentKind::Native => {
+            let detected = native::detect_native_provider(None);
+            return AgentPresetInfo {
+                kind,
+                display_name: "Native Rust Agent".to_string(),
+                description:
+                    "Built-in Rust agent loop with jailed worktree tools, telemetry, and turn checkpoints"
+                        .to_string(),
+                default_binary: "ANTHROPIC_API_KEY / OPENAI_API_KEY / BURL_LLM_BASE_URL"
+                    .to_string(),
+                available: detected.is_some(),
+                resolved_binary: detected.map(|c| format!("{:?} · {}", c.provider, c.model)),
+                supports_model: true,
+            };
+        }
+        _ => {}
+    }
+
+    let resolved = resolve_binary(kind, None);
+    let (display_name, description, default_binary, supports_model) = match kind {
+        AgentKind::ClaudeCode => (
+            "Claude Code",
+            "Anthropic Claude Code CLI with stream-json structured events",
+            "claude",
+            true,
+        ),
+        AgentKind::OpenCode => (
+            "OpenCode",
+            "OpenCode CLI agent with non-interactive JSON event stream",
+            "opencode",
+            true,
+        ),
+        AgentKind::Pi => (
+            "Pi",
+            "Pi coding agent CLI in JSON streaming mode",
+            "pi",
+            true,
+        ),
+        AgentKind::Antigravity => (
+            "Antigravity",
+            "Antigravity CLI agent (`agy -p ... --output-format stream-json`)",
+            "agy",
+            true,
+        ),
+        AgentKind::CustomShell => (
+            "Custom Shell",
+            "Run any shell command or long-running script inside an isolated workspace",
+            "/bin/sh",
+            false,
+        ),
+        AgentKind::Acp | AgentKind::Native => unreachable!(),
+    };
+
+    AgentPresetInfo {
+        kind,
+        display_name: display_name.to_string(),
+        description: description.to_string(),
+        default_binary: default_binary.to_string(),
+        available: resolved.is_some(),
+        resolved_binary: resolved.map(|p| p.display().to_string()),
+        supports_model,
+    }
+}
+
+/// Resolves the executable path for an agent preset, checking explicit override,
+/// `BURL_<AGENT>_BIN` env var, and system `PATH`.
+pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<PathBuf> {
+    if let Some(custom) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        return find_executable(custom);
+    }
+
+    let env_key = match kind {
+        AgentKind::ClaudeCode => Some("BURL_CLAUDE_BIN"),
+        AgentKind::OpenCode => Some("BURL_OPENCODE_BIN"),
+        AgentKind::Pi => Some("BURL_PI_BIN"),
+        AgentKind::Antigravity => Some("BURL_ANTIGRAVITY_BIN"),
+        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => None,
+    };
+
+    if let Some(key) = env_key {
+        if let Ok(val) = env::var(key) {
+            if let Some(found) = find_executable(&val) {
+                return Some(found);
+            }
+        }
+    }
+
+    let candidates: &[&str] = match kind {
+        AgentKind::ClaudeCode => &["claude"],
+        AgentKind::OpenCode => &["opencode"],
+        AgentKind::Pi => &["pi"],
+        AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::CustomShell => &["/bin/sh", "sh"],
+        AgentKind::Acp | AgentKind::Native => &[],
+    };
+
+    for candidate in candidates {
+        if let Some(found) = find_executable(candidate) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+/// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`.
+pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec> {
+    let mut env_vars = HashMap::new();
+    env_vars.insert("BURL_JOB_ID".to_string(), job.id.to_string());
+    env_vars.insert("BURL_AGENT".to_string(), job.agent.as_str().to_string());
+    env_vars.insert("TERM".to_string(), "dumb".to_string());
+    env_vars.insert("NO_COLOR".to_string(), "1".to_string());
+
+    if job.agent == AgentKind::CustomShell {
+        let script = job
+            .command_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(job.prompt.as_str());
+
+        if script.trim().is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "custom-shell job requires a command or prompt".to_string(),
+            ));
+        }
+
+        return Ok(LaunchSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-lc".to_string(), script.to_string()],
+            env: env_vars,
+            cwd: workspace_dir,
+        });
+    }
+
+    if matches!(job.agent, AgentKind::Acp | AgentKind::Native) {
+        return Err(BurlError::Agent(format!(
+            "agent '{}' runs via structured runtime rather than LaunchSpec",
+            job.agent
+        )));
+    }
+
+    let binary = resolve_binary(job.agent, job.command_override.as_deref()).ok_or_else(|| {
+        BurlError::Agent(format!(
+            "agent '{}' executable not found on PATH (set command_override or BURL_*_BIN env var)",
+            job.agent
+        ))
+    })?;
+
+    let mut args = match job.agent {
+        AgentKind::ClaudeCode => {
+            let mut a = vec![
+                "-p".to_string(),
+                job.prompt.clone(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+            ];
+            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                a.push("--model".to_string());
+                a.push(model.to_string());
+            }
+            a
+        }
+        AgentKind::OpenCode => {
+            let mut a = vec![
+                "run".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ];
+            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                a.push("--model".to_string());
+                a.push(model.to_string());
+            }
+            a.push(job.prompt.clone());
+            a
+        }
+        AgentKind::Pi => {
+            let mut a = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
+            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                a.push("--model".to_string());
+                a.push(model.to_string());
+            }
+            a.push(job.prompt.clone());
+            a
+        }
+        AgentKind::Antigravity => {
+            let mut a = vec![
+                "-p".to_string(),
+                job.prompt.clone(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ];
+            if let Some(model) = job.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                a.push("--model".to_string());
+                a.push(model.to_string());
+            }
+            a
+        }
+        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => unreachable!(),
+    };
+
+    args.retain(|s| !s.is_empty());
+
+    Ok(LaunchSpec {
+        program: binary.display().to_string(),
+        args,
+        env: env_vars,
+        cwd: workspace_dir,
+    })
+}
+
+/// Parses a single stdout/stderr line from an external agent into one or more
+/// unified `EventPayload`s. Automatically extracts structured JSON-lines events
+/// (Claude stream-json, Antigravity stream-json, OpenCode/Pi JSON streams) and
+/// falls back to `RawOutput`.
+pub fn parse_output_line(agent: AgentKind, stream: OutputStream, line: &str) -> Vec<EventPayload> {
+    let trimmed = line.trim();
+    if stream == OutputStream::Stdout && trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(events) = parse_antigravity_event_json(&json)
+                .or_else(|| parse_structured_json(agent, &json))
+            {
+                return events;
+            }
+        }
+    }
+
+    vec![EventPayload::RawOutput {
+        stream,
+        text: line.to_string(),
+    }]
+}
+
+/// Parses Antigravity (`agy -p ... --output-format stream-json`) JSON-lines events
+/// which use an `"event"` discriminator (`step_update`, `result`, `error`).
+fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
+    let event_kind = json.get("event")?.as_str()?;
+    let mut out = Vec::new();
+
+    match event_kind {
+        "result" => {
+            let res = json.get("result")?;
+            if let Some(text) = res.get("response").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    out.push(EventPayload::AgentMessage {
+                        role: "assistant".to_string(),
+                        text: text.to_string(),
+                    });
+                }
+            }
+            if let Some(err) = res.get("error").and_then(Value::as_str) {
+                if !err.trim().is_empty() {
+                    out.push(EventPayload::SystemNotice {
+                        level: NoticeLevel::Error,
+                        message: err.to_string(),
+                    });
+                }
+            }
+            if let Some(usage) = res.get("usage") {
+                let input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let total_tokens = usage
+                    .get("total_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(input_tokens + output_tokens);
+                if input_tokens > 0 || output_tokens > 0 || total_tokens > 0 {
+                    out.push(EventPayload::UsageUpdated {
+                        turn: 1,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
+                        estimated_cost_usd: None,
+                    });
+                }
+            }
+            Some(out)
+        }
+        "step_update" => {
+            let su = json.get("step_update")?;
+            let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+            let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+
+            // Suppress per-token streaming text_delta noise; final markdown arrives in `result`.
+            if su.get("text_delta").is_some()
+                || matches!(step_type, "agent_response" | "thinking" | "planner_response")
+            {
+                if state == "DONE" {
+                    if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
+                        if !thought.trim().is_empty() {
+                            out.push(EventPayload::Thinking {
+                                text: thought.to_string(),
+                            });
+                        }
+                    }
+                }
+                return Some(out);
+            }
+
+            // Emit a clean tool completion summary when non-text steps finish.
+            if state == "DONE" && !step_type.is_empty() {
+                let step_idx = su.get("step_index").and_then(Value::as_u64);
+                let dur = su
+                    .get("duration_seconds")
+                    .and_then(Value::as_f64)
+                    .map(|d| format!(" ({d:.1}s)"))
+                    .unwrap_or_default();
+                let summary = match step_idx {
+                    Some(i) => format!("Step #{i}: {step_type} completed{dur}"),
+                    None => format!("{step_type} completed{dur}"),
+                };
+                out.push(EventPayload::ToolCallFinished {
+                    call_id: step_idx.map(|i| format!("step-{i}")),
+                    tool: Some(step_type.to_string()),
+                    output: Some(summary),
+                    is_error: false,
+                });
+            }
+            Some(out)
+        }
+        "error" => {
+            let msg = json
+                .get("message")
+                .or_else(|| json.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Antigravity reported an error")
+                .to_string();
+            out.push(EventPayload::SystemNotice {
+                level: NoticeLevel::Error,
+                message: msg,
+            });
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPayload>> {
+    let event_type = json.get("type")?.as_str()?;
+    let mut out = Vec::new();
+
+    match event_type {
+        // Claude Code / Antigravity stream-json `assistant` message containing thinking, text & tool_use blocks
+        "assistant" => {
+            if let Some(content) = json.pointer("/message/content").and_then(Value::as_array) {
+                for block in content {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("thinking") => {
+                            if let Some(t) = block
+                                .get("thinking")
+                                .or_else(|| block.get("text"))
+                                .and_then(Value::as_str)
+                            {
+                                if !t.trim().is_empty() {
+                                    out.push(EventPayload::Thinking {
+                                        text: t.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                if !text.trim().is_empty() {
+                                    out.push(EventPayload::AgentMessage {
+                                        role: "assistant".to_string(),
+                                        text: text.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            let tool = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let call_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let input = block.get("input").cloned().unwrap_or(Value::Null);
+                            out.push(EventPayload::ToolCallStarted {
+                                call_id,
+                                tool,
+                                input,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(text) = json.get("text").and_then(Value::as_str) {
+                out.push(EventPayload::AgentMessage {
+                    role: "assistant".to_string(),
+                    text: text.to_string(),
+                });
+            }
+        }
+        // Claude Code / Antigravity stream-json `user` message carrying tool_result blocks
+        "user" => {
+            if let Some(content) = json.pointer("/message/content").and_then(Value::as_array) {
+                for block in content {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let call_id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let is_error = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let output = extract_content_text(block.get("content"));
+                        out.push(EventPayload::ToolCallFinished {
+                            call_id,
+                            tool: None,
+                            output,
+                            is_error,
+                        });
+                    }
+                }
+            }
+        }
+        "thinking" => {
+            if let Some(text) = json
+                .get("thinking")
+                .or_else(|| json.get("text"))
+                .and_then(Value::as_str)
+            {
+                if !text.trim().is_empty() {
+                    out.push(EventPayload::Thinking {
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+        // Generic / OpenCode / Pi message or text events
+        "text" | "message" | "message_update" => {
+            if let Some(text) = json
+                .get("text")
+                .or_else(|| json.pointer("/part/text"))
+                .or_else(|| json.get("content"))
+                .and_then(Value::as_str)
+            {
+                if !text.trim().is_empty() {
+                    out.push(EventPayload::AgentMessage {
+                        role: json
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("assistant")
+                            .to_string(),
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+        // Generic / OpenCode / Pi tool_use & tool_call events
+        "tool_use" | "tool_call" | "tool_execution_start" => {
+            let tool = json
+                .get("tool")
+                .or_else(|| json.get("name"))
+                .or_else(|| json.pointer("/part/tool"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let call_id = json
+                .get("call_id")
+                .or_else(|| json.get("id"))
+                .or_else(|| json.pointer("/part/callID"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let input = json
+                .get("input")
+                .or_else(|| json.get("args"))
+                .or_else(|| json.pointer("/part/state/input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            out.push(EventPayload::ToolCallStarted {
+                call_id,
+                tool,
+                input,
+            });
+        }
+        "tool_result" | "tool_execution_end" => {
+            let call_id = json
+                .get("call_id")
+                .or_else(|| json.get("id"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let tool = json
+                .get("tool")
+                .or_else(|| json.get("name"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let is_error = json
+                .get("is_error")
+                .or_else(|| json.get("isError"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = extract_content_text(json.get("output").or_else(|| json.get("result")));
+            out.push(EventPayload::ToolCallFinished {
+                call_id,
+                tool,
+                output,
+                is_error,
+            });
+        }
+        "result" => {
+            if let Some(text) = json.get("result").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    out.push(EventPayload::AgentMessage {
+                        role: "result".to_string(),
+                        text: text.to_string(),
+                    });
+                }
+            }
+            if let Some(usage) = json.get("usage") {
+                let input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let turns = json.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let cost = json
+                    .get("total_cost_usd")
+                    .or_else(|| json.get("cost_usd"))
+                    .and_then(Value::as_f64);
+                if input_tokens > 0 || output_tokens > 0 || cost.is_some() {
+                    out.push(EventPayload::UsageUpdated {
+                        turn: turns,
+                        input_tokens,
+                        output_tokens,
+                        total_tokens: input_tokens + output_tokens,
+                        estimated_cost_usd: cost,
+                    });
+                }
+            }
+        }
+        "system" => {
+            let subtype = json
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            let msg = json
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("agent system event: {subtype}"));
+            out.push(EventPayload::SystemNotice {
+                level: NoticeLevel::Info,
+                message: msg,
+            });
+        }
+        "error" => {
+            let msg = json
+                .get("message")
+                .or_else(|| json.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .unwrap_or("agent reported an error")
+                .to_string();
+            out.push(EventPayload::SystemNotice {
+                level: NoticeLevel::Error,
+                message: msg,
+            });
+        }
+        _ => return None,
+    }
+
+    Some(out)
+}
+
+fn extract_content_text(val: Option<&Value>) -> Option<String> {
+    let val = val?;
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    Some(val.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_assistant_and_tool_use() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Checking tree"},{"type":"text","text":"Inspecting repo"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let events = parse_output_line(AgentKind::ClaudeCode, OutputStream::Stdout, line);
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], EventPayload::Thinking { .. }));
+        assert!(matches!(events[1], EventPayload::AgentMessage { .. }));
+        assert!(matches!(events[2], EventPayload::ToolCallStarted { .. }));
+    }
+
+    #[test]
+    fn parses_result_usage_telemetry() {
+        let line = r#"{"type":"result","result":"Done!","num_turns":3,"total_cost_usd":0.042,"usage":{"input_tokens":1200,"output_tokens":450}}"#;
+        let events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, line);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], EventPayload::AgentMessage { .. }));
+        assert!(matches!(
+            events[1],
+            EventPayload::UsageUpdated {
+                turn: 3,
+                input_tokens: 1200,
+                output_tokens: 450,
+                total_tokens: 1650,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_antigravity_stream_json_result_and_suppresses_deltas() {
+        let delta = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":14,"state":"ACTIVE","step_type":"agent_response","text_delta":"hello"}}"#;
+        let delta_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, delta);
+        assert!(delta_events.is_empty());
+
+        let result = r###"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"## Summary\nAll good!","usage":{"input_tokens":14196,"output_tokens":1525,"thinking_tokens":407,"total_tokens":15721}}}"###;
+        let res_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, result);
+        assert_eq!(res_events.len(), 2);
+        assert!(matches!(
+            &res_events[0],
+            EventPayload::AgentMessage { role, text } if role == "assistant" && text.contains("Summary")
+        ));
+        assert!(matches!(
+            res_events[1],
+            EventPayload::UsageUpdated {
+                input_tokens: 14196,
+                output_tokens: 1525,
+                total_tokens: 15721,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn falls_back_to_raw_output_for_plain_lines() {
+        let events = parse_output_line(AgentKind::CustomShell, OutputStream::Stdout, "hello world");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            EventPayload::RawOutput {
+                stream: OutputStream::Stdout,
+                text
+            } if text == "hello world"
+        ));
+    }
+}

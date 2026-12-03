@@ -1,0 +1,930 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  Activity,
+  Check,
+  Clock,
+  Code2,
+  Columns2,
+  Compass,
+  Cpu,
+  FileDiff,
+  FolderGit2,
+  GitBranch,
+  KeyRound,
+  Menu,
+  MessageSquareText,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  Square,
+  Terminal,
+  TerminalSquare,
+  Trash2,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
+import { CodeExplorerPane } from "./components/CodeExplorerPane";
+import { GitDiffPane } from "./components/GitDiffPane";
+import { JobEventStream } from "./components/JobEventStream";
+import { NewJobModal } from "./components/NewJobModal";
+import { StatusBadge } from "./components/StatusBadge";
+import { TerminalPane } from "./components/TerminalPane";
+import { useDashboardStream } from "./hooks/useDashboardStream";
+import { useJobStream } from "./hooks/useJobStream";
+import {
+  isActiveStatus,
+  type AgentPresetInfo,
+  type CreateJobRequest,
+  type Job,
+  type ServerInfo,
+} from "./types";
+import {
+  agentDisplayName,
+  formatCost,
+  formatDuration,
+  formatRelativeTime,
+  formatTokens,
+  repoBasename,
+} from "./utils/format";
+
+type FilterTab = "all" | "active" | "done" | "failed";
+type IdeTab = "timeline" | "code" | "diff" | "terminal";
+type RightPaneTab = "code" | "diff" | "terminal";
+
+interface PendingApproval {
+  requestId: string;
+  tool: string;
+  title: string;
+}
+
+export function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [needsAuth, setNeedsAuth] = useState(false);
+  const [tokenInput, setTokenInput] = useState(getStoredToken);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [filterTab, setFilterTab] = useState<FilterTab>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [newJobOpen, setNewJobOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  // IDE view state
+  const [activeTab, setActiveTab] = useState<IdeTab>("code");
+  const [splitView, setSplitView] = useState(false);
+  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab>("code");
+
+  const [actionBusy, setActionBusy] = useState(false);
+  const [followupPrompt, setFollowupPrompt] = useState("");
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [steerInput, setSteerInput] = useState("");
+  const [steerError, setSteerError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Tick every second so active job durations stay live
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const bootstrap = async () => {
+    setAuthError(null);
+    try {
+      const [info, presetList] = await Promise.all([api.info(), api.agents()]);
+      setServerInfo(info);
+      setAgents(presetList);
+      setNeedsAuth(false);
+      setAuthReady(true);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setNeedsAuth(true);
+        setAuthReady(false);
+      } else {
+        setAuthError(err instanceof Error ? err.message : "Unable to reach Burl server");
+      }
+    }
+  };
+
+  useEffect(() => {
+    void bootstrap();
+  }, []);
+
+  const { jobs, connectionState } = useDashboardStream(authReady);
+
+  useEffect(() => {
+    if (jobs.length === 0) {
+      setSelectedJobId(null);
+      return;
+    }
+    if (!selectedJobId || !jobs.some((j) => j.id === selectedJobId)) {
+      setSelectedJobId(jobs[0].id);
+    }
+  }, [jobs, selectedJobId]);
+
+  useEffect(() => {
+    setResumeError(null);
+    setSteerError(null);
+  }, [selectedJobId]);
+
+  const selectedJob: Job | null = useMemo(
+    () => jobs.find((j) => j.id === selectedJobId) ?? null,
+    [jobs, selectedJobId]
+  );
+
+  const { events, status: streamStatus, lastSeq } = useJobStream(selectedJobId, authReady);
+
+  const pendingApprovals = useMemo<PendingApproval[]>(() => {
+    const resolved = new Set<string>();
+    for (const ev of events) {
+      if (ev.payload.kind === "approval_resolved") {
+        resolved.add(ev.payload.request_id);
+      }
+    }
+    const pending: PendingApproval[] = [];
+    for (const ev of events) {
+      if (
+        ev.payload.kind === "approval_requested" &&
+        !resolved.has(ev.payload.request_id)
+      ) {
+        pending.push({
+          requestId: ev.payload.request_id,
+          tool: ev.payload.tool,
+          title: ev.payload.title,
+        });
+      }
+    }
+    return pending;
+  }, [events]);
+
+  const counts = useMemo(() => {
+    let active = 0;
+    let done = 0;
+    let failed = 0;
+    for (const j of jobs) {
+      if (isActiveStatus(j.status)) active++;
+      else if (j.status === "succeeded") done++;
+      else failed++;
+    }
+    return { all: jobs.length, active, done, failed };
+  }, [jobs]);
+
+  const filteredJobs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (filterTab === "active" && !isActiveStatus(job.status)) return false;
+      if (filterTab === "done" && job.status !== "succeeded") return false;
+      if (filterTab === "failed" && job.status !== "failed" && job.status !== "cancelled") {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        job.title.toLowerCase().includes(q) ||
+        job.prompt.toLowerCase().includes(q) ||
+        job.repo_path.toLowerCase().includes(q) ||
+        job.agent.toLowerCase().includes(q)
+      );
+    });
+  }, [jobs, filterTab, searchQuery]);
+
+  const handleAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setStoredToken(tokenInput);
+    await bootstrap();
+  };
+
+  const handleCreateJob = async (req: CreateJobRequest) => {
+    const created = await api.createJob(req);
+    setSelectedJobId(created.id);
+    setActiveTab("code");
+    setMobileSidebarOpen(false);
+  };
+
+  const handleCancel = async (job: Job) => {
+    setActionBusy(true);
+    try {
+      await api.cancelJob(job.id);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePauseToggle = async (job: Job) => {
+    setActionBusy(true);
+    try {
+      if (job.status === "paused") {
+        await api.unpauseJob(job.id);
+      } else {
+        await api.pauseJob(job.id);
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSteer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedJob || !steerInput.trim()) return;
+    setSteerError(null);
+    setActionBusy(true);
+    try {
+      await api.steerJob(selectedJob.id, steerInput.trim());
+      setSteerInput("");
+    } catch (err) {
+      setSteerError(err instanceof Error ? err.message : "Failed to inject steering message");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleResolveApproval = async (
+    requestId: string,
+    approved: boolean,
+    note?: string
+  ) => {
+    if (!selectedJob) return;
+    await api.resolveApproval(selectedJob.id, requestId, approved, note);
+  };
+
+  const handleRetry = async (job: Job) => {
+    setActionBusy(true);
+    try {
+      const created = await api.retryJob(job.id);
+      setSelectedJobId(created.id);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleResume = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedJob) return;
+    setResumeError(null);
+    setActionBusy(true);
+    try {
+      await api.resumeJob(selectedJob.id, followupPrompt);
+      setFollowupPrompt("");
+    } catch (err) {
+      setResumeError(err instanceof Error ? err.message : "Failed to resume job");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDelete = async (job: Job) => {
+    setActionBusy(true);
+    try {
+      await api.deleteJob(job.id);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const selectIdeTab = (tab: IdeTab) => {
+    setActiveTab(tab);
+    if (tab !== "timeline") {
+      setRightPaneTab(tab);
+    }
+  };
+
+  if (needsAuth) {
+    return (
+      <div className="flex h-full items-center justify-center bg-zinc-950 p-4">
+        <form
+          onSubmit={handleAuthSubmit}
+          className="w-full max-w-sm rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-4"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold text-zinc-100">Burl Authentication</h1>
+              <p className="text-xs text-zinc-400">Enter your server bearer token to connect.</p>
+            </div>
+          </div>
+
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="BURL_TOKEN"
+            autoFocus
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+          />
+
+          {authError && <p className="text-xs text-rose-400">{authError}</p>}
+
+          <button
+            type="submit"
+            className="w-full rounded-lg bg-amber-500 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
+          >
+            Connect
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const selectedTotalTokens = selectedJob
+    ? selectedJob.input_tokens + selectedJob.output_tokens
+    : 0;
+  const selectedCost = selectedJob ? formatCost(selectedJob.estimated_cost_usd) : null;
+  const canControlActive =
+    selectedJob !== null &&
+    isActiveStatus(selectedJob.status) &&
+    (selectedJob.agent === "native" || selectedJob.agent === "acp");
+  const canResumeCheckpoint =
+    selectedJob !== null &&
+    !isActiveStatus(selectedJob.status) &&
+    selectedJob.agent === "native" &&
+    selectedJob.has_checkpoint;
+
+  const renderTimelinePane = () => {
+    if (!selectedJob) return null;
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        <JobEventStream
+          events={events}
+          streamStatus={streamStatus}
+          lastSeq={lastSeq || selectedJob.last_seq}
+          onResolveApproval={handleResolveApproval}
+        />
+
+        {/* Live Steering Composer for active Native/ACP jobs */}
+        {canControlActive && (
+          <form
+            onSubmit={handleSteer}
+            className="border-t border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5"
+          >
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Compass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-cyan-400" />
+                <input
+                  type="text"
+                  value={steerInput}
+                  onChange={(e) => setSteerInput(e.target.value)}
+                  placeholder="Steer running agent (e.g. 'Focus on the auth tests first, skip refactoring utils')…"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 focus:border-cyan-500/70 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={actionBusy || !steerInput.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Steer
+              </button>
+            </div>
+            {steerError && <p className="mt-1.5 text-xs text-rose-400">{steerError}</p>}
+          </form>
+        )}
+
+        {/* Checkpoint Resume Bar for finished Native Rust Agent jobs */}
+        {canResumeCheckpoint && (
+          <form
+            onSubmit={handleResume}
+            className="border-t border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5"
+          >
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={followupPrompt}
+                onChange={(e) => setFollowupPrompt(e.target.value)}
+                placeholder="Continue from saved checkpoint with a follow-up instruction (or leave blank to resume)…"
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={actionBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Resume
+              </button>
+            </div>
+            {resumeError && <p className="mt-1.5 text-xs text-rose-400">{resumeError}</p>}
+          </form>
+        )}
+      </div>
+    );
+  };
+
+  const renderIdeToolPane = (tab: RightPaneTab) => {
+    if (!selectedJob) return null;
+    if (tab === "code") return <CodeExplorerPane key={`code-${selectedJob.id}`} jobId={selectedJob.id} />;
+    if (tab === "diff") return <GitDiffPane key={`diff-${selectedJob.id}`} jobId={selectedJob.id} />;
+    return <TerminalPane key={`term-${selectedJob.id}`} jobId={selectedJob.id} />;
+  };
+
+  return (
+    <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
+      {/* Top Bar */}
+      <header className="flex h-13 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-zinc-900/80 px-3 sm:px-4 backdrop-blur">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileSidebarOpen((v) => !v)}
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 lg:hidden"
+            aria-label="Toggle job sidebar"
+          >
+            {mobileSidebarOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            className="hidden rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 lg:inline-flex"
+            title={sidebarCollapsed ? "Show jobs sidebar" : "Collapse jobs sidebar"}
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-amber-500 text-zinc-950 font-bold text-sm shadow-sm">
+              B
+            </div>
+            <span className="font-semibold tracking-tight text-zinc-100">Burl</span>
+            {serverInfo && (
+              <span className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 sm:inline">
+                {serverInfo.runner} · v{serverInfo.version}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <div
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+              connectionState === "connected"
+                ? "border-emerald-800/60 bg-emerald-950/50 text-emerald-300"
+                : "border-amber-700/60 bg-amber-950/50 text-amber-300"
+            }`}
+          >
+            {connectionState === "connected" ? (
+              <Wifi className="h-3.5 w-3.5" />
+            ) : (
+              <WifiOff className="h-3.5 w-3.5 animate-pulse" />
+            )}
+            <span className="hidden sm:inline">
+              {connectionState === "connected"
+                ? "Connected"
+                : connectionState === "connecting"
+                  ? "Connecting…"
+                  : "Reconnecting…"}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setNewJobOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+          >
+            <Plus className="h-4 w-4" />
+            <span>New Job</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Workspace */}
+      <div className="relative flex min-h-0 flex-1">
+        {/* Sidebar (Jobs List) */}
+        <aside
+          className={`${
+            mobileSidebarOpen ? "fixed inset-y-13 left-0 z-40 flex" : "hidden"
+          } w-80 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-900/95 lg:static ${
+            sidebarCollapsed ? "lg:hidden" : "lg:flex"
+          } lg:bg-zinc-900/40`}
+        >
+          {/* Filter tabs + search */}
+          <div className="border-b border-zinc-800/80 p-3 space-y-2.5">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search jobs…"
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+            />
+            <div className="grid grid-cols-4 gap-1 rounded-lg bg-zinc-950/80 p-1 text-[11px]">
+              {(
+                [
+                  ["all", "All", counts.all],
+                  ["active", "Active", counts.active],
+                  ["done", "Done", counts.done],
+                  ["failed", "Failed", counts.failed],
+                ] as const
+              ).map(([key, label, count]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilterTab(key)}
+                  className={`rounded-md py-1 font-medium transition ${
+                    filterTab === key
+                      ? "bg-zinc-800 text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {label} <span className="text-[10px] opacity-70">{count}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Job cards */}
+          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+            {filteredJobs.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-zinc-500">
+                <TerminalSquare className="mb-2 h-7 w-7 opacity-40" />
+                <p className="text-xs font-medium text-zinc-400">No jobs yet</p>
+                <p className="mt-1 text-[11px]">
+                  Launch a long-running agent job to monitor its live event stream.
+                </p>
+              </div>
+            ) : (
+              filteredJobs.map((job) => {
+                const selected = job.id === selectedJobId;
+                const totalTok = job.input_tokens + job.output_tokens;
+                const cost = formatCost(job.estimated_cost_usd);
+                return (
+                  <button
+                    key={job.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedJobId(job.id);
+                      setMobileSidebarOpen(false);
+                    }}
+                    className={`w-full rounded-lg border p-3 text-left transition ${
+                      selected
+                        ? "border-amber-500/60 bg-zinc-800/80 shadow-sm"
+                        : "border-transparent bg-zinc-900/60 hover:border-zinc-800 hover:bg-zinc-900"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="line-clamp-1 text-sm font-medium text-zinc-100">
+                        {job.title}
+                      </span>
+                      <StatusBadge status={job.status} compact />
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-400">
+                      <span className="inline-flex items-center gap-1 font-mono text-amber-300/90">
+                        <Cpu className="h-3 w-3" />
+                        {agentDisplayName(job.agent)}
+                      </span>
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <FolderGit2 className="h-3 w-3 shrink-0 text-zinc-500" />
+                        {repoBasename(job.repo_path)}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-500">
+                      <span>{formatRelativeTime(job.created_at, nowMs)}</span>
+                      <span className="flex items-center gap-2 font-mono">
+                        {totalTok > 0 && (
+                          <span className="text-emerald-400/80">
+                            {formatTokens(totalTok)} tok{cost ? ` · ${cost}` : ""}
+                          </span>
+                        )}
+                        <span>
+                          {formatDuration(job.started_at ?? job.created_at, job.finished_at, nowMs)}
+                        </span>
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* Backdrop for mobile drawer */}
+        {mobileSidebarOpen && (
+          <div
+            className="fixed inset-0 top-13 z-30 bg-black/50 lg:hidden"
+            onClick={() => setMobileSidebarOpen(false)}
+          />
+        )}
+
+        {/* Right Detail / Web IDE Panel */}
+        <main className="flex min-w-0 flex-1 flex-col">
+          {!selectedJob ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-amber-400">
+                <TerminalSquare className="h-7 w-7" />
+              </div>
+              <h2 className="text-lg font-semibold text-zinc-100">
+                Ready for long-running agentic jobs
+              </h2>
+              <p className="mt-1.5 max-w-md text-sm text-zinc-400">
+                Start jobs across Claude Code, OpenCode, Pi, Antigravity, ACP servers, or the
+                built-in Native Rust agent. Inspect code, review diffs, attach a persistent PTY
+                shell, and steer or approve actions live.
+              </p>
+              <button
+                type="button"
+                onClick={() => setNewJobOpen(true)}
+                className="mt-5 inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
+              >
+                <Plus className="h-4 w-4" />
+                Launch First Job
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Job Header */}
+              <div className="border-b border-zinc-800/90 bg-zinc-900/40 px-4 py-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h1 className="truncate text-base font-semibold text-zinc-100">
+                        {selectedJob.title}
+                      </h1>
+                      <StatusBadge status={selectedJob.status} />
+                      {selectedJob.require_approval && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300"
+                          title="Human approval gate enabled for mutating tools"
+                        >
+                          <ShieldAlert className="h-3 w-3" />
+                          Approval Gate
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-400">
+                      <span className="inline-flex items-center gap-1 font-mono text-amber-300">
+                        <Cpu className="h-3.5 w-3.5" />
+                        {agentDisplayName(selectedJob.agent)}
+                        {selectedJob.model ? ` (${selectedJob.model})` : ""}
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                        <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
+                        {selectedJob.workspace_path ?? selectedJob.repo_path}
+                      </span>
+                      {selectedJob.worktree_branch && (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-sky-300">
+                          <GitBranch className="h-3.5 w-3.5" />
+                          {selectedJob.worktree_branch}
+                        </span>
+                      )}
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                        <Clock className="h-3.5 w-3.5 text-zinc-500" />
+                        {formatDuration(
+                          selectedJob.started_at ?? selectedJob.created_at,
+                          selectedJob.finished_at,
+                          nowMs
+                        )}
+                      </span>
+                      {(selectedJob.turns > 0 || selectedTotalTokens > 0) && (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-900/60 bg-emerald-950/30 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+                          <Activity className="h-3 w-3" />
+                          {selectedJob.turns > 0 && <span>{selectedJob.turns}t</span>}
+                          {selectedTotalTokens > 0 && (
+                            <span>{formatTokens(selectedTotalTokens)} tok</span>
+                          )}
+                          {selectedCost && <span>· {selectedCost}</span>}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Action Buttons */}
+                  <div className="flex items-center gap-2">
+                    {canControlActive &&
+                      (selectedJob.status === "running" || selectedJob.status === "paused") && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handlePauseToggle(selectedJob)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                          selectedJob.status === "paused"
+                            ? "border-emerald-700/80 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-900/70"
+                            : "border-amber-700/80 bg-amber-950/50 text-amber-200 hover:bg-amber-900/60"
+                        }`}
+                      >
+                        {selectedJob.status === "paused" ? (
+                          <>
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                            Unpause
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="h-3.5 w-3.5" />
+                            Pause
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    {isActiveStatus(selectedJob.status) ? (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleCancel(selectedJob)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-800/80 bg-rose-950/60 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/70 disabled:opacity-50"
+                      >
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                        Cancel
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleRetry(selectedJob)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Retry
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleDelete(selectedJob)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-400 hover:border-rose-900 hover:text-rose-300 disabled:opacity-50"
+                          title="Delete job & cleanup worktree"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Collapsible Prompt preview */}
+                <details className="mt-2">
+                  <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">
+                    Show prompt / command
+                  </summary>
+                  <pre className="mt-1.5 max-h-40 overflow-auto rounded-md border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-xs text-zinc-300 whitespace-pre-wrap break-words">
+                    {selectedJob.prompt}
+                  </pre>
+                </details>
+              </div>
+
+              {/* Web IDE View Tabs Bar */}
+              <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-900/60 px-4 py-1.5">
+                <div className="flex items-center gap-1 overflow-x-auto">
+                  {(
+                    [
+                      ["code", "Code", Code2],
+                      ["timeline", "Timeline", MessageSquareText],
+                      ["diff", "Diff & Git", FileDiff],
+                      ["terminal", "Terminal", Terminal],
+                    ] as const
+                  ).map(([key, label, Icon]) => {
+                    const isSelected = splitView
+                      ? key === "timeline" || key === rightPaneTab
+                      : activeTab === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => selectIdeTab(key)}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                          isSelected
+                            ? "bg-zinc-800 text-amber-300 shadow-sm"
+                            : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{label}</span>
+                        {key === "timeline" && pendingApprovals.length > 0 && (
+                          <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
+                            {pendingApprovals.length}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSplitView((v) => !v)}
+                  className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition lg:inline-flex ${
+                    splitView
+                      ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                  title="Show Timeline alongside Code, Diff, or Terminal"
+                >
+                  <Columns2 className="h-3.5 w-3.5" />
+                  Split View
+                </button>
+              </div>
+
+              {/* Sticky Approval Required Banner */}
+              {pendingApprovals.length > 0 && isActiveStatus(selectedJob.status) && (
+                <div className="border-b border-amber-500/40 bg-amber-950/50 px-4 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2 text-xs text-amber-200">
+                      <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400 animate-pulse" />
+                      <span className="font-semibold">Approval required:</span>
+                      <span className="truncate text-zinc-100">{pendingApprovals[0].title}</span>
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
+                        {pendingApprovals[0].tool}
+                      </span>
+                      {pendingApprovals.length > 1 && (
+                        <span className="text-[11px] text-amber-300/80">
+                          (+{pendingApprovals.length - 1} more)
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {activeTab !== "timeline" && !splitView && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("timeline")}
+                          className="rounded-md border border-amber-500/40 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/15"
+                        >
+                          Inspect
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleResolveApproval(pendingApprovals[0].requestId, true)
+                        }
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleResolveApproval(pendingApprovals[0].requestId, false)
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-700/80 bg-rose-950/70 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-900/70"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Active IDE Content Area */}
+              <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                {splitView ? (
+                  <>
+                    {/* Desktop Split View (lg+): Code/Diff/Terminal on left, Timeline on right */}
+                    <div className="hidden min-h-0 min-w-0 flex-1 lg:grid lg:grid-cols-2">
+                      <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+                        {renderIdeToolPane(rightPaneTab)}
+                      </div>
+                      <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-l border-zinc-800">
+                        {renderTimelinePane()}
+                      </div>
+                    </div>
+
+                    {/* Smaller screens fall back to single activeTab */}
+                    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden lg:hidden">
+                      {activeTab === "timeline"
+                        ? renderTimelinePane()
+                        : renderIdeToolPane(activeTab)}
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                    {activeTab === "timeline"
+                      ? renderTimelinePane()
+                      : renderIdeToolPane(activeTab)}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* New Job Modal */}
+      {serverInfo && (
+        <NewJobModal
+          open={newJobOpen}
+          agents={agents}
+          defaultRepoPath={serverInfo.default_repo_path}
+          onClose={() => setNewJobOpen(false)}
+          onSubmit={handleCreateJob}
+        />
+      )}
+    </div>
+  );
+}

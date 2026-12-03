@@ -1,0 +1,222 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Provisioning,
+    Running,
+    WaitingForInput,
+    Paused,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::Provisioning
+                | Self::Running
+                | Self::WaitingForInput
+                | Self::Paused
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Provisioning => "provisioning",
+            Self::Running => "running",
+            Self::WaitingForInput => "waiting_for_input",
+            Self::Paused => "paused",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JobStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "provisioning" => Ok(Self::Provisioning),
+            "running" => Ok(Self::Running),
+            "waiting_for_input" => Ok(Self::WaitingForInput),
+            "paused" => Ok(Self::Paused),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown job status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentKind {
+    ClaudeCode,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Pi,
+    Antigravity,
+    Acp,
+    Native,
+    CustomShell,
+}
+
+impl AgentKind {
+    pub fn all() -> &'static [AgentKind] {
+        &[
+            Self::ClaudeCode,
+            Self::OpenCode,
+            Self::Pi,
+            Self::Antigravity,
+            Self::Acp,
+            Self::Native,
+            Self::CustomShell,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
+            Self::Acp => "acp",
+            Self::Native => "native",
+            Self::CustomShell => "custom-shell",
+        }
+    }
+}
+
+impl fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
+            "pi" => Ok(Self::Pi),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "acp" => Ok(Self::Acp),
+            "native" | "burl-native" => Ok(Self::Native),
+            "custom-shell" | "shell" => Ok(Self::CustomShell),
+            other => Err(format!("unknown agent kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPresetInfo {
+    pub kind: AgentKind,
+    pub display_name: String,
+    pub description: String,
+    pub default_binary: String,
+    pub resolved_binary: Option<String>,
+    pub available: bool,
+    pub supports_model: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: Uuid,
+    pub title: String,
+    pub prompt: String,
+    pub agent: AgentKind,
+    pub repo_path: String,
+    pub base_branch: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub workspace_path: Option<String>,
+    pub command_override: Option<String>,
+    pub model: Option<String>,
+    pub status: JobStatus,
+    pub exit_code: Option<i32>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub last_seq: u64,
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub has_checkpoint: bool,
+    #[serde(default)]
+    pub require_approval: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateJobRequest {
+    pub title: Option<String>,
+    pub prompt: String,
+    pub agent: AgentKind,
+    pub repo_path: Option<String>,
+    pub base_branch: Option<String>,
+    pub command_override: Option<String>,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub require_approval: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeJobRequest {
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerJobRequest {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecisionRequest {
+    pub approved: bool,
+    pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_kind_serde_matches_as_str() {
+        for &kind in AgentKind::all() {
+            let serialized = serde_json::to_string(&kind).unwrap();
+            assert_eq!(serialized, format!("\"{}\"", kind.as_str()));
+            let parsed: AgentKind = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, kind);
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "burl-runner-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+burl-core = { path = "../burl-core" }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

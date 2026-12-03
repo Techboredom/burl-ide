@@ -1,0 +1,593 @@
+use async_trait::async_trait;
+use burl_core::{
+    BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
+    RunningProcess, WorkspaceHandle,
+};
+use futures_util::{AsyncBufReadExt, StreamExt};
+use k8s_openapi::api::core::v1::{
+    Container, EmptyDirVolumeSource, EnvFromSource, EnvVar, PersistentVolumeClaimVolumeSource, Pod,
+    PodSecurityContext, PodSpec, ResourceRequirements, SeccompProfile, SecretEnvSource, Volume,
+    VolumeMount,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
+use kube::Client;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+const JOB_ID_LABEL: &str = "burl.dev/job-id";
+const WORKSPACE_MOUNT_PATH: &str = "/workspace";
+
+#[derive(Debug, Clone)]
+pub struct K8sRunnerConfig {
+    pub namespace: String,
+    pub image: String,
+    pub git_clone_image: String,
+    pub image_pull_policy: String,
+    pub service_account: Option<String>,
+    pub secret_name: Option<String>,
+    pub pvc_name: Option<String>,
+    pub cpu_request: String,
+    pub cpu_limit: String,
+    pub memory_request: String,
+    pub memory_limit: String,
+}
+
+impl Default for K8sRunnerConfig {
+    fn default() -> Self {
+        Self {
+            namespace: "default".to_string(),
+            image: "ghcr.io/burl-dev/burl-agent:latest".to_string(),
+            git_clone_image: "alpine/git:2.47.2".to_string(),
+            image_pull_policy: "IfNotPresent".to_string(),
+            service_account: None,
+            secret_name: None,
+            pvc_name: None,
+            cpu_request: "250m".to_string(),
+            cpu_limit: "2".to_string(),
+            memory_request: "512Mi".to_string(),
+            memory_limit: "4Gi".to_string(),
+        }
+    }
+}
+
+pub struct K8sPodRunner {
+    client: Client,
+    config: K8sRunnerConfig,
+}
+
+impl K8sPodRunner {
+    pub async fn try_default(config: K8sRunnerConfig) -> Result<Self> {
+        let client = Client::try_default()
+            .await
+            .map_err(|e| BurlError::Runner(format!("failed to initialize kube client: {e}")))?;
+        Ok(Self { client, config })
+    }
+
+    pub fn from_client(client: Client, config: K8sRunnerConfig) -> Self {
+        Self { client, config }
+    }
+
+    pub fn config(&self) -> &K8sRunnerConfig {
+        &self.config
+    }
+
+    fn pods_api(&self) -> Api<Pod> {
+        Api::namespaced(self.client.clone(), &self.config.namespace)
+    }
+}
+
+pub fn pod_name_for_job(job_id: Uuid) -> String {
+    let short = &job_id.simple().to_string()[..12];
+    format!("burl-job-{short}")
+}
+
+fn is_remote_git_url(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@")
+}
+
+/// Pure Pod builder so cluster Pod specs can be unit-tested deterministically offline.
+pub fn build_pod_spec(
+    config: &K8sRunnerConfig,
+    handle: &WorkspaceHandle,
+    launch: &LaunchSpec,
+) -> Pod {
+    let pod_name = pod_name_for_job(handle.job_id);
+    let short = &handle.job_id.simple().to_string()[..12];
+
+    let mut labels = BTreeMap::new();
+    labels.insert(MANAGED_BY_LABEL.to_string(), "burl".to_string());
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "agent-job".to_string(),
+    );
+    labels.insert(JOB_ID_LABEL.to_string(), handle.job_id.to_string());
+
+    let mut env_vars: Vec<EnvVar> = launch
+        .env
+        .iter()
+        .map(|(k, v)| EnvVar {
+            name: k.clone(),
+            value: Some(v.clone()),
+            ..Default::default()
+        })
+        .collect();
+    env_vars.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let env_from = config.secret_name.as_ref().map(|secret| {
+        vec![EnvFromSource {
+            secret_ref: Some(SecretEnvSource {
+                name: secret.clone(),
+                optional: Some(true),
+            }),
+            ..Default::default()
+        }]
+    });
+
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_string(), Quantity(config.cpu_request.clone()));
+    requests.insert(
+        "memory".to_string(),
+        Quantity(config.memory_request.clone()),
+    );
+
+    let mut limits = BTreeMap::new();
+    limits.insert("cpu".to_string(), Quantity(config.cpu_limit.clone()));
+    limits.insert("memory".to_string(), Quantity(config.memory_limit.clone()));
+
+    let workspace_subpath = config.pvc_name.as_ref().map(|_| format!("job-{short}"));
+    let volume_mount = VolumeMount {
+        name: "workspace".to_string(),
+        mount_path: WORKSPACE_MOUNT_PATH.to_string(),
+        sub_path: workspace_subpath,
+        ..Default::default()
+    };
+
+    let workspace_volume = match &config.pvc_name {
+        Some(pvc) => Volume {
+            name: "workspace".to_string(),
+            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                claim_name: pvc.clone(),
+                read_only: Some(false),
+            }),
+            ..Default::default()
+        },
+        None => Volume {
+            name: "workspace".to_string(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        },
+    };
+
+    // If the job references a remote git URL, inject a git-clone initContainer.
+    let mut init_containers = Vec::new();
+    if let Some(repo_root) = &handle.repo_root {
+        let repo_str = repo_root.to_string_lossy().to_string();
+        if is_remote_git_url(&repo_str) {
+            let mut clone_script = String::from("set -euo pipefail; ");
+            if let Some(branch) = handle.branch.as_deref() {
+                clone_script.push_str(&format!(
+                    "git clone --depth 1 \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH} && cd {WORKSPACE_MOUNT_PATH} && git checkout -B \"{branch}\""
+                ));
+            } else {
+                clone_script.push_str(&format!(
+                    "git clone --depth 1 \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}"
+                ));
+            }
+
+            init_containers.push(Container {
+                name: "git-clone".to_string(),
+                image: Some(config.git_clone_image.clone()),
+                image_pull_policy: Some(config.image_pull_policy.clone()),
+                command: Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    clone_script,
+                ]),
+                env: Some(vec![EnvVar {
+                    name: "BURL_GIT_REPO".to_string(),
+                    value: Some(repo_str),
+                    ..Default::default()
+                }]),
+                env_from: env_from.clone(),
+                volume_mounts: Some(vec![volume_mount.clone()]),
+                ..Default::default()
+            });
+        }
+    }
+
+    let agent_container = Container {
+        name: "agent".to_string(),
+        image: Some(config.image.clone()),
+        image_pull_policy: Some(config.image_pull_policy.clone()),
+        command: Some(vec![launch.program.clone()]),
+        args: if launch.args.is_empty() {
+            None
+        } else {
+            Some(launch.args.clone())
+        },
+        working_dir: Some(WORKSPACE_MOUNT_PATH.to_string()),
+        env: Some(env_vars),
+        env_from,
+        resources: Some(ResourceRequirements {
+            requests: Some(requests),
+            limits: Some(limits),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![volume_mount]),
+        ..Default::default()
+    };
+
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name),
+            namespace: Some(config.namespace.clone()),
+            labels: Some(labels),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            restart_policy: Some("Never".to_string()),
+            service_account_name: config.service_account.clone(),
+            security_context: Some(PodSecurityContext {
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            init_containers: if init_containers.is_empty() {
+                None
+            } else {
+                Some(init_containers)
+            },
+            containers: vec![agent_container],
+            volumes: Some(vec![workspace_volume]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[async_trait]
+impl JobRunner for K8sPodRunner {
+    async fn provision(&self, spec: &RunSpec) -> Result<WorkspaceHandle> {
+        let short = &spec.job_id.simple().to_string()[..8];
+        let branch = format!("burl/{short}");
+        let repo_display = spec.repo_path.display().to_string();
+        let note = if is_remote_git_url(&repo_display) {
+            format!(
+                "Kubernetes Pod workspace in namespace '{}' (init-container cloning {repo_display} onto {branch})",
+                self.config.namespace
+            )
+        } else {
+            format!(
+                "Kubernetes Pod workspace in namespace '{}' using image '{}'",
+                self.config.namespace, self.config.image
+            )
+        };
+
+        Ok(WorkspaceHandle {
+            job_id: spec.job_id,
+            path: PathBuf::from(WORKSPACE_MOUNT_PATH),
+            repo_root: Some(spec.repo_path.clone()),
+            branch: Some(branch),
+            is_worktree: false,
+            note: Some(note),
+        })
+    }
+
+    async fn start(&self, handle: &WorkspaceHandle, launch: LaunchSpec) -> Result<RunningProcess> {
+        let pods = self.pods_api();
+        let pod = build_pod_spec(&self.config, handle, &launch);
+        let pod_name = pod
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| pod_name_for_job(handle.job_id));
+
+        pods.create(&PostParams::default(), &pod)
+            .await
+            .map_err(|e| BurlError::Runner(format!("failed to create pod '{pod_name}': {e}")))?;
+
+        info!(
+            job_id = %handle.job_id,
+            pod = %pod_name,
+            namespace = %self.config.namespace,
+            "created Kubernetes agent pod"
+        );
+
+        let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(1024);
+        let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
+
+        tokio::spawn(async move {
+            let result = monitor_pod_lifecycle(pods, pod_name, output_tx).await;
+            let _ = exit_tx.send(result);
+        });
+
+        Ok(RunningProcess { output_rx, exit_rx })
+    }
+
+    async fn cancel(&self, job_id: Uuid) -> Result<()> {
+        let pods = self.pods_api();
+        let pod_name = pod_name_for_job(job_id);
+        match pods.delete(&pod_name, &DeleteParams::default()).await {
+            Ok(_) => {
+                info!(job_id = %job_id, pod = %pod_name, "deleted Kubernetes pod on cancel");
+                Ok(())
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+            Err(e) => Err(BurlError::Runner(format!(
+                "failed to delete pod '{pod_name}': {e}"
+            ))),
+        }
+    }
+
+    async fn reconcile(&self) -> Result<Vec<RecoveredJob>> {
+        let pods = self.pods_api();
+        let lp = ListParams::default().labels(&format!("{MANAGED_BY_LABEL}=burl"));
+        let list = pods
+            .list(&lp)
+            .await
+            .map_err(|e| BurlError::Runner(format!("failed to list burl pods: {e}")))?;
+
+        let mut recovered = Vec::new();
+        for pod in list.items {
+            let job_id_str = pod
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(JOB_ID_LABEL))
+                .cloned();
+            let Some(job_id) = job_id_str.and_then(|s| Uuid::parse_str(&s).ok()) else {
+                continue;
+            };
+            let phase = pod
+                .status
+                .as_ref()
+                .and_then(|s| s.phase.as_deref())
+                .unwrap_or("Unknown");
+            let still_running = matches!(phase, "Pending" | "Running");
+            recovered.push(RecoveredJob {
+                job_id,
+                still_running,
+            });
+        }
+        Ok(recovered)
+    }
+
+    async fn cleanup(&self, handle: &WorkspaceHandle) -> Result<()> {
+        self.cancel(handle.job_id).await
+    }
+}
+
+async fn monitor_pod_lifecycle(
+    pods: Api<Pod>,
+    pod_name: String,
+    output_tx: mpsc::Sender<OutputChunk>,
+) -> Result<Option<i32>> {
+    // 1. Wait until the `agent` container is running or terminated
+    loop {
+        let pod = pods
+            .get(&pod_name)
+            .await
+            .map_err(|e| BurlError::Runner(format!("failed to inspect pod '{pod_name}': {e}")))?;
+
+        if let Some(status) = &pod.status {
+            let phase = status.phase.as_deref().unwrap_or("Pending");
+
+            // Check init container failures early
+            if let Some(inits) = &status.init_container_statuses {
+                for init in inits {
+                    if let Some(state) = &init.state {
+                        if let Some(term) = &state.terminated {
+                            if term.exit_code != 0 {
+                                return Err(BurlError::Runner(format!(
+                                    "init container '{}' failed with exit code {}",
+                                    init.name, term.exit_code
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if phase == "Running" || phase == "Succeeded" || phase == "Failed" {
+                break;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // 2. Stream container logs line-by-line until EOF
+    let log_params = LogParams {
+        container: Some("agent".to_string()),
+        follow: true,
+        ..Default::default()
+    };
+    match pods.log_stream(&pod_name, &log_params).await {
+        Ok(stream) => {
+            let mut lines = stream.lines();
+            while let Some(item) = lines.next().await {
+                match item {
+                    Ok(line) => {
+                        if output_tx
+                            .send(OutputChunk {
+                                stream: OutputStream::Stdout,
+                                line,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(pod = %pod_name, error = %e, "pod log stream error");
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warn!(pod = %pod_name, error = %e, "could not attach pod log stream");
+        }
+    }
+
+    // 3. Poll until terminal phase and return container exit code
+    for _ in 0..120 {
+        let pod = match pods.get(&pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(None),
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to poll terminal status for pod '{pod_name}': {e}"
+                )));
+            }
+        };
+
+        if let Some(status) = &pod.status {
+            if let Some(statuses) = &status.container_statuses {
+                if let Some(agent_st) = statuses.iter().find(|s| s.name == "agent") {
+                    if let Some(term) = agent_st.state.as_ref().and_then(|st| st.terminated.as_ref())
+                    {
+                        return Ok(Some(term.exit_code));
+                    }
+                }
+            }
+            match status.phase.as_deref() {
+                Some("Succeeded") => return Ok(Some(0)),
+                Some("Failed") => return Ok(Some(1)),
+                _ => {}
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn builds_pod_spec_with_secret_pvc_and_git_init_container() {
+        let job_id = Uuid::new_v4();
+        let cfg = K8sRunnerConfig {
+            namespace: "burl-jobs".to_string(),
+            image: "ghcr.io/burl-dev/burl-agent:v1".to_string(),
+            service_account: Some("burl-agent-sa".to_string()),
+            secret_name: Some("burl-llm-secrets".to_string()),
+            pvc_name: Some("burl-workspaces".to_string()),
+            cpu_request: "500m".to_string(),
+            cpu_limit: "4".to_string(),
+            memory_request: "1Gi".to_string(),
+            memory_limit: "8Gi".to_string(),
+            ..Default::default()
+        };
+        let handle = WorkspaceHandle {
+            job_id,
+            path: PathBuf::from("/workspace"),
+            repo_root: Some(PathBuf::from("https://github.com/example/repo.git")),
+            branch: Some("burl/testbranch".to_string()),
+            is_worktree: false,
+            note: None,
+        };
+        let mut env = HashMap::new();
+        env.insert("BURL_JOB_ID".to_string(), job_id.to_string());
+        let launch = LaunchSpec {
+            program: "claude".to_string(),
+            args: vec!["-p".to_string(), "Fix tests".to_string()],
+            env,
+            cwd: PathBuf::from("/workspace"),
+        };
+
+        let pod = build_pod_spec(&cfg, &handle, &launch);
+        assert_eq!(pod.metadata.namespace.as_deref(), Some("burl-jobs"));
+        assert_eq!(
+            pod.metadata.name.as_deref(),
+            Some(pod_name_for_job(job_id).as_str())
+        );
+
+        let labels = pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(labels.get(MANAGED_BY_LABEL).map(String::as_str), Some("burl"));
+        assert_eq!(
+            labels.get(JOB_ID_LABEL).map(String::as_str),
+            Some(job_id.to_string().as_str())
+        );
+
+        let spec = pod.spec.as_ref().unwrap();
+        assert_eq!(spec.service_account_name.as_deref(), Some("burl-agent-sa"));
+        assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
+
+        // Verify git-clone init container was created for remote URL
+        let inits = spec.init_containers.as_ref().unwrap();
+        assert_eq!(inits.len(), 1);
+        assert_eq!(inits[0].name, "git-clone");
+
+        // Verify PVC volume + subPath
+        let vols = spec.volumes.as_ref().unwrap();
+        assert_eq!(
+            vols[0]
+                .persistent_volume_claim
+                .as_ref()
+                .unwrap()
+                .claim_name,
+            "burl-workspaces"
+        );
+
+        // Verify agent container spec & secretRef
+        let c = &spec.containers[0];
+        assert_eq!(c.name, "agent");
+        assert_eq!(c.image.as_deref(), Some("ghcr.io/burl-dev/burl-agent:v1"));
+        assert_eq!(
+            c.env_from.as_ref().unwrap()[0]
+                .secret_ref
+                .as_ref()
+                .unwrap()
+                .name,
+            "burl-llm-secrets"
+        );
+        let lims = c.resources.as_ref().unwrap().limits.as_ref().unwrap();
+        assert_eq!(lims.get("cpu").unwrap().0, "4");
+        assert_eq!(lims.get("memory").unwrap().0, "8Gi");
+    }
+
+    #[test]
+    fn builds_pod_spec_with_emptydir_for_local_path() {
+        let job_id = Uuid::new_v4();
+        let cfg = K8sRunnerConfig::default();
+        let handle = WorkspaceHandle {
+            job_id,
+            path: PathBuf::from("/workspace"),
+            repo_root: Some(PathBuf::from("/local/repo")),
+            branch: None,
+            is_worktree: false,
+            note: None,
+        };
+        let launch = LaunchSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-lc".to_string(), "echo ok".to_string()],
+            env: HashMap::new(),
+            cwd: PathBuf::from("/workspace"),
+        };
+
+        let pod = build_pod_spec(&cfg, &handle, &launch);
+        let spec = pod.spec.as_ref().unwrap();
+        assert!(spec.init_containers.is_none());
+        assert!(spec.volumes.as_ref().unwrap()[0].empty_dir.is_some());
+    }
+}

@@ -1,0 +1,8 @@
+/target
+/web/node_modules
+/web/dist
+/.burl-data
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

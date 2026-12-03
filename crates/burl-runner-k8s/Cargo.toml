@@ -1,0 +1,15 @@
+[package]
+name = "burl-runner-k8s"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+burl-core = { path = "../burl-core" }
+futures-util.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

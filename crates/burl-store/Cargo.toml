@@ -1,0 +1,13 @@
+[package]
+name = "burl-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+burl-core = { path = "../burl-core" }
+chrono.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+uuid.workspace = true
