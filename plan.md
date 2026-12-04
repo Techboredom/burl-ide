@@ -234,6 +234,9 @@ pub trait JobRunner: Send + Sync {
   - Add workspace-wide text search (`Cmd/Ctrl+Shift+F`) and file management (**Create / Rename / Delete** files & folders) in `CodeExplorerPane`.
   - Add **Remote Git Cloning & Managed Repo Cache** (`<data-dir>/repos/`) in local mode so users can clone URLs from a dedicated **Clone Repository** UI or paste `https://`/`git@` URLs directly into `NewJobModal` (auto-clone/fetch + isolated `git worktree`), alongside a **Repository Picker** discovering repos under `--allowed-repo-roots`.
   - Add **Git Credential Management (HTTPS Tokens & SSH Keys)** in Settings for private repo clone/fetch/push/PR flows: encrypted-at-rest credentials (`BURL_ENCRYPTION_KEY`, or K8s Secret refs in cluster mode) injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (never persisted into `.git/config` or CLI args, and automatically registered with `SecretRedactor`).
+  - Add **Model Providers & Agent Runtime Configuration** in the Settings drawer:
+    - Configure/test **Ollama**, **LM Studio**, **vLLM**, **OpenAI-compatible**, and **Anthropic** endpoints (encrypted-at-rest API keys + `SecretRedactor` registration), plus live model discovery (`/api/tags` & `/v1/models`) powering a searchable **Model Picker** in `NewJobModal`.
+    - In-browser configuration for external CLI runtimes (**OpenCode**, **Pi**, **Claude Code**, **Antigravity**, **ACP**): binary path overrides, default models, per-runtime environment variables (base URLs & encrypted provider keys), extra CLI flags, one-click runtime health checks, and a guided **OpenCode / Pi config editor** (read/validate/write `opencode.json` & Pi provider settings or sync them directly from Burl's configured local/cloud endpoints).
   - Expand `GitDiffPane` with per-file **stage/unstage**, **discard changes**, **branch switching**, **`git fetch`/`pull`**, and commit history (`git log`), plus one-click **Export Job Transcript** (Markdown / JSON download).
 - **7C — Long-Run Performance & Browser Alerts:**
   - Virtualize `JobEventStream` (or add windowed event paging) so multi-hour runs with thousands of events stay smooth in desktop and mobile browsers.
@@ -272,3 +275,17 @@ pub trait JobRunner: Send + Sync {
 - **9C — RAG / Knowledge Integration & MCP Wiring:**
   - Add first-class **MCP server & Knowledge Source** configuration so pipelines and agents can attach external retrieval/vector backends (`pgvector`, Qdrant, Weaviate, docs MCP servers) without bloating `burl-server` with an embedded vector database.
   - Ship reusable starter pipeline templates for **Document Ingestion → Chunk/Embed → Retrieval Eval**, **Issue-to-PR (Plan → Code → Test → Approve → PR)**, and **Scheduled Repo Maintenance**.
+
+### Phase 10 — First-Class Native Burl Agent & Containerized K8s Worker
+
+*Goal: Elevate Burl's built-in Native Rust Agent into a self-sufficient, production-grade coding agent that runs natively inside Kubernetes Pods as well as locally—removing any hard dependency on external CLI utilities.*
+
+- **10A — Containerized Native Agent Worker (`burl worker`) for Kubernetes:**
+  - Add a headless `burl worker` subcommand packaged into `deploy/Dockerfile.agent` so the **Native Rust Agent** runs inside hardened, isolated Kubernetes Pods (`--runner k8s`) with zero external Node/Python CLI dependencies.
+  - Bridge `burl worker` to the control plane (authenticated WebSocket/RPC or Postgres `LISTEN/NOTIFY` control channel) so Kubernetes-hosted native jobs support full **HITL pause/unpause, live mid-run steering, interactive tool approval gates, and durable turn checkpoints** identical to local runs.
+- **10B — Production-Grade Native Agent Capabilities:**
+  - Upgrade `burl-agent::native` from turn-by-turn HTTP calls to **SSE token-by-token streaming** (`AgentMessageDelta` across Anthropic, OpenAI-compatible, and Ollama endpoints), **parallel tool execution**, and **automatic context-window compaction** so multi-hour jobs stay fast and never exceed token limits.
+  - Expand the jailed built-in toolset (`find_files` globbing, multi-hunk `apply_patch`, `delete_file`, structured `git_diff`/`git_status`, policy-gated `web_fetch`), and add automatic project instruction loading (`.burl/AGENTS.md` / `AGENTS.md`) + custom system prompt profiles.
+- **10C — Resilient Model Routing & Native Sub-Agents:**
+  - Add exponential-backoff retries and **provider/model fallback** on transient `429`/`5xx` or local server hiccups, plus role-based model routing (e.g. fast/local Ollama model for exploration & compaction, flagship model for code edits).
+  - Add native **sub-agent delegation** (`spawn_subagent` tool) so complex runs can fan out focused read-only research or verification sub-tasks with separate context windows while rolling token/cost telemetry into the parent job.

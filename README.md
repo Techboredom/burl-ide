@@ -226,7 +226,7 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 
 ### Phase 7 — Daily-Driver IDE Ergonomics & CLI Client
 - **7A — Burl CLI Client:** Remote `burl run`, `burl ls`, `burl logs -f`, `burl cancel`, and `burl attach` subcommands talking to the REST/WebSocket API.
-- **7B — Web IDE Power Tools & Full Git Repo Management:** Remote Git URL cloning & managed repo cache (`<data-dir>/repos/`) in local mode + discovered repo picker under `--allowed-repo-roots`, encrypted **Git HTTPS Token & SSH Key** credential management (injected ephemerally via `GIT_ASKPASS`/`GIT_SSH_COMMAND` & auto-redacted), expanded `GitDiffPane` controls (per-file stage/unstage, discard, branch switch, fetch/pull, commit log), workspace-wide search (`Cmd/Ctrl+Shift+F`), file create/rename/delete in `CodeExplorerPane`, and Markdown/JSON transcript export.
+- **7B — Web IDE Power Tools & Full Git Repo Management:** Remote Git URL cloning & managed repo cache (`<data-dir>/repos/`) in local mode + discovered repo picker under `--allowed-repo-roots`, encrypted **Git HTTPS Token & SSH Key** credential management (injected ephemerally via `GIT_ASKPASS`/`GIT_SSH_COMMAND` & auto-redacted), **Model Providers & Agent Runtime Configuration** (Ollama / LM Studio / vLLM / OpenAI / Anthropic endpoints with live model discovery picker in `NewJobModal`, plus in-browser OpenCode / Pi / CLI runtime config, env vars, provider sync & health checks), expanded `GitDiffPane` controls (per-file stage/unstage, discard, branch switch, fetch/pull, commit log), workspace-wide search (`Cmd/Ctrl+Shift+F`), file create/rename/delete in `CodeExplorerPane`, and Markdown/JSON transcript export.
 - **7C — Long-Run Performance & Browser Alerts:** Virtualized/windowed `JobEventStream` rendering for multi-hour jobs plus opt-in browser Desktop Notifications and tab badges on job completion or pending approvals.
 
 ### Phase 8 — Multi-User Identity, RBAC & Enterprise OIDC
@@ -250,6 +250,11 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 - **9A — Multi-Stage Job Pipelines (DAG Engine):** Compose jobs into DAGs (`depends_on`, parallel fan-out/fan-in, conditional edges, per-stage retries, custom container images per step, and standalone HITL approval stages) defined via API/UI or `.burl/pipelines/*.yaml`, with a live **DAG Graph View** in the Web UI.
 - **9B — Artifacts, Shared Volumes & Triggers:** Typed step outputs & file artifacts (`<data-dir>/artifacts`, RWX PVC, or S3) passed between stages, plus **cron schedules** and signed **inbound webhook triggers**.
 - **9C — RAG / Knowledge Integration & MCP Wiring:** First-class **MCP server & Knowledge Source** wiring (`pgvector`, Qdrant, docs MCP servers) for agent retrieval tools, plus starter templates for **Document Ingestion → Embed → Eval** and **Issue-to-PR** workflows.
+
+### Phase 10 — First-Class Native Burl Agent & Containerized K8s Worker
+- **10A — Containerized Native Worker (`burl worker`) for Kubernetes:** Package Burl's Native Rust Agent into `deploy/Dockerfile.agent` so `--runner k8s` runs self-contained native agent Pods with zero external CLI dependencies—complete with live HITL pause/steer/approvals and durable turn checkpoints.
+- **10B — Production-Grade Native Agent Capabilities:** SSE token-by-token streaming (`AgentMessageDelta` for Anthropic, OpenAI-compatible & Ollama), parallel tool execution, automatic context-window compaction, expanded jailed tools (`find_files`, `apply_patch`, `delete_file`, structured git helpers, policy-gated `web_fetch`), and `.burl/AGENTS.md` project instructions.
+- **10C — Resilient Model Routing & Native Sub-Agents:** Rate-limit retries with provider/model fallback, role-based local/cloud model routing, and native `spawn_subagent` delegation with rolled-up token/cost telemetry.
 ---
 
 ## Development & Testing
