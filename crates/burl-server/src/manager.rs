@@ -6,9 +6,10 @@ use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
     validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest, BurlError,
     CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus,
-    NoticeLevel, Result, ResumeJobRequest, RunSpec, SteerJobRequest, WorkspaceHandle,
+    NoticeLevel, RemoteTerminal, Result, ResumeJobRequest, RunSpec, SteerJobRequest,
+    WorkspaceHandle,
 };
-use burl_store::JobStore;
+use burl_store::{DashboardNotifyKind, JobStore, StoreNotification};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,76 @@ impl JobManager {
             pending_approvals: RwLock::new(HashMap::new()),
             workspaces: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Starts PostgreSQL `LISTEN/NOTIFY` cross-replica fan-out when backed by Postgres.
+    /// No-op for single-node SQLite deployments.
+    pub fn start_cluster_sync(self: &Arc<Self>) {
+        let Some(mut rx) = self.store.spawn_cluster_listener() else {
+            return;
+        };
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(notif) = rx.recv().await {
+                match notif {
+                    StoreNotification::JobEvent { job_id, seq, .. } => {
+                        let tx = {
+                            let map = mgr.job_channels.read().await;
+                            map.get(&job_id)
+                                .filter(|ch| ch.receiver_count() > 0)
+                                .cloned()
+                        };
+                        if let Some(tx) = tx {
+                            match mgr.store.get_event(job_id, seq).await {
+                                Ok(Some(ev)) => {
+                                    let _ = tx.send(ev);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    warn!(job_id = %job_id, seq = seq, error = %e, "cluster sync get_event failed");
+                                }
+                            }
+                        }
+                    }
+                    StoreNotification::Dashboard { kind, job_id, .. } => {
+                        if mgr.dashboard_tx.receiver_count() == 0 {
+                            continue;
+                        }
+                        match kind {
+                            DashboardNotifyKind::JobDeleted => {
+                                let _ = mgr.dashboard_tx.send(DashboardEvent::JobDeleted { job_id });
+                            }
+                            DashboardNotifyKind::JobCreated => {
+                                if let Ok(Some(job)) = mgr.store.get_job(job_id).await {
+                                    let _ = mgr.dashboard_tx.send(DashboardEvent::JobCreated { job });
+                                }
+                            }
+                            DashboardNotifyKind::JobUpdated => {
+                                if let Ok(Some(job)) = mgr.store.get_job(job_id).await {
+                                    let _ = mgr.dashboard_tx.send(DashboardEvent::JobUpdated { job });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Opens a runner-native remote terminal (e.g. Kubernetes `pods/exec`) if supported by the
+    /// configured runner. Returns `Ok(None)` when local host PTYs should be used instead.
+    pub async fn open_remote_terminal(
+        &self,
+        job_id: Uuid,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<RemoteTerminal>> {
+        let _ = self
+            .store
+            .get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))?;
+        self.runner.open_terminal(job_id, cols, rows).await
     }
 
     pub fn store(&self) -> &JobStore {
@@ -1249,12 +1320,51 @@ impl JobManager {
             )
             .await;
 
-        while let Some(chunk) = running.output_rx.recv().await {
-            let events = burl_agent::parse_output_line(job.agent, chunk.stream, &chunk.line);
-            for payload in events {
-                if let Err(e) = self.emit_event(job_id, payload).await {
-                    warn!(job_id = %job_id, error = %e, "failed to persist job event");
+        let mut delta_buf = DeltaCoalescer::default();
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(60));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                chunk_opt = running.output_rx.recv() => {
+                    let Some(chunk) = chunk_opt else {
+                        break;
+                    };
+                    let events = burl_agent::parse_output_line(job.agent, chunk.stream, &chunk.line);
+                    for payload in events {
+                        match payload {
+                            EventPayload::AgentMessageDelta { message_id, role, delta } => {
+                                if let Some(flushed) = delta_buf.push(message_id, role, delta) {
+                                    if let Err(e) = self.emit_event(job_id, flushed).await {
+                                        warn!(job_id = %job_id, error = %e, "failed to persist coalesced delta");
+                                    }
+                                }
+                            }
+                            other => {
+                                if let Some(flushed) = delta_buf.flush() {
+                                    if let Err(e) = self.emit_event(job_id, flushed).await {
+                                        warn!(job_id = %job_id, error = %e, "failed to persist coalesced delta");
+                                    }
+                                }
+                                if let Err(e) = self.emit_event(job_id, other).await {
+                                    warn!(job_id = %job_id, error = %e, "failed to persist job event");
+                                }
+                            }
+                        }
+                    }
                 }
+                _ = flush_tick.tick(), if !delta_buf.is_empty() => {
+                    if let Some(flushed) = delta_buf.flush() {
+                        if let Err(e) = self.emit_event(job_id, flushed).await {
+                            warn!(job_id = %job_id, error = %e, "failed to persist coalesced delta");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(flushed) = delta_buf.flush() {
+            if let Err(e) = self.emit_event(job_id, flushed).await {
+                warn!(job_id = %job_id, error = %e, "failed to persist final coalesced delta");
             }
         }
 
@@ -1437,5 +1547,103 @@ fn derive_title(prompt: &str) -> String {
     } else {
         let truncated: String = first_line.chars().take(MAX_CHARS - 1).collect();
         format!("{truncated}…")
+    }
+}
+
+/// Coalesces rapid token-by-token `AgentMessageDelta` events into smooth chunks before
+/// persisting to SQLite/Postgres and broadcasting over WebSockets.
+#[derive(Default)]
+struct DeltaCoalescer {
+    message_id: Option<String>,
+    role: Option<String>,
+    buf: String,
+}
+
+impl DeltaCoalescer {
+    const MAX_BUFFERED_BYTES: usize = 512;
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn push(
+        &mut self,
+        message_id: Option<String>,
+        role: String,
+        delta: String,
+    ) -> Option<EventPayload> {
+        if delta.is_empty() {
+            return None;
+        }
+
+        let key_changed = !self.buf.is_empty()
+            && (self.message_id != message_id || self.role.as_deref() != Some(role.as_str()));
+
+        let flushed = if key_changed { self.flush() } else { None };
+
+        if self.buf.is_empty() {
+            self.message_id = message_id;
+            self.role = Some(role);
+        }
+        self.buf.push_str(&delta);
+
+        if flushed.is_some() {
+            return flushed;
+        }
+        if self.buf.len() >= Self::MAX_BUFFERED_BYTES {
+            return self.flush();
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<EventPayload> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let delta = std::mem::take(&mut self.buf);
+        let message_id = self.message_id.take();
+        let role = self.role.take().unwrap_or_else(|| "assistant".to_string());
+        Some(EventPayload::AgentMessageDelta {
+            message_id,
+            role,
+            delta,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_same_message_deltas_and_flushes_on_key_change() {
+        let mut c = DeltaCoalescer::default();
+        assert!(c.is_empty());
+        assert!(c
+            .push(Some("step-1".into()), "assistant".into(), "Hello ".into())
+            .is_none());
+        assert!(c
+            .push(Some("step-1".into()), "assistant".into(), "world!".into())
+            .is_none());
+
+        // Switching message_id flushes the accumulated buffer first
+        let flushed = c
+            .push(Some("step-2".into()), "assistant".into(), "Next".into())
+            .expect("should flush previous message deltas");
+        assert!(matches!(
+            flushed,
+            EventPayload::AgentMessageDelta { message_id, role, delta }
+                if message_id.as_deref() == Some("step-1")
+                && role == "assistant"
+                && delta == "Hello world!"
+        ));
+
+        let final_flush = c.flush().expect("should flush remaining delta");
+        assert!(matches!(
+            final_flush,
+            EventPayload::AgentMessageDelta { message_id, delta, .. }
+                if message_id.as_deref() == Some("step-2") && delta == "Next"
+        ));
+        assert!(c.is_empty());
     }
 }

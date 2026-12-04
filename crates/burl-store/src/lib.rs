@@ -1,6 +1,9 @@
 pub mod postgres;
 
-pub use postgres::PostgresStore;
+pub use postgres::{
+    DashboardNotifyKind, PostgresStore, StoreNotification, PG_CHANNEL_DASHBOARD,
+    PG_CHANNEL_JOB_EVENTS,
+};
 
 use burl_core::{
     AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, Result,
@@ -11,6 +14,7 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 /// Unified persistence facade supporting embedded SQLite WAL (single-binary default)
@@ -171,6 +175,13 @@ impl JobStore {
         }
     }
 
+    pub async fn get_event(&self, job_id: Uuid, seq: u64) -> Result<Option<JobEvent>> {
+        match self {
+            Self::Sqlite(s) => s.get_event(job_id, seq).await,
+            Self::Postgres(p) => p.get_event(job_id, seq).await,
+        }
+    }
+
     pub async fn list_events_after(
         &self,
         job_id: Uuid,
@@ -180,6 +191,15 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => s.list_events_after(job_id, after_seq, limit).await,
             Self::Postgres(p) => p.list_events_after(job_id, after_seq, limit).await,
+        }
+    }
+
+    /// Spawns a cross-replica notification listener when backed by PostgreSQL.
+    /// Returns `None` for single-node SQLite stores.
+    pub fn spawn_cluster_listener(&self) -> Option<mpsc::Receiver<StoreNotification>> {
+        match self {
+            Self::Sqlite(_) => None,
+            Self::Postgres(p) => Some(p.spawn_listener()),
         }
     }
 
@@ -608,6 +628,23 @@ impl SqliteStore {
             ts,
             payload,
         })
+    }
+
+    pub async fn get_event(&self, job_id: Uuid, seq: u64) -> Result<Option<JobEvent>> {
+        let row = sqlx::query(
+            r#"
+            SELECT job_id, seq, ts, payload
+            FROM job_events
+            WHERE job_id = ?1 AND seq = ?2
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(seq as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("get_event failed: {e}")))?;
+
+        row.map(row_to_event).transpose()
     }
 
     pub async fn list_events_after(

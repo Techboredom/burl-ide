@@ -7,14 +7,16 @@ import { buildWsUrl } from "../api";
 
 interface Props {
   jobId: string;
+  runner?: string;
 }
 
-export function TerminalPane({ jobId }: Props) {
+export function TerminalPane({ jobId, runner }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [connStatus, setConnStatus] = useState<"connecting" | "attached" | "disconnected">(
     "connecting"
   );
   const [reconnectNonce, setReconnectNonce] = useState(0);
+  const isK8s = runner === "k8s-pod";
 
   useEffect(() => {
     const container = containerRef.current;
@@ -26,10 +28,11 @@ export function TerminalPane({ jobId }: Props) {
       fontSize: 13,
       lineHeight: 1.25,
       theme: {
-        background: "#09090b",
-        foreground: "#e4e4e7",
-        cursor: "#f59e0b",
-        selectionBackground: "rgba(245, 158, 11, 0.3)",
+        background: "#14130f",
+        foreground: "#f2ead9",
+        cursor: "#d9963f",
+        cursorAccent: "#14130f",
+        selectionBackground: "rgba(217, 150, 63, 0.3)",
       },
     });
 
@@ -104,9 +107,13 @@ export function TerminalPane({ jobId }: Props) {
       <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-2 text-zinc-300">
           <TerminalIcon className="h-3.5 w-3.5 text-amber-400" />
-          <span className="font-medium">Workspace PTY Shell</span>
+          <span className="font-medium">
+            {isK8s ? "Kubernetes Pod Exec Shell" : "Workspace PTY Shell"}
+          </span>
           <span className="text-[11px] text-zinc-500">
-            (persistent & multi-client attachable)
+            {isK8s
+              ? "(interactive pods/exec in container 'agent')"
+              : "(persistent & multi-client attachable)"}
           </span>
         </div>
 
@@ -140,7 +147,7 @@ export function TerminalPane({ jobId }: Props) {
             type="button"
             onClick={() => setReconnectNonce((n) => n + 1)}
             className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title="Reconnect PTY session"
+            title={isK8s ? "Reconnect Pod exec session" : "Reconnect PTY session"}
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>

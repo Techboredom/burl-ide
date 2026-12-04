@@ -51,6 +51,12 @@ pub enum EventPayload {
         role: String,
         text: String,
     },
+    AgentMessageDelta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        role: String,
+        delta: String,
+    },
     Thinking {
         text: String,
     },

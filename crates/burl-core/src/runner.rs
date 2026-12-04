@@ -42,6 +42,14 @@ pub struct RunningProcess {
     pub exit_rx: oneshot::Receiver<Result<Option<i32>>>,
 }
 
+/// Bidirectional interactive terminal stream attached to a remote runner environment
+/// (for example, a Kubernetes Pod container via `pods/exec`).
+pub struct RemoteTerminal {
+    pub output_rx: mpsc::Receiver<Vec<u8>>,
+    pub input_tx: mpsc::Sender<Vec<u8>>,
+    pub resize_tx: mpsc::Sender<(u16, u16)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RecoveredJob {
     pub job_id: Uuid,
@@ -55,4 +63,15 @@ pub trait JobRunner: Send + Sync {
     async fn cancel(&self, job_id: Uuid) -> Result<()>;
     async fn reconcile(&self) -> Result<Vec<RecoveredJob>>;
     async fn cleanup(&self, handle: &WorkspaceHandle) -> Result<()>;
+
+    /// Opens a runner-native interactive terminal for `job_id` (e.g. Kubernetes `pods/exec`).
+    /// Returns `Ok(None)` when the runner uses local host PTY sessions instead.
+    async fn open_terminal(
+        &self,
+        _job_id: Uuid,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<Option<RemoteTerminal>> {
+        Ok(None)
+    }
 }

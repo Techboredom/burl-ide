@@ -2,14 +2,102 @@ use burl_core::{
     AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, Result,
 };
 use chrono::{DateTime, Utc};
-use sqlx::postgres::{PgPoolOptions, PgRow};
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgListener, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 use std::str::FromStr;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+pub const PG_CHANNEL_JOB_EVENTS: &str = "burl_job_events";
+pub const PG_CHANNEL_DASHBOARD: &str = "burl_dashboard_events";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardNotifyKind {
+    JobCreated,
+    JobUpdated,
+    JobDeleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreNotification {
+    JobEvent {
+        origin: Uuid,
+        job_id: Uuid,
+        seq: u64,
+    },
+    Dashboard {
+        origin: Uuid,
+        kind: DashboardNotifyKind,
+        job_id: Uuid,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct JobEventNotifyPayload {
+    origin: Uuid,
+    job_id: Uuid,
+    seq: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DashboardNotifyPayload {
+    origin: Uuid,
+    kind: DashboardNotifyKind,
+    job_id: Uuid,
+}
+
+pub fn encode_job_event_notify(origin: Uuid, job_id: Uuid, seq: u64) -> Result<String> {
+    serde_json::to_string(&JobEventNotifyPayload {
+        origin,
+        job_id,
+        seq,
+    })
+    .map_err(|e| BurlError::Store(format!("serialize job event notify failed: {e}")))
+}
+
+pub fn encode_dashboard_notify(
+    origin: Uuid,
+    kind: DashboardNotifyKind,
+    job_id: Uuid,
+) -> Result<String> {
+    serde_json::to_string(&DashboardNotifyPayload {
+        origin,
+        kind,
+        job_id,
+    })
+    .map_err(|e| BurlError::Store(format!("serialize dashboard notify failed: {e}")))
+}
+
+pub fn parse_pg_notification(channel: &str, payload: &str) -> Option<StoreNotification> {
+    match channel {
+        PG_CHANNEL_JOB_EVENTS => {
+            let p: JobEventNotifyPayload = serde_json::from_str(payload).ok()?;
+            Some(StoreNotification::JobEvent {
+                origin: p.origin,
+                job_id: p.job_id,
+                seq: p.seq,
+            })
+        }
+        PG_CHANNEL_DASHBOARD => {
+            let p: DashboardNotifyPayload = serde_json::from_str(payload).ok()?;
+            Some(StoreNotification::Dashboard {
+                origin: p.origin,
+                kind: p.kind,
+                job_id: p.job_id,
+            })
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    origin_id: Uuid,
 }
 
 impl PostgresStore {
@@ -20,9 +108,103 @@ impl PostgresStore {
             .await
             .map_err(|e| BurlError::Store(format!("failed to connect postgres: {e}")))?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            origin_id: Uuid::new_v4(),
+        };
         store.init_schema().await?;
         Ok(store)
+    }
+
+    pub fn origin_id(&self) -> Uuid {
+        self.origin_id
+    }
+
+    /// Spawns a resilient PostgreSQL `LISTEN` task forwarding cross-replica job and
+    /// dashboard notifications (filtering out notifications emitted by this replica).
+    pub fn spawn_listener(&self) -> mpsc::Receiver<StoreNotification> {
+        let (tx, rx) = mpsc::channel::<StoreNotification>(1024);
+        let pool = self.pool.clone();
+        let self_origin = self.origin_id;
+
+        tokio::spawn(async move {
+            let mut backoff_ms = 500_u64;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                match PgListener::connect_with(&pool).await {
+                    Ok(mut listener) => {
+                        if let Err(e) = listener
+                            .listen_all([PG_CHANNEL_JOB_EVENTS, PG_CHANNEL_DASHBOARD])
+                            .await
+                        {
+                            warn!(error = %e, "failed to subscribe to PostgreSQL LISTEN channels");
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(5_000);
+                            continue;
+                        }
+                        backoff_ms = 500;
+                        info!(
+                            replica = %self_origin,
+                            channels = ?[PG_CHANNEL_JOB_EVENTS, PG_CHANNEL_DASHBOARD],
+                            "PostgreSQL LISTEN/NOTIFY cross-replica subscriber active"
+                        );
+
+                        loop {
+                            match listener.recv().await {
+                                Ok(notif) => {
+                                    let Some(parsed) =
+                                        parse_pg_notification(notif.channel(), notif.payload())
+                                    else {
+                                        debug!(
+                                            channel = notif.channel(),
+                                            "ignored unrecognized PostgreSQL notification"
+                                        );
+                                        continue;
+                                    };
+                                    let origin = match &parsed {
+                                        StoreNotification::JobEvent { origin, .. }
+                                        | StoreNotification::Dashboard { origin, .. } => *origin,
+                                    };
+                                    if origin == self_origin {
+                                        continue;
+                                    }
+                                    if tx.send(parsed).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "PostgreSQL LISTEN connection error; reconnecting");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to open PostgreSQL LISTEN connection; retrying");
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5_000);
+            }
+        });
+
+        rx
+    }
+
+    async fn notify_dashboard(&self, kind: DashboardNotifyKind, job_id: Uuid) {
+        let Ok(payload) = encode_dashboard_notify(self.origin_id, kind, job_id) else {
+            return;
+        };
+        if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(PG_CHANNEL_DASHBOARD)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+        {
+            debug!(job_id = %job_id, error = %e, "pg_notify dashboard event failed");
+        }
     }
 
     async fn init_schema(&self) -> Result<()> {
@@ -152,6 +334,8 @@ impl PostgresStore {
         .await
         .map_err(|e| BurlError::Store(format!("postgres create_job failed: {e}")))?;
 
+        self.notify_dashboard(DashboardNotifyKind::JobCreated, job.id)
+            .await;
         Ok(())
     }
 
@@ -218,6 +402,8 @@ impl PostgresStore {
         .await
         .map_err(|e| BurlError::Store(format!("postgres update_job_workspace failed: {e}")))?;
 
+        self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+            .await;
         Ok(())
     }
 
@@ -254,6 +440,8 @@ impl PostgresStore {
         .await
         .map_err(|e| BurlError::Store(format!("postgres update_job_status failed: {e}")))?;
 
+        self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+            .await;
         self.get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))
@@ -287,6 +475,8 @@ impl PostgresStore {
         .await
         .map_err(|e| BurlError::Store(format!("postgres update_job_telemetry failed: {e}")))?;
 
+        self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+            .await;
         self.get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))
@@ -319,7 +509,12 @@ impl PostgresStore {
             .await
             .map_err(|e| BurlError::Store(format!("postgres delete_job failed: {e}")))?;
 
-        Ok(res.rows_affected() > 0)
+        let deleted = res.rows_affected() > 0;
+        if deleted {
+            self.notify_dashboard(DashboardNotifyKind::JobDeleted, job_id)
+                .await;
+        }
+        Ok(deleted)
     }
 
     /// Appends a sequenced event with `FOR UPDATE` row locking for safe multi-replica HA writes.
@@ -367,6 +562,16 @@ impl PostgresStore {
             .await
             .map_err(|e| BurlError::Store(format!("postgres update last_seq failed: {e}")))?;
 
+        // Emit compact NOTIFY atomically with COMMIT so peer replicas only read visible rows
+        // and never exceed PostgreSQL's 8000-byte NOTIFY payload limit.
+        let notify_json = encode_job_event_notify(self.origin_id, job_id, next_seq)?;
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(PG_CHANNEL_JOB_EVENTS)
+            .bind(notify_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("postgres pg_notify event failed: {e}")))?;
+
         tx.commit()
             .await
             .map_err(|e| BurlError::Store(format!("postgres commit event tx failed: {e}")))?;
@@ -377,6 +582,23 @@ impl PostgresStore {
             ts,
             payload,
         })
+    }
+
+    pub async fn get_event(&self, job_id: Uuid, seq: u64) -> Result<Option<JobEvent>> {
+        let row = sqlx::query(
+            r#"
+            SELECT job_id, seq, ts, payload
+            FROM job_events
+            WHERE job_id = $1 AND seq = $2
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(seq as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres get_event failed: {e}")))?;
+
+        row.map(pg_row_to_event).transpose()
     }
 
     pub async fn list_events_after(
@@ -513,4 +735,43 @@ fn pg_row_to_event(row: PgRow) -> Result<JobEvent> {
         ts: parse_dt(&ts_str)?,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_parses_compact_pg_notifications() {
+        let origin = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+
+        let ev_payload = encode_job_event_notify(origin, job_id, 42).unwrap();
+        assert!(ev_payload.len() < 256, "notify payload must stay compact: {ev_payload}");
+        let parsed = parse_pg_notification(PG_CHANNEL_JOB_EVENTS, &ev_payload).unwrap();
+        assert_eq!(
+            parsed,
+            StoreNotification::JobEvent {
+                origin,
+                job_id,
+                seq: 42
+            }
+        );
+
+        let dash_payload =
+            encode_dashboard_notify(origin, DashboardNotifyKind::JobUpdated, job_id).unwrap();
+        assert!(dash_payload.len() < 256);
+        let parsed_dash = parse_pg_notification(PG_CHANNEL_DASHBOARD, &dash_payload).unwrap();
+        assert_eq!(
+            parsed_dash,
+            StoreNotification::Dashboard {
+                origin,
+                kind: DashboardNotifyKind::JobUpdated,
+                job_id,
+            }
+        );
+
+        assert!(parse_pg_notification("unknown_channel", &ev_payload).is_none());
+        assert!(parse_pg_notification(PG_CHANNEL_JOB_EVENTS, "not-json").is_none());
+    }
 }

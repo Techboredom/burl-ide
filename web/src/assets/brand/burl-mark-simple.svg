@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="Burl">
+  <title>Burl</title>
+  <circle cx="60" cy="60" r="54" fill="#D9963F"/>
+  <g fill="none" stroke="#14130F" stroke-linecap="round" stroke-linejoin="round" stroke-width="11">
+  <path d="M38 42 L56 60 L38 78"/>
+  <path d="M64 80 L84 80"/>
+  </g>
+</svg>

@@ -160,6 +160,15 @@ impl SecretRedactor {
                 role,
                 text: self.redact_str(&text),
             },
+            EventPayload::AgentMessageDelta {
+                message_id,
+                role,
+                delta,
+            } => EventPayload::AgentMessageDelta {
+                message_id,
+                role,
+                delta: self.redact_str(&delta),
+            },
             EventPayload::Thinking { text } => EventPayload::Thinking {
                 text: self.redact_str(&text),
             },

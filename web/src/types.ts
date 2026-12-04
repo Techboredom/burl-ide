@@ -92,6 +92,12 @@ export type EventPayload =
       text: string;
     }
   | {
+      kind: "agent_message_delta";
+      message_id?: string | null;
+      role: string;
+      delta: string;
+    }
+  | {
       kind: "thinking";
       text: string;
     }

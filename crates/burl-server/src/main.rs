@@ -400,6 +400,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             default_max_cost_usd: args.default_max_cost_usd,
         },
     );
+    manager.start_cluster_sync();
 
     let state = AppState {
         manager,

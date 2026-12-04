@@ -31,6 +31,7 @@ interface Props {
   events: JobEvent[];
   streamStatus: StreamStatus;
   lastSeq: number;
+  isActive?: boolean;
   onResolveApproval?: (requestId: string, approved: boolean, note?: string) => Promise<void>;
 }
 
@@ -39,7 +40,148 @@ interface ApprovalResolution {
   note?: string;
 }
 
-export function JobEventStream({ events, streamStatus, lastSeq, onResolveApproval }: Props) {
+type TimelineItem =
+  | {
+      type: "event";
+      key: string;
+      event: JobEvent;
+    }
+  | {
+      type: "streamed_message";
+      key: string;
+      firstSeq: number;
+      lastSeq: number;
+      ts: string;
+      role: string;
+      messageId: string | null;
+      text: string;
+      chunkCount: number;
+      isStreaming: boolean;
+    };
+
+function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): TimelineItem[] {
+  const items: TimelineItem[] = [];
+  let activeDeltaIdx: number | null = null;
+
+  const closeActiveDelta = () => {
+    if (activeDeltaIdx !== null) {
+      const prev = items[activeDeltaIdx];
+      if (prev && prev.type === "streamed_message") {
+        prev.isStreaming = false;
+      }
+      activeDeltaIdx = null;
+    }
+  };
+
+  for (const ev of events) {
+    const p = ev.payload;
+
+    if (p.kind === "agent_message_delta") {
+      const msgId = p.message_id ?? null;
+      const active = activeDeltaIdx !== null ? items[activeDeltaIdx] : null;
+      if (
+        active &&
+        active.type === "streamed_message" &&
+        active.role === p.role &&
+        active.messageId === msgId
+      ) {
+        active.text += p.delta;
+        active.lastSeq = ev.seq;
+        active.ts = ev.ts;
+        active.chunkCount += 1;
+        continue;
+      }
+
+      closeActiveDelta();
+      items.push({
+        type: "streamed_message",
+        key: `delta-${ev.seq}`,
+        firstSeq: ev.seq,
+        lastSeq: ev.seq,
+        ts: ev.ts,
+        role: p.role,
+        messageId: msgId,
+        text: p.delta,
+        chunkCount: 1,
+        isStreaming: true,
+      });
+      activeDeltaIdx = items.length - 1;
+      continue;
+    }
+
+    if (p.kind === "agent_message") {
+      const active = activeDeltaIdx !== null ? items[activeDeltaIdx] : null;
+      if (
+        active &&
+        active.type === "streamed_message" &&
+        p.role !== "user" &&
+        (p.role === active.role || p.role === "result")
+      ) {
+        const normDelta = active.text.trim();
+        const normFinal = p.text.trim();
+        if (
+          normDelta.length > 0 &&
+          (normFinal === normDelta ||
+            normFinal.startsWith(normDelta) ||
+            normDelta.startsWith(normFinal))
+        ) {
+          // Replace the open streaming bubble in-place with the finalized message,
+          // preserving its React key to avoid visual flicker or duplicate bubbles.
+          items[activeDeltaIdx!] = {
+            type: "event",
+            key: active.key,
+            event: ev,
+          };
+          activeDeltaIdx = null;
+          continue;
+        }
+      }
+
+      closeActiveDelta();
+      items.push({
+        type: "event",
+        key: `ev-${ev.seq}`,
+        event: ev,
+      });
+      continue;
+    }
+
+    // Usage telemetry frequently arrives right before a finalized `result` message;
+    // keep `activeDeltaIdx` eligible for deduplication while still showing the usage row.
+    if (p.kind === "usage_updated") {
+      items.push({
+        type: "event",
+        key: `ev-${ev.seq}`,
+        event: ev,
+      });
+      continue;
+    }
+
+    closeActiveDelta();
+    items.push({
+      type: "event",
+      key: `ev-${ev.seq}`,
+      event: ev,
+    });
+  }
+
+  if (activeDeltaIdx !== null) {
+    const tail = items[activeDeltaIdx];
+    if (tail && tail.type === "streamed_message") {
+      tail.isStreaming = isJobActive;
+    }
+  }
+
+  return items;
+}
+
+export function JobEventStream({
+  events,
+  streamStatus,
+  lastSeq,
+  isActive = false,
+  onResolveApproval,
+}: Props) {
   const [query, setQuery] = useState("");
   const [hideRaw, setHideRaw] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -58,10 +200,20 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
     return map;
   }, [events]);
 
-  const filteredEvents = useMemo(() => {
+  const timelineItems = useMemo(
+    () => coalesceTimelineEvents(events, isActive),
+    [events, isActive]
+  );
+
+  const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return events.filter((ev) => {
-      const p = ev.payload;
+    return timelineItems.filter((item) => {
+      if (item.type === "streamed_message") {
+        if (!q) return true;
+        return item.text.toLowerCase().includes(q) || item.role.toLowerCase().includes(q);
+      }
+
+      const p = item.event.payload;
       if (hideRaw && p.kind === "raw_output") return false;
       if (!q) return true;
       switch (p.kind) {
@@ -69,6 +221,8 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
           return p.text.toLowerCase().includes(q);
         case "agent_message":
           return p.text.toLowerCase().includes(q) || p.role.toLowerCase().includes(q);
+        case "agent_message_delta":
+          return p.delta.toLowerCase().includes(q) || p.role.toLowerCase().includes(q);
         case "thinking":
           return p.text.toLowerCase().includes(q);
         case "plan_updated":
@@ -108,7 +262,7 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
           return p.message.toLowerCase().includes(q);
       }
     });
-  }, [events, query, hideRaw]);
+  }, [timelineItems, query, hideRaw]);
 
   useEffect(() => {
     if (!autoScroll) return;
@@ -116,7 +270,7 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [filteredEvents.length, autoScroll]);
+  }, [filteredItems.length, events.length, lastSeq, autoScroll]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -165,7 +319,7 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
 
         <div className="flex items-center gap-3 text-xs text-zinc-400">
           <span className="font-mono text-[11px] text-zinc-500">
-            {filteredEvents.length} events · seq #{lastSeq}
+            {filteredItems.length} events · seq #{lastSeq}
           </span>
           <StreamPill status={streamStatus} />
         </div>
@@ -178,7 +332,7 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
           onScroll={handleScroll}
           className="h-full overflow-y-auto px-4 py-3 space-y-1.5 font-mono text-[12.5px] leading-relaxed"
         >
-          {filteredEvents.length === 0 ? (
+          {filteredItems.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
               <Terminal className="h-6 w-6 opacity-50" />
               <p className="font-sans text-sm">
@@ -186,14 +340,26 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
               </p>
             </div>
           ) : (
-            filteredEvents.map((ev) => (
-              <EventRow
-                key={ev.seq}
-                event={ev}
-                resolvedApprovals={resolvedApprovals}
-                onResolveApproval={onResolveApproval}
-              />
-            ))
+            filteredItems.map((item) =>
+              item.type === "streamed_message" ? (
+                <StreamedMessageCard
+                  key={item.key}
+                  role={item.role}
+                  text={item.text}
+                  time={formatTimeShort(item.ts)}
+                  firstSeq={item.firstSeq}
+                  lastSeq={item.lastSeq}
+                  isStreaming={item.isStreaming}
+                />
+              ) : (
+                <EventRow
+                  key={item.key}
+                  event={item.event}
+                  resolvedApprovals={resolvedApprovals}
+                  onResolveApproval={onResolveApproval}
+                />
+              )
+            )
           )}
         </div>
 
@@ -206,6 +372,60 @@ export function JobEventStream({ events, streamStatus, lastSeq, onResolveApprova
             <ArrowDown className="h-3.5 w-3.5" />
             Jump to latest
           </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StreamedMessageCard({
+  role,
+  text,
+  time,
+  firstSeq,
+  lastSeq,
+  isStreaming,
+}: {
+  role: string;
+  text: string;
+  time: string;
+  firstSeq: number;
+  lastSeq: number;
+  isStreaming: boolean;
+}) {
+  const seqLabel = firstSeq === lastSeq ? `#${firstSeq}` : `#${firstSeq}–${lastSeq}`;
+  return (
+    <div
+      className={`my-2 rounded-lg border p-3.5 font-sans transition-colors ${
+        isStreaming
+          ? "border-amber-500/45 bg-zinc-900/95 shadow-sm shadow-amber-950/30"
+          : "border-amber-500/20 bg-zinc-900/90"
+      }`}
+    >
+      <div className="mb-2 flex items-center justify-between text-xs text-amber-300">
+        <span className="inline-flex items-center gap-2 font-medium capitalize">
+          <span className="inline-flex items-center gap-1.5">
+            <Bot className="h-3.5 w-3.5" />
+            {role}
+          </span>
+          {isStreaming && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium normal-case text-amber-300">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+              Streaming…
+            </span>
+          )}
+        </span>
+        <span className="font-mono text-[11px] text-zinc-500">
+          {time} · {seqLabel}
+        </span>
+      </div>
+      <div className="min-w-0">
+        {text.length > 0 && <MarkdownContent content={text} />}
+        {isStreaming && (
+          <span
+            className="mt-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-amber-400/90 align-middle"
+            aria-hidden="true"
+          />
         )}
       </div>
     </div>
@@ -418,6 +638,18 @@ function EventRow({
         </div>
       );
     }
+
+    case "agent_message_delta":
+      return (
+        <StreamedMessageCard
+          role={payload.role}
+          text={payload.delta}
+          time={time}
+          firstSeq={seq}
+          lastSeq={seq}
+          isStreaming={false}
+        />
+      );
 
     case "tool_call_started":
       return (

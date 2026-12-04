@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Bookmark, CheckCircle2, Play, ShieldAlert, Sparkles, X, XCircle } from "lucide-react";
 import type { AgentKind, AgentPresetInfo, CreateJobRequest } from "../types";
 import type { JobTemplate } from "../utils/templates";
+import { BurlMark } from "./BurlBrand";
 
 interface Props {
   open: boolean;
@@ -145,7 +146,13 @@ export function NewJobModal({
         `echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"First I should inspect the repository structure and run a quick check on Cargo.toml."},{"type":"text","text":"### Inspecting Workspace\\nLet me check the project layout before summarizing findings."},{"type":"tool_use","id":"call_1","name":"list_dir","input":{"path":"."}}]}}'\n` +
         `sleep 1\n` +
         `echo '{"type":"tool_result","call_id":"call_1","tool":"list_dir","output":"Cargo.toml\\ncrates/\\nweb/\\nplan.md","is_error":false}'\n` +
-        `sleep 1\n` +
+        `sleep 0.5\n` +
+        `echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"## Summary\\n- Verified **Rust workspace** (\`crates/\`)\\n"}}}'\n` +
+        `sleep 0.4\n` +
+        `echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"- Verified **React + Vite** frontend (\`web/\`)\\n\\n"}}}'\n` +
+        `sleep 0.4\n` +
+        `echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\`\`\`bash\\ncargo test --workspace\\n\`\`\`"}}}'\n` +
+        `sleep 0.4\n` +
         `echo '{"type":"result","result":"## Summary\\n- Verified **Rust workspace** (\`crates/\`)\\n- Verified **React + Vite** frontend (\`web/\`)\\n\\n\`\`\`bash\\ncargo test --workspace\\n\`\`\`","num_turns":2,"total_cost_usd":0.012,"usage":{"input_tokens":2450,"output_tokens":380}}'`
     );
   };
@@ -165,11 +172,14 @@ export function NewJobModal({
       <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-zinc-100">Launch Agentic Job</h2>
-            <p className="text-xs text-zinc-400">
-              Runs in an isolated workspace with persistent reconnectable streaming, Web IDE & HITL controls.
-            </p>
+          <div className="flex items-center gap-3">
+            <BurlMark size={28} decorative />
+            <div>
+              <h2 className="text-base font-semibold text-zinc-100">Launch Agentic Job</h2>
+              <p className="text-xs text-zinc-400">
+                Runs in an isolated workspace with persistent reconnectable streaming, Web IDE & HITL controls.
+              </p>
+            </div>
           </div>
           <button
             type="button"

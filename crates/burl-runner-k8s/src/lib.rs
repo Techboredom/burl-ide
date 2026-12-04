@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use burl_core::{
-    BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
-    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, RemoteTerminal,
+    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
-use futures_util::{AsyncBufReadExt, StreamExt};
+use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, EmptyDirVolumeSource, EnvFromSource, EnvVar,
     PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, ResourceRequirements,
@@ -11,13 +11,14 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
+use kube::api::{Api, AttachParams, DeleteParams, ListParams, LogParams, PostParams, TerminalSize};
 use kube::Client;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
@@ -86,6 +87,22 @@ impl K8sPodRunner {
 pub fn pod_name_for_job(job_id: Uuid) -> String {
     let short = &job_id.simple().to_string()[..12];
     format!("burl-job-{short}")
+}
+
+/// Interactive TTY attach parameters for `pods/exec` into the agent container.
+pub fn exec_attach_params(container: &str) -> AttachParams {
+    AttachParams::interactive_tty().container(container)
+}
+
+/// Interactive shell command executed inside remote agent Pods via `pods/exec`.
+pub fn exec_shell_command() -> Vec<String> {
+    vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "cd {WORKSPACE_MOUNT_PATH} 2>/dev/null || true; if command -v bash >/dev/null 2>&1; then exec bash -i; else exec sh -i; fi"
+        ),
+    ]
 }
 
 fn is_remote_git_url(repo: &str) -> bool {
@@ -399,6 +416,130 @@ impl JobRunner for K8sPodRunner {
     async fn cleanup(&self, handle: &WorkspaceHandle) -> Result<()> {
         self.cancel(handle.job_id).await
     }
+
+    async fn open_terminal(
+        &self,
+        job_id: Uuid,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<RemoteTerminal>> {
+        let pods = self.pods_api();
+        let pod_name = pod_name_for_job(job_id);
+
+        let pod = match pods.get(&pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                return Err(BurlError::InvalidState(format!(
+                    "Kubernetes pod '{pod_name}' is not running or has already been cleaned up"
+                )));
+            }
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to inspect pod '{pod_name}' for terminal exec: {e}"
+                )));
+            }
+        };
+
+        let phase = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .unwrap_or("Unknown");
+        if phase != "Running" {
+            return Err(BurlError::InvalidState(format!(
+                "Kubernetes pod '{pod_name}' is in phase '{phase}'; interactive terminal requires a Running pod"
+            )));
+        }
+
+        let attach_params = exec_attach_params("agent");
+        let mut attached = pods
+            .exec(&pod_name, exec_shell_command(), &attach_params)
+            .await
+            .map_err(|e| {
+                BurlError::Runner(format!(
+                    "failed to start pods/exec interactive shell in '{pod_name}': {e}"
+                ))
+            })?;
+
+        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(32);
+
+        if let Some(mut stdout) = attached.stdout() {
+            let pod_for_log = pod_name.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdout.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if output_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!(pod = %pod_for_log, error = %e, "k8s exec stdout stream ended");
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(mut stdin) = attached.stdin() {
+            let pod_for_log = pod_name.clone();
+            tokio::spawn(async move {
+                while let Some(bytes) = input_rx.recv().await {
+                    if let Err(e) = stdin.write_all(&bytes).await {
+                        debug!(pod = %pod_for_log, error = %e, "k8s exec stdin write failed");
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                }
+            });
+        }
+
+        if let Some(mut term_size_tx) = attached.terminal_size() {
+            let initial_cols = cols.max(20);
+            let initial_rows = rows.max(4);
+            tokio::spawn(async move {
+                let _ = term_size_tx
+                    .send(TerminalSize {
+                        width: initial_cols,
+                        height: initial_rows,
+                    })
+                    .await;
+                while let Some((c, r)) = resize_rx.recv().await {
+                    if term_size_tx
+                        .send(TerminalSize {
+                            width: c.max(20),
+                            height: r.max(4),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let pod_for_join = pod_name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = attached.join().await {
+                debug!(pod = %pod_for_join, error = %e, "k8s exec session finished with error");
+            } else {
+                debug!(pod = %pod_for_join, "k8s exec session closed");
+            }
+        });
+
+        info!(job_id = %job_id, pod = %pod_name, "attached interactive Kubernetes pods/exec terminal");
+        Ok(Some(RemoteTerminal {
+            output_rx,
+            input_tx,
+            resize_tx,
+        }))
+    }
 }
 
 async fn monitor_pod_lifecycle(
@@ -638,5 +779,21 @@ mod tests {
         assert!(spec.init_containers.is_none());
         assert_eq!(spec.automount_service_account_token, Some(false));
         assert!(spec.volumes.as_ref().unwrap()[0].empty_dir.is_some());
+    }
+
+    #[test]
+    fn builds_interactive_exec_attach_params_and_shell_command() {
+        let ap = exec_attach_params("agent");
+        assert!(ap.stdin);
+        assert!(ap.stdout);
+        assert!(!ap.stderr);
+        assert!(ap.tty);
+        assert_eq!(ap.container.as_deref(), Some("agent"));
+
+        let cmd = exec_shell_command();
+        assert_eq!(cmd[0], "/bin/sh");
+        assert_eq!(cmd[1], "-c");
+        assert!(cmd[2].contains("/workspace"));
+        assert!(cmd[2].contains("exec bash -i"));
     }
 }

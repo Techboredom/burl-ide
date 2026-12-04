@@ -13,6 +13,7 @@ import {
 import { api } from "../api";
 import type { ServerInfo } from "../types";
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
+import { BurlLockup } from "./BurlBrand";
 
 interface Props {
   open: boolean;
@@ -278,6 +279,14 @@ export function SettingsDrawer({
               {layoutResetDone ? "Layout reset!" : "Reset Split Ratio & Sidebar"}
             </button>
           </section>
+        </div>
+
+        {/* Brand Footer */}
+        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-950/60 px-5 py-3">
+          <BurlLockup height={20} />
+          <span className="font-mono text-[11px] text-zinc-500">
+            {serverInfo ? `v${serverInfo.version}` : "Agentic Control Plane"}
+          </span>
         </div>
       </div>
     </div>

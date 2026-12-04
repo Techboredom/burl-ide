@@ -1,15 +1,51 @@
 @import "tailwindcss";
 
+@theme {
+  /* Burl brand palette — "Log-end prompt" */
+  --color-burl-amber: #d9963f;
+  --color-burl-ink: #14130f;
+  --color-burl-bark: #1e1c18;
+  --color-burl-cream: #f2ead9;
+
+  /* Warm Ink / Bark / Cream neutral scale tuned to the Burl brand kit */
+  --color-zinc-50: #faf6ee;
+  --color-zinc-100: #f2ead9;
+  --color-zinc-200: #e2dacb;
+  --color-zinc-300: #cbc3b5;
+  --color-zinc-400: #a39b8d;
+  --color-zinc-500: #787164;
+  --color-zinc-600: #565147;
+  --color-zinc-700: #3e3a32;
+  --color-zinc-800: #2b2822;
+  --color-zinc-900: #1e1c18;
+  --color-zinc-950: #14130f;
+
+  /* Signature Burl Amber scale anchored at #D9963F */
+  --color-amber-50: #fdf8ee;
+  --color-amber-100: #f9ecd4;
+  --color-amber-200: #f2d8a8;
+  --color-amber-300: #eac27b;
+  --color-amber-400: #e2ac5b;
+  --color-amber-500: #d9963f;
+  --color-amber-600: #bc7b2b;
+  --color-amber-700: #975f20;
+  --color-amber-800: #72471b;
+  --color-amber-900: #4d3114;
+  --color-amber-950: #291a0b;
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
     margin: 0;
+    background-color: #14130f;
+    color: #f2ead9;
   }
 }
 
-/* Subtle dark scrollbars for log streams and sidebars */
+/* Subtle warm dark scrollbars for log streams and sidebars */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -20,10 +56,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgb(63 63 70 / 0.6);
+  background: rgb(120 113 100 / 0.45);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgb(113 113 122 / 0.8);
+  background: rgb(163 155 141 / 0.65);
 }

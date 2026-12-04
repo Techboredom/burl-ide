@@ -204,28 +204,71 @@ pub trait JobRunner: Send + Sync {
   - Draggable split-pane divider + `localStorage` layout persistence (split ratio, sidebar state, active tabs).
   - Quick File Finder (`Cmd+P` / `Ctrl+P`) & Command Palette (`Cmd+K` / `Ctrl+K`).
   - One-click **Create PR** in `GitDiffPane` (`gh pr create`) + in-browser Settings / Notification test drawer and saved **Job Templates**.
-- **5C — True HA & Kubernetes Parity:**
+- **5C — True HA & Kubernetes Parity (Completed):**
   - Kubernetes Pod `exec` terminal (`kube-rs` `pods.exec`) for interactive shells inside remote agent Pods.
   - PostgreSQL `LISTEN/NOTIFY` cross-replica live WebSocket fan-out without sticky sessions.
-- **5D — Streaming UX for External CLIs:**
-  - Coalesced live-updating assistant message bubble for `agy` / Claude token-by-token `text_delta` streams.
+- **5D — Streaming UX for External CLIs (Completed):**
+  - Coalesced live-updating assistant message bubble for `agy` / Claude / Pi token-by-token `text_delta` streams.
 
-### Phase 6 — Multi-User Identity, RBAC & Enterprise OIDC
+### Phase 6 — Production Reliability, Migrations & Full HA Parity
+
+*Goal: Harden Burl's storage, multi-replica control plane, Kubernetes workspace parity, and operational lifecycle so multi-user scale builds on a rock-solid foundation.*
+
+- **6A — Versioned Migrations & Cross-Replica Control Plane:**
+  - Replace ad-hoc `init_schema` DDL in `burl-store` with numbered, transactional schema migrations (SQLite & PostgreSQL) tracked in `schema_migrations`.
+  - Route live control actions (`cancel`, `pause`, `unpause`, `steer`, `resolve_approval`) over a PostgreSQL `burl_control_commands` `LISTEN/NOTIFY` channel so HITL actions succeed regardless of which `burl-server` replica receives the HTTP request.
+- **6B — Kubernetes IDE Parity & Operational Lifecycle:**
+  - Close the Kubernetes workspace parity gap for `Code` and `Diff & Git` panes on `k8s-pod` runners (via shared RWX PVC mounts in the Helm chart and/or `pods/exec` workspace/git proxying).
+  - Add real database connectivity checks to `/api/v1/health` (plus separate liveness/readiness semantics) and graceful `SIGTERM`/`SIGINT` shutdown draining HTTP/WS connections, closing PTYs, and cleanly marking interrupted local runs.
+- **6C — Retention, Disk Hygiene & Observability:**
+  - Add configurable job/event retention policies (`--max-job-age`, `--max-jobs`) and automatic garbage collection for orphaned git worktrees under `<data-dir>/worktrees/`.
+  - Expose a Prometheus `/metrics` endpoint (active/queued jobs, cumulative tokens/USD cost, connected WebSocket streams, runner errors) and configurable HTTP rate limiting for public/team deployments.
+
+### Phase 7 — Daily-Driver IDE Ergonomics & CLI Client
+
+*Goal: Round out the end-to-end developer workflow in both the browser IDE and the terminal.*
+
+- **7A — Burl CLI Client (`burl` Subcommands):**
+  - Extend the `burl` binary beyond `burl serve` with remote client commands (`burl run`, `burl ls`, `burl logs -f`, `burl cancel`, `burl attach`) speaking to the REST/WebSocket API via `BURL_URL` and `BURL_TOKEN` (ready for Phase 8 Personal Access Tokens).
+- **7B — Web IDE Power Tools & Full Git Repo Management:**
+  - Add workspace-wide text search (`Cmd/Ctrl+Shift+F`) and file management (**Create / Rename / Delete** files & folders) in `CodeExplorerPane`.
+  - Add **Remote Git Cloning & Managed Repo Cache** (`<data-dir>/repos/`) in local mode so users can clone URLs from a dedicated **Clone Repository** UI or paste `https://`/`git@` URLs directly into `NewJobModal` (auto-clone/fetch + isolated `git worktree`), alongside a **Repository Picker** discovering repos under `--allowed-repo-roots`.
+  - Add **Git Credential Management (HTTPS Tokens & SSH Keys)** in Settings for private repo clone/fetch/push/PR flows: encrypted-at-rest credentials (`BURL_ENCRYPTION_KEY`, or K8s Secret refs in cluster mode) injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (never persisted into `.git/config` or CLI args, and automatically registered with `SecretRedactor`).
+  - Expand `GitDiffPane` with per-file **stage/unstage**, **discard changes**, **branch switching**, **`git fetch`/`pull`**, and commit history (`git log`), plus one-click **Export Job Transcript** (Markdown / JSON download).
+- **7C — Long-Run Performance & Browser Alerts:**
+  - Virtualize `JobEventStream` (or add windowed event paging) so multi-hour runs with thousands of events stay smooth in desktop and mobile browsers.
+  - Add opt-in browser **Desktop Notifications** and unread tab-title badges when background jobs complete or pause on an `ApprovalRequested` gate.
+
+### Phase 8 — Multi-User Identity, RBAC & Enterprise OIDC
 
 *Goal: Evolve Burl from a single-tenant control plane into a collaborative, auditable multi-user engineering platform while keeping single-user local dev frictionless.*
 
-- **6A — Multi-User Identity, Sessions & Ownership Attribution:**
+- **8A — Multi-User Identity, Sessions & Ownership Attribution:**
   - Add `users`, `sessions`, and `api_tokens` tables in `burl-store` (SQLite & PostgreSQL migrations) plus `GET /api/v1/me` and `HttpOnly; SameSite=Lax; Secure` session cookies (replacing URL `?token=` query params for browser WebSockets while retaining personal API bearer tokens for CLI/automation).
   - Stamp actor identity across the lifecycle: `created_by` and `visibility` (`private` | `shared`) on `jobs`, actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs), and server-backed per-user saved **Job Templates**.
-  - Add user attribution badges, "My Jobs / Team Jobs" sidebar filters, live multi-user presence indicators on open job streams/terminals, and per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection on worktree commits.
-- **6B — Role-Based Access Control (RBAC) & Scoped Permissions:**
+  - Add user attribution badges, "My Jobs / Team Jobs" sidebar filters, live multi-user presence indicators on open job streams/terminals, per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection on worktree commits, and per-user scoped Git HTTPS/SSH credentials.
+- **8B — Role-Based Access Control (RBAC) & Scoped Permissions:**
   - Introduce built-in roles (`Admin`, `Operator`, `Developer`, `Approver`, `Viewer`) enforced centrally in Axum middleware and WebSocket upgrade handlers:
     - **`Viewer`:** Read-only access to shared job timelines, code explorer, and diffs (no job creation, file edits, steering, approvals, or PTY shell access).
     - **`Approver`:** `Viewer` + permission to resolve `ApprovalRequested` gates and pause/cancel runaway jobs without full host/PTY write access.
     - **`Developer`:** Launch/manage own jobs, edit worktree files, commit/push/create PRs, steer/approve own runs, and attach to own job terminals within permitted repository roots.
     - **`Operator` / `Admin`:** Manage all team jobs, global concurrency/cost budgets, allowed repository roots, notification webhooks, user role assignments, and audit logs.
   - Add an append-only `audit_events` log recording sensitive control-plane actions (logins, token creation/revocation, role changes, tool approvals, terminal attaches, and `git push`/`pr create`).
-- **6C — OIDC / OAuth2 Single Sign-On (SSO):**
+- **8C — OIDC / OAuth2 Single Sign-On (SSO):**
   - Implement standards-based OpenID Connect Authorization Code Flow with PKCE (`openidconnect` crate) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`).
   - Automatic OIDC Discovery (`/.well-known/openid-configuration`) + JWKS signature verification, Just-In-Time (JIT) user provisioning on first login, and configurable OIDC `groups` / `roles` claim mapping onto Burl RBAC roles (e.g. `--oidc-admin-group`, `--oidc-developer-group`, `--oidc-viewer-group`).
   - Seamless Web UI login flow ("Sign in with SSO" screen, user profile menu, session expiry/logout handling, and self-service Personal Access Token generation) while preserving zero-config loopback mode and `--trusted-auth-header` compatibility.
+
+### Phase 9 — Job Pipelines (DAGs), Artifacts & RAG / Knowledge Workflows
+
+*Goal: Compose individual agent and container jobs into repeatable, triggerable multi-stage pipelines (coding workflows, document ingestion, RAG indexing & evals) while keeping Burl focused as a clean orchestrator.*
+
+- **9A — Multi-Stage Job Pipelines (DAG Engine):**
+  - Add `pipelines`, `pipeline_runs`, and `pipeline_steps` tables in `burl-store` composing existing `jobs` with `depends_on`, parallel fan-out/fan-in, conditional edges (`on_success` / `on_failure`), per-stage retries, per-step container image / resource overrides, and standalone **Approval Gate** stages between jobs.
+  - Support declarative repo-checked definitions (`.burl/pipelines/*.yaml`) alongside UI/API creation, plus a live **DAG Graph View** in the Web UI where clicking any stage opens its timeline, diff, artifacts, or terminal.
+- **9B — Artifacts, Shared Volumes & Triggers:**
+  - Add typed **step outputs & artifacts** (structured JSON outputs + files stored in `<data-dir>/artifacts`, RWX PVCs, or S3-compatible object storage) automatically passed/mounted to downstream stages (e.g. parsed documents → chunk/embed step → eval report).
+  - Add **cron schedules** (e.g. nightly doc re-indexing or codebase audits) and signed **inbound webhook triggers** (GitHub PR/issue events, new document drops, CI callbacks).
+- **9C — RAG / Knowledge Integration & MCP Wiring:**
+  - Add first-class **MCP server & Knowledge Source** configuration so pipelines and agents can attach external retrieval/vector backends (`pgvector`, Qdrant, Weaviate, docs MCP servers) without bloating `burl-server` with an embedded vector database.
+  - Ship reusable starter pipeline templates for **Document Ingestion → Chunk/Embed → Retrieval Eval**, **Issue-to-PR (Plan → Code → Test → Approve → PR)**, and **Scheduled Repo Maintenance**.

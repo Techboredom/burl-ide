@@ -236,6 +236,7 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
                 "--output-format".to_string(),
                 "stream-json".to_string(),
                 "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
             ];
             if let Some(model) = validated_model {
                 a.push("--model".to_string());
@@ -368,13 +369,35 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
             let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
             let state = su.get("state").and_then(Value::as_str).unwrap_or("");
 
-            // Suppress per-token streaming text_delta noise; final markdown arrives in `result`.
-            if su.get("text_delta").is_some()
-                || matches!(
-                    step_type,
-                    "agent_response" | "thinking" | "planner_response"
-                )
-            {
+            // Stream live token-by-token text_delta into coalesced assistant message bubbles.
+            if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                if !delta.is_empty() && step_type != "thinking" {
+                    let message_id = su
+                        .get("step_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| format!("agy-step-{i}"));
+                    out.push(EventPayload::AgentMessageDelta {
+                        message_id,
+                        role: "assistant".to_string(),
+                        delta: delta.to_string(),
+                    });
+                }
+                if state == "DONE" {
+                    if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
+                        if !thought.trim().is_empty() {
+                            out.push(EventPayload::Thinking {
+                                text: thought.to_string(),
+                            });
+                        }
+                    }
+                }
+                return Some(out);
+            }
+
+            if matches!(
+                step_type,
+                "agent_response" | "thinking" | "planner_response"
+            ) {
                 if state == "DONE" {
                     if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
                         if !thought.trim().is_empty() {
@@ -522,9 +545,64 @@ fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPay
                 }
             }
         }
+        // Claude Code `--include-partial-messages` streaming wrapper (`stream_event`)
+        "stream_event" => {
+            if let Some(inner) = json.get("event") {
+                extract_anthropic_stream_delta(inner, &mut out);
+            }
+        }
+        // Direct Anthropic SSE `content_block_delta` frames
+        "content_block_delta" => {
+            extract_anthropic_stream_delta(json, &mut out);
+        }
+        // Direct token delta frames (OpenCode / Pi / custom structured streams)
+        "text_delta" => {
+            if let Some(delta) = json
+                .get("delta")
+                .or_else(|| json.get("text"))
+                .and_then(Value::as_str)
+            {
+                if !delta.is_empty() {
+                    let message_id = json
+                        .get("message_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let role = json
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("assistant")
+                        .to_string();
+                    out.push(EventPayload::AgentMessageDelta {
+                        message_id,
+                        role,
+                        delta: delta.to_string(),
+                    });
+                }
+            }
+        }
         // Generic / OpenCode / Pi message or text events
         "text" | "message" | "message_update" => {
-            if let Some(text) = json
+            if json
+                .pointer("/assistantMessageEvent/type")
+                .and_then(Value::as_str)
+                == Some("text_delta")
+            {
+                if let Some(delta) = json
+                    .pointer("/assistantMessageEvent/delta")
+                    .and_then(Value::as_str)
+                {
+                    if !delta.is_empty() {
+                        out.push(EventPayload::AgentMessageDelta {
+                            message_id: json
+                                .get("message_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            role: "assistant".to_string(),
+                            delta: delta.to_string(),
+                        });
+                    }
+                }
+            } else if let Some(text) = json
                 .get("text")
                 .or_else(|| json.pointer("/part/text"))
                 .or_else(|| json.get("content"))
@@ -660,6 +738,30 @@ fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPay
     Some(out)
 }
 
+fn extract_anthropic_stream_delta(event: &Value, out: &mut Vec<EventPayload>) {
+    if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+        return;
+    }
+    let Some(delta_obj) = event.get("delta") else {
+        return;
+    };
+    if delta_obj.get("type").and_then(Value::as_str) == Some("text_delta") {
+        if let Some(text) = delta_obj.get("text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                let message_id = event
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|idx| format!("stream-block-{idx}"));
+                out.push(EventPayload::AgentMessageDelta {
+                    message_id,
+                    role: "assistant".to_string(),
+                    delta: text.to_string(),
+                });
+            }
+        }
+    }
+}
+
 fn extract_content_text(val: Option<&Value>) -> Option<String> {
     let val = val?;
     if let Some(s) = val.as_str() {
@@ -710,10 +812,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_antigravity_stream_json_result_and_suppresses_deltas() {
-        let delta = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":14,"state":"ACTIVE","step_type":"agent_response","text_delta":"hello"}}"#;
+    fn parses_antigravity_stream_json_deltas_and_result() {
+        let delta = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":14,"state":"ACTIVE","step_type":"agent_response","text_delta":"hello "}}"#;
         let delta_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, delta);
-        assert!(delta_events.is_empty());
+        assert_eq!(delta_events.len(), 1);
+        assert!(matches!(
+            &delta_events[0],
+            EventPayload::AgentMessageDelta { message_id, role, delta }
+                if message_id.as_deref() == Some("agy-step-14")
+                && role == "assistant"
+                && delta == "hello "
+        ));
 
         let result = r###"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"## Summary\nAll good!","usage":{"input_tokens":14196,"output_tokens":1525,"thinking_tokens":407,"total_tokens":15721}}}"###;
         let res_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, result);
@@ -743,6 +852,34 @@ mod tests {
                 stream: OutputStream::Stdout,
                 text
             } if text == "hello world"
+        ));
+    }
+
+    #[test]
+    fn parses_claude_and_pi_text_deltas() {
+        let claude_delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Streaming..."}}}"#;
+        let events = parse_output_line(AgentKind::ClaudeCode, OutputStream::Stdout, claude_delta);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            EventPayload::AgentMessageDelta { message_id, role, delta }
+                if message_id.as_deref() == Some("stream-block-0")
+                && role == "assistant"
+                && delta == "Streaming..."
+        ));
+
+        let claude_start = r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}"#;
+        let start_events =
+            parse_output_line(AgentKind::ClaudeCode, OutputStream::Stdout, claude_start);
+        assert!(start_events.is_empty());
+
+        let pi_delta = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"world"}}"#;
+        let pi_events = parse_output_line(AgentKind::Pi, OutputStream::Stdout, pi_delta);
+        assert_eq!(pi_events.len(), 1);
+        assert!(matches!(
+            &pi_events[0],
+            EventPayload::AgentMessageDelta { role, delta, .. }
+                if role == "assistant" && delta == "world"
         ));
     }
 

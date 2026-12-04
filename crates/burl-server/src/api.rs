@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use burl_core::{
     constant_time_eq, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
-    ResumeJobRequest, SteerJobRequest,
+    RemoteTerminal, ResumeJobRequest, SteerJobRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -585,12 +585,71 @@ async fn terminal_ws(
     Path(id): Path<Uuid>,
     Query(query): Query<TerminalQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(remote) = state
+        .manager
+        .open_remote_terminal(id, query.cols, query.rows)
+        .await?
+    {
+        return Ok(ws.on_upgrade(move |socket| handle_remote_terminal_socket(socket, remote)));
+    }
+
     let cwd = state.manager.resolve_job_workspace(id).await?;
     let session = state
         .pty
         .get_or_spawn(id, cwd, query.cols, query.rows)
         .await?;
     Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session)))
+}
+
+async fn handle_remote_terminal_socket(socket: WebSocket, mut remote: RemoteTerminal) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    loop {
+        tokio::select! {
+            chunk = remote.output_rx.recv() => {
+                match chunk {
+                    Some(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let frame = serde_json::json!({ "type": "output", "data": text });
+                        if send_frame(&mut ws_tx, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(raw))) => {
+                        if let Ok(frame) = serde_json::from_str::<TerminalClientFrame>(&raw) {
+                            match frame {
+                                TerminalClientFrame::Input { data } => {
+                                    if remote.input_tx.send(data.into_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                TerminalClientFrame::Resize { cols, rows } => {
+                                    let _ = remote.resize_tx.send((cols, rows)).await;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if remote.input_tx.send(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn handle_terminal_socket(socket: WebSocket, session: Arc<PtySession>) {
