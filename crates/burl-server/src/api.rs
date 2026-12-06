@@ -334,11 +334,7 @@ fn origin_is_allowed(
 
     // Support local Vite dev proxy (`http://localhost:5173` -> `http://127.0.0.1:3080`)
     // while blocking all external web origins (`https://evil.example`).
-    if is_loopback_bind && is_loopback_authority(authority) {
-        return true;
-    }
-
-    false
+    is_loopback_bind && is_loopback_authority(authority)
 }
 
 /// Protects local dev mode and authenticated sessions against DNS rebinding,
