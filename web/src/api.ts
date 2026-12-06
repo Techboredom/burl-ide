@@ -42,6 +42,19 @@ import type {
   UpsertRuntimeConfigRequest,
   UserJobTemplate,
   UserRecord,
+  IntegrationTestResult,
+  KnowledgeSourcePublic,
+  McpServerPublic,
+  Pipeline,
+  PipelineArtifact,
+  PipelineRun,
+  PipelineRunDetail,
+  PipelineStarterTemplate,
+  PipelineStepRun,
+  UpsertKnowledgeSourceRequest,
+  UpsertMcpServerRequest,
+  UpsertPipelineRequest,
+  UpsertPipelineResponse,
   WorkspaceSearchResponse,
 } from "./types";
 
@@ -606,4 +619,143 @@ export const api = {
     );
     return res.participants;
   },
+
+  // --- Phase 10: Pipelines (DAGs), Artifacts, Triggers & MCP / Knowledge ---
+  listPipelineTemplates: async (): Promise<PipelineStarterTemplate[]> => {
+    const res = await apiFetch<{ templates: PipelineStarterTemplate[] }>(
+      "/api/v1/pipelines/templates"
+    );
+    return res.templates;
+  },
+  listPipelines: async (): Promise<Pipeline[]> => {
+    const res = await apiFetch<{ pipelines: Pipeline[] }>("/api/v1/pipelines");
+    return res.pipelines;
+  },
+  getPipeline: (id: string): Promise<{ pipeline: Pipeline; layers: string[][] }> =>
+    apiFetch<{ pipeline: Pipeline; layers: string[][] }>(`/api/v1/pipelines/${id}`),
+  createPipeline: (req: UpsertPipelineRequest): Promise<UpsertPipelineResponse> =>
+    apiFetch<UpsertPipelineResponse>("/api/v1/pipelines", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  updatePipeline: (id: string, req: UpsertPipelineRequest): Promise<UpsertPipelineResponse> =>
+    apiFetch<UpsertPipelineResponse>(`/api/v1/pipelines/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  deletePipeline: (id: string): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/pipelines/${id}`, {
+      method: "DELETE",
+    }),
+  importRepoPipelines: async (repoPath: string): Promise<Pipeline[]> => {
+    const res = await apiFetch<{ pipelines: Pipeline[] }>("/api/v1/pipelines/import", {
+      method: "POST",
+      body: JSON.stringify({ repo_path: repoPath }),
+    });
+    return res.pipelines;
+  },
+  rotatePipelineWebhook: (id: string): Promise<{ pipeline: Pipeline; webhook_secret: string }> =>
+    apiFetch<{ pipeline: Pipeline; webhook_secret: string }>(
+      `/api/v1/pipelines/${id}/webhook/rotate`,
+      { method: "POST" }
+    ),
+  listRunsForPipeline: async (pipelineId: string): Promise<PipelineRun[]> => {
+    const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipelines/${pipelineId}/runs`);
+    return res.runs;
+  },
+  listAllPipelineRuns: async (pipelineId?: string, limit = 50): Promise<PipelineRun[]> => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (pipelineId) q.set("pipeline_id", pipelineId);
+    const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipeline-runs?${q}`);
+    return res.runs;
+  },
+  triggerPipelineRun: (
+    pipelineId: string,
+    inputs?: Record<string, string>
+  ): Promise<PipelineRunDetail> =>
+    apiFetch<PipelineRunDetail>(`/api/v1/pipelines/${pipelineId}/runs`, {
+      method: "POST",
+      body: JSON.stringify({ inputs: inputs ?? {} }),
+    }),
+  getPipelineRunDetail: (runId: string): Promise<PipelineRunDetail> =>
+    apiFetch<PipelineRunDetail>(`/api/v1/pipeline-runs/${runId}`),
+  cancelPipelineRun: async (runId: string): Promise<PipelineRun> => {
+    const res = await apiFetch<{ run: PipelineRun }>(`/api/v1/pipeline-runs/${runId}/cancel`, {
+      method: "POST",
+    });
+    return res.run;
+  },
+  approvePipelineStep: async (
+    runId: string,
+    stepKey: string,
+    approved: boolean,
+    note?: string
+  ): Promise<PipelineStepRun> => {
+    const res = await apiFetch<{ step: PipelineStepRun }>(
+      `/api/v1/pipeline-runs/${runId}/steps/${encodeURIComponent(stepKey)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approved, note: note?.trim() || null }),
+      }
+    );
+    return res.step;
+  },
+  listPipelineRunArtifacts: async (runId: string): Promise<PipelineArtifact[]> => {
+    const res = await apiFetch<{ artifacts: PipelineArtifact[] }>(
+      `/api/v1/pipeline-runs/${runId}/artifacts`
+    );
+    return res.artifacts;
+  },
+  downloadPipelineArtifact: (artifactId: string, fallbackName: string): Promise<void> =>
+    apiDownload(`/api/v1/artifacts/${artifactId}/download`, fallbackName),
+
+  // --- Phase 10C: MCP Servers & Knowledge Sources ---
+  listMcpServers: async (): Promise<McpServerPublic[]> => {
+    const res = await apiFetch<{ servers: McpServerPublic[] }>("/api/v1/settings/mcp-servers");
+    return res.servers;
+  },
+  upsertMcpServer: async (req: UpsertMcpServerRequest): Promise<McpServerPublic> => {
+    const res = await apiFetch<{ server: McpServerPublic }>("/api/v1/settings/mcp-servers", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.server;
+  },
+  deleteMcpServer: (id: string): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/settings/mcp-servers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  testMcpServer: (id: string): Promise<IntegrationTestResult> =>
+    apiFetch<IntegrationTestResult>(
+      `/api/v1/settings/mcp-servers/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  listKnowledgeSources: async (): Promise<KnowledgeSourcePublic[]> => {
+    const res = await apiFetch<{ sources: KnowledgeSourcePublic[] }>(
+      "/api/v1/settings/knowledge-sources"
+    );
+    return res.sources;
+  },
+  upsertKnowledgeSource: async (
+    req: UpsertKnowledgeSourceRequest
+  ): Promise<KnowledgeSourcePublic> => {
+    const res = await apiFetch<{ source: KnowledgeSourcePublic }>(
+      "/api/v1/settings/knowledge-sources",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.source;
+  },
+  deleteKnowledgeSource: (id: string): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(
+      `/api/v1/settings/knowledge-sources/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  testKnowledgeSource: (id: string): Promise<IntegrationTestResult> =>
+    apiFetch<IntegrationTestResult>(
+      `/api/v1/settings/knowledge-sources/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
 };

@@ -4,8 +4,9 @@ use base64::Engine;
 use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig};
 use burl_agent::resolve_binary;
 use burl_core::{
-    default_policy_rules, ActorContext, AgentKind, BurlError, PolicyAction, PolicyEngine,
-    PolicyRule, PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
+    default_policy_rules, ActorContext, AgentKind, BurlError, KnowledgeSourceKind,
+    KnowledgeSourcePublic, McpServerPublic, McpTransport, PolicyAction, PolicyEngine, PolicyRule,
+    PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -28,6 +29,8 @@ const NS_MODEL_PROVIDERS: &str = "model_providers";
 const NS_RUNTIME_CONFIGS: &str = "runtime_configs";
 const NS_POLICY_RULES: &str = "policy_rules";
 const NS_POLICY_META: &str = "policy_meta";
+const NS_MCP_SERVERS: &str = "mcp_servers";
+const NS_KNOWLEDGE_SOURCES: &str = "knowledge_sources";
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -436,6 +439,17 @@ impl SettingsService {
         self.secret_box.source_label()
     }
 
+    pub fn encrypt_secret(&self, plaintext: &str) -> Result<String> {
+        self.redactor.register_secret(plaintext);
+        self.secret_box.encrypt(plaintext)
+    }
+
+    pub fn decrypt_secret(&self, ciphertext: &str) -> Result<String> {
+        let plain = self.secret_box.decrypt(ciphertext)?;
+        self.redactor.register_secret(&plain);
+        Ok(plain)
+    }
+
     /// Loads all stored secrets on startup and registers them into `SecretRedactor`
     /// so they can never leak into logs, timelines, checkpoints, or webhooks.
     async fn register_all_secrets_into_redactor(&self) {
@@ -463,6 +477,33 @@ impl SettingsService {
             for (_, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<RuntimeConfigStored>(&json_str) {
                     for enc in rec.secret_env_enc.values() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_MCP_SERVERS).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<McpServerStored>(&json_str) {
+                    if let Some(enc) = rec.auth_header_enc.as_deref() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                    for enc in rec.secret_env_enc.values() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_KNOWLEDGE_SOURCES).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<KnowledgeSourceStored>(&json_str) {
+                    if let Some(enc) = rec.api_key_enc.as_deref() {
                         if let Ok(plain) = self.secret_box.decrypt(enc) {
                             self.redactor.register_secret(&plain);
                         }
@@ -1678,6 +1719,614 @@ impl SettingsService {
             .await?;
         self.list_policy_rules().await
     }
+
+    // ---- Phase 10C: MCP Servers ----
+
+    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerPublic>> {
+        let rows = self.store.list_settings(NS_MCP_SERVERS).await?;
+        let mut out: Vec<McpServerPublic> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<McpServerStored>(&raw).ok())
+            .map(|r| r.to_public())
+            .collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    pub async fn upsert_mcp_server(&self, req: UpsertMcpServerRequest) -> Result<McpServerPublic> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(BurlError::InvalidRequest("MCP server name cannot be empty".to_string()));
+        }
+        match req.transport {
+            McpTransport::Stdio => {
+                if req.command.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(BurlError::InvalidRequest(
+                        "stdio MCP server requires a non-empty command".to_string(),
+                    ));
+                }
+            }
+            McpTransport::Sse | McpTransport::StreamableHttp => {
+                let url = req.url.as_deref().map(str::trim).unwrap_or("");
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err(BurlError::InvalidRequest(
+                        "HTTP/SSE MCP server requires a valid http(s):// URL".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("mcp-{}-{}", slugify_id(&name), &Uuid::new_v4().simple().to_string()[..6]));
+
+        let existing = self
+            .store
+            .get_setting(NS_MCP_SERVERS, &id)
+            .await?
+            .and_then(|raw| serde_json::from_str::<McpServerStored>(&raw).ok());
+
+        let now = Utc::now();
+        let mut secret_env_enc = existing
+            .as_ref()
+            .map(|e| e.secret_env_enc.clone())
+            .unwrap_or_default();
+        for key in &req.remove_secret_env_keys {
+            secret_env_enc.remove(key);
+        }
+        for (k, v) in &req.secret_env {
+            let key = k.trim();
+            if key.is_empty() || CONTROL_PLANE_SECRET_ENVS.contains(&key) {
+                continue;
+            }
+            if !v.is_empty() {
+                secret_env_enc.insert(key.to_string(), self.encrypt_secret(v)?);
+            }
+        }
+
+        let auth_header_enc = if req.clear_auth_header {
+            None
+        } else if let Some(val) = req.auth_header.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(self.encrypt_secret(val)?)
+        } else {
+            existing.as_ref().and_then(|e| e.auth_header_enc.clone())
+        };
+
+        let env: std::collections::HashMap<String, String> = req
+            .env
+            .into_iter()
+            .filter(|(k, _)| !k.trim().is_empty() && !CONTROL_PLANE_SECRET_ENVS.contains(&k.trim()))
+            .map(|(k, v)| (k.trim().to_string(), v))
+            .collect();
+
+        let stored = McpServerStored {
+            id: id.clone(),
+            name,
+            description: req.description.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            transport: req.transport,
+            command: req.command.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            args: req.args,
+            url: req.url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            env,
+            secret_env_enc,
+            auth_header_enc,
+            enabled: req.enabled,
+            created_at: existing.map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        let raw = serde_json::to_string(&stored)
+            .map_err(|e| BurlError::Store(format!("serialize mcp server failed: {e}")))?;
+        self.store.upsert_setting(NS_MCP_SERVERS, &id, &raw).await?;
+        Ok(stored.to_public())
+    }
+
+    pub async fn delete_mcp_server(&self, id: &str) -> Result<bool> {
+        self.store.delete_setting(NS_MCP_SERVERS, id).await
+    }
+
+    pub async fn test_mcp_server(&self, id: &str) -> Result<IntegrationTestResult> {
+        let raw = self
+            .store
+            .get_setting(NS_MCP_SERVERS, id)
+            .await?
+            .ok_or_else(|| BurlError::InvalidRequest(format!("MCP server '{id}' not found")))?;
+        let rec: McpServerStored = serde_json::from_str(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt mcp server record: {e}")))?;
+
+        let started = Instant::now();
+        match rec.transport {
+            McpTransport::Stdio => {
+                let cmd = rec.command.as_deref().unwrap_or("");
+                let resolved = if cmd.trim().is_empty() { None } else { resolve_binary(AgentKind::CustomShell, Some(cmd)) };
+                let ok = resolved.is_some() || Path::new(cmd).is_file();
+                Ok(IntegrationTestResult {
+                    ok,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: if ok {
+                        format!(
+                            "Resolved stdio command '{}' ({})",
+                            cmd,
+                            resolved
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| cmd.to_string())
+                        )
+                    } else {
+                        format!("Command '{}' not found on PATH", cmd)
+                    },
+                })
+            }
+            McpTransport::Sse | McpTransport::StreamableHttp => {
+                let url = rec.url.as_deref().unwrap_or("");
+                let mut req = self.http.get(url);
+                if let Some(enc) = rec.auth_header_enc.as_deref() {
+                    if let Ok(plain) = self.decrypt_secret(enc) {
+                        req = req.header("Authorization", plain);
+                    }
+                }
+                match req.timeout(Duration::from_secs(8)).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let ok = status.is_success() || status.as_u16() == 405;
+                        Ok(IntegrationTestResult {
+                            ok,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            message: format!("MCP endpoint responded with HTTP {}", status.as_u16()),
+                        })
+                    }
+                    Err(e) => Ok(IntegrationTestResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("Connection failed: {e}"),
+                    }),
+                }
+            }
+        }
+    }
+
+    // ---- Phase 10C: Knowledge Sources ----
+
+    pub async fn list_knowledge_sources(&self) -> Result<Vec<KnowledgeSourcePublic>> {
+        let rows = self.store.list_settings(NS_KNOWLEDGE_SOURCES).await?;
+        let mut out: Vec<KnowledgeSourcePublic> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<KnowledgeSourceStored>(&raw).ok())
+            .map(|r| r.to_public())
+            .collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    pub async fn upsert_knowledge_source(
+        &self,
+        req: UpsertKnowledgeSourceRequest,
+    ) -> Result<KnowledgeSourcePublic> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "Knowledge source name cannot be empty".to_string(),
+            ));
+        }
+
+        let id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("ks-{}-{}", slugify_id(&name), &Uuid::new_v4().simple().to_string()[..6]));
+
+        let existing = self
+            .store
+            .get_setting(NS_KNOWLEDGE_SOURCES, &id)
+            .await?
+            .and_then(|raw| serde_json::from_str::<KnowledgeSourceStored>(&raw).ok());
+
+        let api_key_enc = if req.clear_api_key {
+            None
+        } else if let Some(val) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(self.encrypt_secret(val)?)
+        } else {
+            existing.as_ref().and_then(|e| e.api_key_enc.clone())
+        };
+
+        let now = Utc::now();
+        let stored = KnowledgeSourceStored {
+            id: id.clone(),
+            name,
+            description: req.description.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            kind: req.kind,
+            endpoint: req.endpoint.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            collection_or_index: req
+                .collection_or_index
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            embedding_model: req
+                .embedding_model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            mcp_server_id: req
+                .mcp_server_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            api_key_enc,
+            config: req.config.unwrap_or_else(|| json!({})),
+            enabled: req.enabled,
+            created_at: existing.map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        let raw = serde_json::to_string(&stored)
+            .map_err(|e| BurlError::Store(format!("serialize knowledge source failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_KNOWLEDGE_SOURCES, &id, &raw)
+            .await?;
+        Ok(stored.to_public())
+    }
+
+    pub async fn delete_knowledge_source(&self, id: &str) -> Result<bool> {
+        self.store.delete_setting(NS_KNOWLEDGE_SOURCES, id).await
+    }
+
+    pub async fn test_knowledge_source(&self, id: &str) -> Result<IntegrationTestResult> {
+        let raw = self
+            .store
+            .get_setting(NS_KNOWLEDGE_SOURCES, id)
+            .await?
+            .ok_or_else(|| BurlError::InvalidRequest(format!("Knowledge source '{id}' not found")))?;
+        let rec: KnowledgeSourceStored = serde_json::from_str(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt knowledge source record: {e}")))?;
+
+        let started = Instant::now();
+        match rec.kind {
+            KnowledgeSourceKind::DocsMcp => {
+                if let Some(mcp_id) = rec.mcp_server_id.as_deref() {
+                    return self.test_mcp_server(mcp_id).await;
+                }
+                Ok(IntegrationTestResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: "No linked MCP server configured".to_string(),
+                })
+            }
+            KnowledgeSourceKind::LocalDocs => {
+                let p = rec.endpoint.as_deref().unwrap_or("");
+                let exists = !p.is_empty() && Path::new(p).exists();
+                Ok(IntegrationTestResult {
+                    ok: exists,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: if exists {
+                        format!("Local docs path '{}' is accessible", p)
+                    } else {
+                        format!("Local docs path '{}' does not exist", p)
+                    },
+                })
+            }
+            KnowledgeSourceKind::PgVector => {
+                let dsn = rec.endpoint.as_deref().unwrap_or("");
+                let valid = dsn.starts_with("postgres://") || dsn.starts_with("postgresql://");
+                Ok(IntegrationTestResult {
+                    ok: valid,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: if valid {
+                        format!(
+                            "pgvector DSN configured (collection/table: {})",
+                            rec.collection_or_index.as_deref().unwrap_or("default")
+                        )
+                    } else {
+                        "Expected a postgres:// or postgresql:// connection URL".to_string()
+                    },
+                })
+            }
+            KnowledgeSourceKind::Qdrant | KnowledgeSourceKind::Weaviate | KnowledgeSourceKind::HttpSearch => {
+                let base = rec.endpoint.as_deref().unwrap_or("").trim_end_matches('/');
+                if !base.starts_with("http://") && !base.starts_with("https://") {
+                    return Ok(IntegrationTestResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "Endpoint must start with http:// or https://".to_string(),
+                    });
+                }
+                let probe_url = match rec.kind {
+                    KnowledgeSourceKind::Qdrant => format!("{base}/collections"),
+                    KnowledgeSourceKind::Weaviate => format!("{base}/v1/.well-known/ready"),
+                    _ => base.to_string(),
+                };
+                let mut req = self.http.get(&probe_url);
+                if let Some(enc) = rec.api_key_enc.as_deref() {
+                    if let Ok(key) = self.decrypt_secret(enc) {
+                        match rec.kind {
+                            KnowledgeSourceKind::Qdrant => req = req.header("api-key", key),
+                            _ => req = req.header("Authorization", format!("Bearer {key}")),
+                        }
+                    }
+                }
+                match req.timeout(Duration::from_secs(8)).send().await {
+                    Ok(resp) => Ok(IntegrationTestResult {
+                        ok: resp.status().is_success(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("Probe {} returned HTTP {}", probe_url, resp.status().as_u16()),
+                    }),
+                    Err(e) => Ok(IntegrationTestResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: format!("Probe {} failed: {e}", probe_url),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Resolves configured MCP servers and Knowledge Sources referenced by a pipeline/step into
+    /// runtime environment variables (`BURL_MCP_SERVERS_JSON`, `BURL_KNOWLEDGE_SOURCES_JSON`, plus
+    /// per-source endpoint/collection/secret env vars) with all decrypted secrets registered in
+    /// `SecretRedactor`.
+    pub async fn resolve_pipeline_integrations_env(
+        &self,
+        mcp_refs: &[String],
+        knowledge_refs: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut env = std::collections::HashMap::new();
+        let all_mcp: Vec<McpServerStored> = self
+            .store
+            .list_settings(NS_MCP_SERVERS)
+            .await?
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<McpServerStored>(&raw).ok())
+            .filter(|m| m.enabled)
+            .collect();
+        let all_ks: Vec<KnowledgeSourceStored> = self
+            .store
+            .list_settings(NS_KNOWLEDGE_SOURCES)
+            .await?
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<KnowledgeSourceStored>(&raw).ok())
+            .filter(|k| k.enabled)
+            .collect();
+
+        let matches_ref = |refs: &[String], id: &str, name: &str| -> bool {
+            refs.iter().any(|r| {
+                let rt = r.trim();
+                rt == "*" || rt.eq_ignore_ascii_case(id) || rt.eq_ignore_ascii_case(name)
+            })
+        };
+
+        let mut selected_ks_json = Vec::new();
+        let mut linked_mcp_ids = std::collections::HashSet::new();
+        for ks in &all_ks {
+            if !knowledge_refs.is_empty() && !matches_ref(knowledge_refs, &ks.id, &ks.name) {
+                continue;
+            }
+            if knowledge_refs.is_empty() {
+                continue;
+            }
+            if let Some(mid) = &ks.mcp_server_id {
+                linked_mcp_ids.insert(mid.clone());
+            }
+            let env_prefix = format!(
+                "BURL_KS_{}",
+                slugify_id(&ks.name).replace('-', "_").to_ascii_uppercase()
+            );
+            if let Some(ep) = &ks.endpoint {
+                env.insert(format!("{env_prefix}_ENDPOINT"), ep.clone());
+            }
+            if let Some(col) = &ks.collection_or_index {
+                env.insert(format!("{env_prefix}_COLLECTION"), col.clone());
+            }
+            if let Some(emb) = &ks.embedding_model {
+                env.insert(format!("{env_prefix}_EMBEDDING_MODEL"), emb.clone());
+            }
+            if let Some(enc) = ks.api_key_enc.as_deref() {
+                if let Ok(plain) = self.decrypt_secret(enc) {
+                    env.insert(format!("{env_prefix}_API_KEY"), plain);
+                }
+            }
+            selected_ks_json.push(json!({
+                "id": ks.id,
+                "name": ks.name,
+                "kind": ks.kind,
+                "endpoint": ks.endpoint,
+                "collection_or_index": ks.collection_or_index,
+                "embedding_model": ks.embedding_model,
+                "mcp_server_id": ks.mcp_server_id,
+                "env_prefix": env_prefix,
+                "config": ks.config,
+            }));
+        }
+
+        let mut selected_mcp_json = Vec::new();
+        for mcp in &all_mcp {
+            let explicit = !mcp_refs.is_empty() && matches_ref(mcp_refs, &mcp.id, &mcp.name);
+            let linked = linked_mcp_ids.contains(&mcp.id);
+            if !explicit && !linked {
+                continue;
+            }
+            let env_prefix = format!(
+                "BURL_MCP_{}",
+                slugify_id(&mcp.name).replace('-', "_").to_ascii_uppercase()
+            );
+            if let Some(url) = &mcp.url {
+                env.insert(format!("{env_prefix}_URL"), url.clone());
+            }
+            if let Some(enc) = mcp.auth_header_enc.as_deref() {
+                if let Ok(plain) = self.decrypt_secret(enc) {
+                    env.insert(format!("{env_prefix}_AUTH_HEADER"), plain);
+                }
+            }
+            for (k, v) in &mcp.env {
+                env.insert(k.clone(), v.clone());
+            }
+            for (k, enc) in &mcp.secret_env_enc {
+                if let Ok(plain) = self.decrypt_secret(enc) {
+                    env.insert(k.clone(), plain);
+                }
+            }
+            selected_mcp_json.push(json!({
+                "id": mcp.id,
+                "name": mcp.name,
+                "transport": mcp.transport,
+                "command": mcp.command,
+                "args": mcp.args,
+                "url": mcp.url,
+                "env_prefix": env_prefix,
+            }));
+        }
+
+        if !selected_mcp_json.is_empty() {
+            env.insert(
+                "BURL_MCP_SERVERS_JSON".to_string(),
+                serde_json::to_string(&selected_mcp_json).unwrap_or_else(|_| "[]".to_string()),
+            );
+        }
+        if !selected_ks_json.is_empty() {
+            env.insert(
+                "BURL_KNOWLEDGE_SOURCES_JSON".to_string(),
+                serde_json::to_string(&selected_ks_json).unwrap_or_else(|_| "[]".to_string()),
+            );
+        }
+        Ok(env)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct McpServerStored {
+    id: String,
+    name: String,
+    description: Option<String>,
+    transport: McpTransport,
+    command: Option<String>,
+    args: Vec<String>,
+    url: Option<String>,
+    env: std::collections::HashMap<String, String>,
+    secret_env_enc: std::collections::HashMap<String, String>,
+    auth_header_enc: Option<String>,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl McpServerStored {
+    fn to_public(&self) -> McpServerPublic {
+        let mut secret_env_keys: Vec<String> = self.secret_env_enc.keys().cloned().collect();
+        secret_env_keys.sort();
+        McpServerPublic {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            transport: self.transport,
+            command: self.command.clone(),
+            args: self.args.clone(),
+            url: self.url.clone(),
+            env: self.env.clone(),
+            secret_env_keys,
+            has_auth_header: self.auth_header_enc.is_some(),
+            enabled: self.enabled,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertMcpServerRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub secret_env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub remove_secret_env_keys: Vec<String>,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub clear_auth_header: bool,
+    #[serde(default = "default_policy_enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnowledgeSourceStored {
+    id: String,
+    name: String,
+    description: Option<String>,
+    kind: KnowledgeSourceKind,
+    endpoint: Option<String>,
+    collection_or_index: Option<String>,
+    embedding_model: Option<String>,
+    mcp_server_id: Option<String>,
+    api_key_enc: Option<String>,
+    config: Value,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl KnowledgeSourceStored {
+    fn to_public(&self) -> KnowledgeSourcePublic {
+        KnowledgeSourcePublic {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            kind: self.kind,
+            endpoint: self.endpoint.clone(),
+            collection_or_index: self.collection_or_index.clone(),
+            embedding_model: self.embedding_model.clone(),
+            mcp_server_id: self.mcp_server_id.clone(),
+            has_api_key: self.api_key_enc.is_some(),
+            config: self.config.clone(),
+            enabled: self.enabled,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertKnowledgeSourceRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub kind: KnowledgeSourceKind,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub collection_or_index: Option<String>,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    #[serde(default)]
+    pub mcp_server_id: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub config: Option<Value>,
+    #[serde(default = "default_policy_enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegrationTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

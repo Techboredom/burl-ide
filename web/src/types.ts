@@ -205,6 +205,7 @@ export interface ServerInfo {
   multi_user?: boolean;
   oidc_enabled?: boolean;
   oidc_provider_name?: string | null;
+  artifact_storage_kind?: string;
 }
 
 export interface FileEntry {
@@ -643,4 +644,267 @@ export interface PresenceParticipant {
   role: Role;
   surface: "stream" | "terminal" | string;
   connected_at: string;
+}
+
+// --- Phase 10: Job Pipelines (DAGs), Artifacts, Triggers & MCP / Knowledge ---
+
+export type PipelineStepKind = "job" | "approval";
+
+export type EdgeCondition = "on_success" | "on_failure" | "always";
+
+export interface StepDependency {
+  step: string;
+  condition: EdgeCondition;
+}
+
+export interface StepResources {
+  cpu_request?: string | null;
+  cpu_limit?: string | null;
+  memory_request?: string | null;
+  memory_limit?: string | null;
+}
+
+export interface PipelineStepDef {
+  key: string;
+  name: string;
+  kind: PipelineStepKind;
+  depends_on: StepDependency[];
+  agent: AgentKind;
+  prompt: string;
+  repo_path?: string | null;
+  base_branch?: string | null;
+  model?: string | null;
+  command_override?: string | null;
+  require_approval: boolean;
+  max_turns?: number | null;
+  max_cost_usd?: number | null;
+  max_retries: number;
+  container_image?: string | null;
+  resources?: StepResources | null;
+  env: Record<string, string>;
+  input_artifacts: string[];
+  output_artifacts: string[];
+  mcp_servers: string[];
+  knowledge_sources: string[];
+  approval_message?: string | null;
+}
+
+export interface PipelineDefinition {
+  name: string;
+  description?: string | null;
+  repo_path?: string | null;
+  base_branch?: string | null;
+  visibility: JobVisibility;
+  schedule_cron?: string | null;
+  webhook_enabled: boolean;
+  default_inputs: Record<string, string>;
+  mcp_servers: string[];
+  knowledge_sources: string[];
+  steps: PipelineStepDef[];
+}
+
+export interface Pipeline {
+  id: string;
+  name: string;
+  description?: string | null;
+  repo_path?: string | null;
+  base_branch?: string | null;
+  source_path?: string | null;
+  definition: PipelineDefinition;
+  yaml_source?: string | null;
+  schedule_cron?: string | null;
+  schedule_enabled: boolean;
+  next_run_at?: string | null;
+  webhook_enabled: boolean;
+  webhook_secret_configured: boolean;
+  visibility: JobVisibility;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+  last_run_at?: string | null;
+}
+
+export interface UpsertPipelineRequest {
+  yaml?: string;
+  definition?: PipelineDefinition;
+  schedule_enabled?: boolean;
+  webhook_enabled?: boolean;
+  repo_path?: string;
+  base_branch?: string;
+  visibility?: JobVisibility;
+}
+
+export interface UpsertPipelineResponse {
+  pipeline: Pipeline;
+  webhook_secret?: string | null;
+}
+
+export type PipelineRunStatus =
+  | "pending"
+  | "running"
+  | "waiting_for_approval"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type PipelineStepStatus =
+  | "pending"
+  | "running"
+  | "waiting_for_approval"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export type PipelineTriggerKind = "manual" | "cron" | "webhook" | "repo_sync";
+
+export interface PipelineRun {
+  id: string;
+  pipeline_id: string;
+  pipeline_name: string;
+  status: PipelineRunStatus;
+  trigger_kind: PipelineTriggerKind;
+  trigger_actor?: string | null;
+  trigger_payload?: unknown;
+  inputs: Record<string, string>;
+  visibility: JobVisibility;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error_message?: string | null;
+}
+
+export interface PipelineStepRun {
+  id: string;
+  run_id: string;
+  step_key: string;
+  step_name: string;
+  kind: PipelineStepKind;
+  status: PipelineStepStatus;
+  job_id?: string | null;
+  attempt: number;
+  max_retries: number;
+  outputs: Record<string, unknown>;
+  approval_note?: string | null;
+  approved_by_id?: string | null;
+  approved_by_name?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error_message?: string | null;
+}
+
+export type ArtifactStorageKind = "local" | "pvc" | "s3";
+
+export interface PipelineArtifact {
+  id: string;
+  run_id: string;
+  step_key: string;
+  job_id?: string | null;
+  name: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  storage_kind: ArtifactStorageKind;
+  storage_uri: string;
+  metadata: unknown;
+  created_at: string;
+}
+
+export interface PipelineRunDetail {
+  run: PipelineRun;
+  pipeline?: Pipeline | null;
+  steps: PipelineStepRun[];
+  artifacts: PipelineArtifact[];
+  layers: string[][];
+}
+
+export interface PipelineStarterTemplate {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  yaml: string;
+  definition: PipelineDefinition;
+}
+
+export type McpTransport = "stdio" | "sse" | "streamable_http";
+
+export interface McpServerPublic {
+  id: string;
+  name: string;
+  description?: string | null;
+  transport: McpTransport;
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+  env: Record<string, string>;
+  secret_env_keys: string[];
+  has_auth_header: boolean;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertMcpServerRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+  secret_env?: Record<string, string>;
+  remove_secret_env_keys?: string[];
+  auth_header?: string;
+  clear_auth_header?: boolean;
+  enabled?: boolean;
+}
+
+export type KnowledgeSourceKind =
+  | "pgvector"
+  | "qdrant"
+  | "weaviate"
+  | "docs_mcp"
+  | "http_search"
+  | "local_docs";
+
+export interface KnowledgeSourcePublic {
+  id: string;
+  name: string;
+  description?: string | null;
+  kind: KnowledgeSourceKind;
+  endpoint?: string | null;
+  collection_or_index?: string | null;
+  embedding_model?: string | null;
+  mcp_server_id?: string | null;
+  has_api_key: boolean;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertKnowledgeSourceRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  kind: KnowledgeSourceKind;
+  endpoint?: string;
+  collection_or_index?: string;
+  embedding_model?: string;
+  mcp_server_id?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
 }

@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -490,6 +490,113 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 6, name = "0006_multi_user_rbac", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&7) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 7 failed: {e}")))?;
+
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS pipelines (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                repo_path TEXT,
+                base_branch TEXT,
+                source_path TEXT,
+                definition_json TEXT NOT NULL,
+                yaml_source TEXT,
+                schedule_cron TEXT,
+                schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                next_run_at TEXT,
+                webhook_enabled INTEGER NOT NULL DEFAULT 0,
+                webhook_secret_enc TEXT,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_run_at TEXT
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                pipeline_id TEXT NOT NULL,
+                pipeline_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                trigger_actor TEXT,
+                trigger_payload_json TEXT,
+                inputs_json TEXT NOT NULL DEFAULT '{}',
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error_message TEXT,
+                FOREIGN KEY (pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_steps (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id TEXT NOT NULL,
+                step_key TEXT NOT NULL,
+                step_name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'job',
+                status TEXT NOT NULL,
+                job_id TEXT,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                outputs_json TEXT NOT NULL DEFAULT '{}',
+                approval_note TEXT,
+                approved_by_id TEXT,
+                approved_by_name TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                error_message TEXT,
+                UNIQUE(run_id, step_key),
+                FOREIGN KEY (run_id) REFERENCES pipeline_runs(id) ON DELETE CASCADE
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_artifacts (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id TEXT NOT NULL,
+                step_key TEXT NOT NULL,
+                job_id TEXT,
+                name TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL,
+                storage_kind TEXT NOT NULL DEFAULT 'local',
+                storage_uri TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES pipeline_runs(id) ON DELETE CASCADE
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_pipelines_schedule ON pipelines(schedule_enabled, next_run_at);",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_created_at ON pipeline_runs(created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_steps_run_id ON pipeline_steps(run_id);",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_artifacts_run_id ON pipeline_artifacts(run_id, step_key);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 7 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 7, "0007_pipelines_artifacts_triggers").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 7 failed: {e}")))?;
+        info!(version = 7, name = "0007_pipelines_artifacts_triggers", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -848,6 +955,102 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
 
         record_pg_migration(&mut tx, 6, "0006_multi_user_rbac").await?;
         info!(version = 6, name = "0006_multi_user_rbac", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&7) {
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS pipelines (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                repo_path TEXT,
+                base_branch TEXT,
+                source_path TEXT,
+                definition_json TEXT NOT NULL,
+                yaml_source TEXT,
+                schedule_cron TEXT,
+                schedule_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                next_run_at TEXT,
+                webhook_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                webhook_secret_enc TEXT,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_run_at TEXT
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                pipeline_id TEXT NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+                pipeline_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                trigger_actor TEXT,
+                trigger_payload_json TEXT,
+                inputs_json TEXT NOT NULL DEFAULT '{}',
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error_message TEXT
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_steps (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+                step_key TEXT NOT NULL,
+                step_name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'job',
+                status TEXT NOT NULL,
+                job_id TEXT,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                outputs_json TEXT NOT NULL DEFAULT '{}',
+                approval_note TEXT,
+                approved_by_id TEXT,
+                approved_by_name TEXT,
+                started_at TEXT,
+                finished_at TEXT,
+                error_message TEXT,
+                UNIQUE(run_id, step_key)
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS pipeline_artifacts (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+                step_key TEXT NOT NULL,
+                job_id TEXT,
+                name TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                size_bytes BIGINT NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL,
+                storage_kind TEXT NOT NULL DEFAULT 'local',
+                storage_uri TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_pipelines_schedule ON pipelines(schedule_enabled, next_run_at)",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_created_at ON pipeline_runs(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_steps_run_id ON pipeline_steps(run_id)",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_artifacts_run_id ON pipeline_artifacts(run_id, step_key)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 7 failed: {e}"))
+            })?;
+        }
+
+        record_pg_migration(&mut tx, 7, "0007_pipelines_artifacts_triggers").await?;
+        info!(version = 7, name = "0007_pipelines_artifacts_triggers", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

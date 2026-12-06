@@ -276,10 +276,56 @@ pub fn build_pod_spec(
     );
     labels.insert(JOB_ID_LABEL.to_string(), handle.job_id.to_string());
 
+    const INTERNAL_K8S_OVERRIDE_ENVS: &[&str] = &[
+        "BURL_K8S_STEP_IMAGE",
+        "BURL_K8S_STEP_CPU_REQUEST",
+        "BURL_K8S_STEP_CPU_LIMIT",
+        "BURL_K8S_STEP_MEMORY_REQUEST",
+        "BURL_K8S_STEP_MEMORY_LIMIT",
+    ];
+    let step_image = launch
+        .env
+        .get("BURL_K8S_STEP_IMAGE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| config.image.clone());
+    let cpu_req = launch
+        .env
+        .get("BURL_K8S_STEP_CPU_REQUEST")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| config.cpu_request.clone());
+    let cpu_lim = launch
+        .env
+        .get("BURL_K8S_STEP_CPU_LIMIT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| config.cpu_limit.clone());
+    let mem_req = launch
+        .env
+        .get("BURL_K8S_STEP_MEMORY_REQUEST")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| config.memory_request.clone());
+    let mem_lim = launch
+        .env
+        .get("BURL_K8S_STEP_MEMORY_LIMIT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| config.memory_limit.clone());
+
     let mut env_vars: Vec<EnvVar> = launch
         .env
         .iter()
-        .filter(|(k, _)| !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str())
+                && !INTERNAL_K8S_OVERRIDE_ENVS.contains(&k.as_str())
+        })
         .map(|(k, v)| EnvVar {
             name: k.clone(),
             value: Some(v.clone()),
@@ -299,15 +345,12 @@ pub fn build_pod_spec(
     });
 
     let mut requests = BTreeMap::new();
-    requests.insert("cpu".to_string(), Quantity(config.cpu_request.clone()));
-    requests.insert(
-        "memory".to_string(),
-        Quantity(config.memory_request.clone()),
-    );
+    requests.insert("cpu".to_string(), Quantity(cpu_req));
+    requests.insert("memory".to_string(), Quantity(mem_req));
 
     let mut limits = BTreeMap::new();
-    limits.insert("cpu".to_string(), Quantity(config.cpu_limit.clone()));
-    limits.insert("memory".to_string(), Quantity(config.memory_limit.clone()));
+    limits.insert("cpu".to_string(), Quantity(cpu_lim));
+    limits.insert("memory".to_string(), Quantity(mem_lim));
 
     let workspace_subpath = config
         .pvc_name
@@ -319,6 +362,22 @@ pub fn build_pod_spec(
         sub_path: workspace_subpath,
         ..Default::default()
     };
+    let mut agent_volume_mounts = vec![volume_mount.clone()];
+    if config.pvc_name.is_some() {
+        if let Some(run_id) = launch
+            .env
+            .get("BURL_PIPELINE_RUN_ID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        {
+            agent_volume_mounts.push(VolumeMount {
+                name: "workspace".to_string(),
+                mount_path: "/burl-artifacts".to_string(),
+                sub_path: Some(format!("artifacts/{run_id}")),
+                ..Default::default()
+            });
+        }
+    }
 
     let workspace_volume = match &config.pvc_name {
         Some(pvc) => Volume {
@@ -398,7 +457,7 @@ pub fn build_pod_spec(
 
     let agent_container = Container {
         name: "agent".to_string(),
-        image: Some(config.image.clone()),
+        image: Some(step_image),
         image_pull_policy: Some(config.image_pull_policy.clone()),
         command: Some(vec![launch.program.clone()]),
         args: if launch.args.is_empty() {
@@ -415,7 +474,7 @@ pub fn build_pod_spec(
             limits: Some(limits),
             ..Default::default()
         }),
-        volume_mounts: Some(vec![volume_mount]),
+        volume_mounts: Some(agent_volume_mounts),
         ..Default::default()
     };
 
@@ -1226,5 +1285,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(parse_exec_status_exit_code(Some(&err)), 128);
+    }
+
+    #[test]
+    fn builds_pod_spec_with_pipeline_step_image_resources_and_artifacts_mount() {
+        let mut config = K8sRunnerConfig::default();
+        config.pvc_name = Some("burl-shared-rwx".to_string());
+        let job_id = Uuid::new_v4();
+        let handle = WorkspaceHandle {
+            job_id,
+            path: PathBuf::from("/workspace"),
+            repo_root: None,
+            base_branch: None,
+            branch: None,
+            is_worktree: false,
+            note: None,
+        };
+        let mut env = std::collections::HashMap::new();
+        env.insert("BURL_K8S_STEP_IMAGE".to_string(), "python:3.12-slim".to_string());
+        env.insert("BURL_K8S_STEP_CPU_REQUEST".to_string(), "500m".to_string());
+        env.insert("BURL_K8S_STEP_CPU_LIMIT".to_string(), "4".to_string());
+        env.insert("BURL_K8S_STEP_MEMORY_REQUEST".to_string(), "1Gi".to_string());
+        env.insert("BURL_K8S_STEP_MEMORY_LIMIT".to_string(), "8Gi".to_string());
+        env.insert("BURL_PIPELINE_RUN_ID".to_string(), "run-1234".to_string());
+        let launch = LaunchSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo hi".to_string()],
+            env,
+            cwd: PathBuf::from("/workspace"),
+        };
+        let pod = build_pod_spec(&config, &handle, &launch);
+        let container = &pod.spec.unwrap().containers[0];
+        assert_eq!(container.image.as_deref(), Some("python:3.12-slim"));
+        let res = container.resources.as_ref().unwrap();
+        assert_eq!(res.requests.as_ref().unwrap().get("cpu").unwrap().0, "500m");
+        assert_eq!(res.limits.as_ref().unwrap().get("memory").unwrap().0, "8Gi");
+        let env_names: Vec<&str> = container.env.as_ref().unwrap().iter().map(|e| e.name.as_str()).collect();
+        assert!(!env_names.contains(&"BURL_K8S_STEP_IMAGE"));
+        assert!(env_names.contains(&"BURL_PIPELINE_RUN_ID"));
+        let mounts = container.volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|m| m.mount_path == "/burl-artifacts" && m.sub_path.as_deref() == Some("artifacts/run-1234")));
     }
 }

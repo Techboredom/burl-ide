@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod identity;
 pub mod migrations;
+pub mod pipelines;
 pub mod postgres;
 
 pub use migrations::{AppliedMigration, LATEST_SCHEMA_VERSION};
@@ -13,7 +14,8 @@ use burl_core::{
     AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError, ControlPlaneAuditEvent, EventPayload,
     Job, JobAuditSummary, JobCommandRun, JobEvent, JobFileChange, JobStatus, JobVisibility,
     NewCommandRun, NewControlPlaneAuditEvent, NewFileChange, NoticeLevel, Result, Role,
-    SessionRecord, User, UserJobTemplate,
+    Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus, PipelineStepRun, SessionRecord,
+    User, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -588,6 +590,182 @@ impl JobStore {
         }
     }
 
+
+    // --- Phase 10: Pipelines, Runs, Steps & Artifacts ---
+    pub async fn upsert_pipeline(
+        &self,
+        pipeline: &Pipeline,
+        webhook_secret_enc: Option<Option<&str>>,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_upsert_pipeline(&s.pool, pipeline, webhook_secret_enc).await,
+            Self::Postgres(p) => pipelines::pg_upsert_pipeline(p.pool(), pipeline, webhook_secret_enc).await,
+        }
+    }
+
+    pub async fn get_pipeline(&self, id: Uuid) -> Result<Option<(Pipeline, Option<String>)>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_get_pipeline(&s.pool, id).await,
+            Self::Postgres(p) => pipelines::pg_get_pipeline(p.pool(), id).await,
+        }
+    }
+
+    pub async fn find_pipeline_by_source(
+        &self,
+        repo_path: &str,
+        source_path: &str,
+    ) -> Result<Option<Pipeline>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_find_pipeline_by_source(&s.pool, repo_path, source_path).await,
+            Self::Postgres(p) => pipelines::pg_find_pipeline_by_source(p.pool(), repo_path, source_path).await,
+        }
+    }
+
+    pub async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_list_pipelines(&s.pool).await,
+            Self::Postgres(p) => pipelines::pg_list_pipelines(p.pool()).await,
+        }
+    }
+
+    pub async fn list_due_scheduled_pipelines(&self, now: DateTime<Utc>) -> Result<Vec<Pipeline>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_list_due_scheduled_pipelines(&s.pool, now).await,
+            Self::Postgres(p) => pipelines::pg_list_due_scheduled_pipelines(p.pool(), now).await,
+        }
+    }
+
+    pub async fn update_pipeline_schedule_run(
+        &self,
+        id: Uuid,
+        last_run_at: DateTime<Utc>,
+        next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => {
+                pipelines::sqlite_update_pipeline_schedule_run(&s.pool, id, last_run_at, next_run_at).await
+            }
+            Self::Postgres(p) => {
+                pipelines::pg_update_pipeline_schedule_run(p.pool(), id, last_run_at, next_run_at).await
+            }
+        }
+    }
+
+    pub async fn delete_pipeline(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_delete_pipeline(&s.pool, id).await,
+            Self::Postgres(p) => pipelines::pg_delete_pipeline(p.pool(), id).await,
+        }
+    }
+
+    pub async fn create_pipeline_run(
+        &self,
+        run: &PipelineRun,
+        steps: &[PipelineStepRun],
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_create_pipeline_run(&s.pool, run, steps).await,
+            Self::Postgres(p) => pipelines::pg_create_pipeline_run(p.pool(), run, steps).await,
+        }
+    }
+
+    pub async fn get_pipeline_run(&self, run_id: Uuid) -> Result<Option<PipelineRun>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_get_pipeline_run(&s.pool, run_id).await,
+            Self::Postgres(p) => pipelines::pg_get_pipeline_run(p.pool(), run_id).await,
+        }
+    }
+
+    pub async fn list_pipeline_runs(
+        &self,
+        pipeline_id: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<PipelineRun>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_list_pipeline_runs(&s.pool, pipeline_id, limit).await,
+            Self::Postgres(p) => pipelines::pg_list_pipeline_runs(p.pool(), pipeline_id, limit).await,
+        }
+    }
+
+    pub async fn update_pipeline_run_status(
+        &self,
+        run_id: Uuid,
+        status: PipelineRunStatus,
+        started_at: Option<DateTime<Utc>>,
+        finished_at: Option<DateTime<Utc>>,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => {
+                pipelines::sqlite_update_pipeline_run_status(
+                    &s.pool,
+                    run_id,
+                    status,
+                    started_at,
+                    finished_at,
+                    error_message,
+                )
+                .await
+            }
+            Self::Postgres(p) => {
+                pipelines::pg_update_pipeline_run_status(
+                    p.pool(),
+                    run_id,
+                    status,
+                    started_at,
+                    finished_at,
+                    error_message,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn mark_interrupted_pipeline_runs(&self, message: &str) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_mark_interrupted_pipeline_runs(&s.pool, message).await,
+            Self::Postgres(p) => pipelines::pg_mark_interrupted_pipeline_runs(p.pool(), message).await,
+        }
+    }
+
+    pub async fn list_pipeline_steps(&self, run_id: Uuid) -> Result<Vec<PipelineStepRun>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_list_pipeline_steps(&s.pool, run_id).await,
+            Self::Postgres(p) => pipelines::pg_list_pipeline_steps(p.pool(), run_id).await,
+        }
+    }
+
+    pub async fn update_pipeline_step(&self, step: &PipelineStepRun) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_update_pipeline_step(&s.pool, step).await,
+            Self::Postgres(p) => pipelines::pg_update_pipeline_step(p.pool(), step).await,
+        }
+    }
+
+    pub async fn create_pipeline_artifact(&self, artifact: &PipelineArtifact) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_create_pipeline_artifact(&s.pool, artifact).await,
+            Self::Postgres(p) => pipelines::pg_create_pipeline_artifact(p.pool(), artifact).await,
+        }
+    }
+
+    pub async fn list_pipeline_artifacts(
+        &self,
+        run_id: Uuid,
+        step_key: Option<&str>,
+    ) -> Result<Vec<PipelineArtifact>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_list_pipeline_artifacts(&s.pool, run_id, step_key).await,
+            Self::Postgres(p) => pipelines::pg_list_pipeline_artifacts(p.pool(), run_id, step_key).await,
+        }
+    }
+
+    pub async fn get_pipeline_artifact(&self, artifact_id: Uuid) -> Result<Option<PipelineArtifact>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_get_pipeline_artifact(&s.pool, artifact_id).await,
+            Self::Postgres(p) => pipelines::pg_get_pipeline_artifact(p.pool(), artifact_id).await,
+        }
+    }
 
     pub async fn mark_interrupted_jobs_with_options(
         &self,
@@ -1838,6 +2016,142 @@ mod tests {
         assert_eq!(tpls[0].visibility, JobVisibility::Private);
         assert!(store.delete_user_template(alice.id, "tpl-1").await.unwrap());
         assert!(store.list_user_templates(alice.id).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+
+    #[tokio::test]
+    async fn sqlite_pipelines_runs_steps_and_artifacts_work() {
+        use burl_core::{
+            ArtifactStorageKind, PipelineDefinition, PipelineStepKind, PipelineStepStatus,
+            PipelineTriggerKind,
+        };
+        let path = std::env::temp_dir().join(format!("burl-pipelines-{}.db", Uuid::new_v4()));
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
+        let now = Utc::now();
+
+        let def = PipelineDefinition::from_yaml(
+            r#"
+name: RAG Test
+steps:
+  - key: ingest
+    agent: custom-shell
+    prompt: echo ingest
+  - key: eval
+    agent: custom-shell
+    depends_on: [ingest]
+    prompt: echo eval
+"#,
+        )
+        .unwrap();
+
+        let pipeline = Pipeline {
+            id: Uuid::new_v4(),
+            name: def.name.clone(),
+            description: Some("Test RAG".into()),
+            repo_path: Some("/tmp/repo".into()),
+            base_branch: Some("main".into()),
+            source_path: Some(".burl/pipelines/rag.yaml".into()),
+            definition: def,
+            yaml_source: None,
+            schedule_cron: Some("0 * * * *".into()),
+            schedule_enabled: true,
+            next_run_at: Some(now - chrono::Duration::minutes(1)),
+            webhook_enabled: true,
+            webhook_secret_configured: true,
+            visibility: JobVisibility::Shared,
+            created_by: None,
+            created_by_name: Some("Tester".into()),
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+        };
+        store
+            .upsert_pipeline(&pipeline, Some(Some("enc-secret")))
+            .await
+            .unwrap();
+
+        let (loaded, sec) = store.get_pipeline(pipeline.id).await.unwrap().unwrap();
+        assert_eq!(loaded.name, "RAG Test");
+        assert!(loaded.webhook_secret_configured);
+        assert_eq!(sec.as_deref(), Some("enc-secret"));
+
+        let due = store.list_due_scheduled_pipelines(now).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, pipeline.id);
+
+        let run_id = Uuid::new_v4();
+        let run = PipelineRun {
+            id: run_id,
+            pipeline_id: pipeline.id,
+            pipeline_name: pipeline.name.clone(),
+            status: PipelineRunStatus::Running,
+            trigger_kind: PipelineTriggerKind::Manual,
+            trigger_actor: Some("Tester".into()),
+            trigger_payload: Some(serde_json::json!({"ref": "refs/heads/main"})),
+            inputs: std::collections::HashMap::from([("k".into(), "v".into())]),
+            visibility: JobVisibility::Shared,
+            created_by: None,
+            created_by_name: Some("Tester".into()),
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            error_message: None,
+        };
+        let mut step = PipelineStepRun {
+            id: Uuid::new_v4(),
+            run_id,
+            step_key: "ingest".into(),
+            step_name: "ingest".into(),
+            kind: PipelineStepKind::Job,
+            status: PipelineStepStatus::Pending,
+            job_id: None,
+            attempt: 0,
+            max_retries: 1,
+            outputs: serde_json::json!({}),
+            approval_note: None,
+            approved_by_id: None,
+            approved_by_name: None,
+            started_at: None,
+            finished_at: None,
+            error_message: None,
+        };
+        store
+            .create_pipeline_run(&run, std::slice::from_ref(&step))
+            .await
+            .unwrap();
+
+        step.status = PipelineStepStatus::Succeeded;
+        step.attempt = 1;
+        step.outputs = serde_json::json!({"docs": 12});
+        store.update_pipeline_step(&step).await.unwrap();
+        let steps = store.list_pipeline_steps(run_id).await.unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].outputs["docs"], 12);
+
+        let art = PipelineArtifact {
+            id: Uuid::new_v4(),
+            run_id,
+            step_key: "ingest".into(),
+            job_id: None,
+            name: "eval.json".into(),
+            content_type: "application/json".into(),
+            size_bytes: 14,
+            sha256: "abc123".into(),
+            storage_kind: ArtifactStorageKind::Local,
+            storage_uri: "/tmp/eval.json".into(),
+            metadata: serde_json::json!({}),
+            created_at: now,
+        };
+        store.create_pipeline_artifact(&art).await.unwrap();
+        let arts = store
+            .list_pipeline_artifacts(run_id, Some("ingest"))
+            .await
+            .unwrap();
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].name, "eval.json");
+        assert!(store.delete_pipeline(pipeline.id).await.unwrap());
 
         let _ = std::fs::remove_file(&path);
     }

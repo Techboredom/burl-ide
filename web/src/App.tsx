@@ -11,6 +11,7 @@ import {
   FileDiff,
   FolderGit2,
   GitBranch,
+  GitFork,
   KeyRound,
   Lock,
   LogIn,
@@ -48,6 +49,7 @@ import {
 import { GitDiffPane } from "./components/GitDiffPane";
 import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
+import { PipelinesPane } from "./components/PipelinesPane";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
 import { roleBadgeClass } from "./components/TeamAndAuditTab";
 import { StatusBadge } from "./components/StatusBadge";
@@ -185,6 +187,10 @@ export function App() {
 
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
+  const [workspaceMode, setWorkspaceMode] = useState<"jobs" | "pipelines">(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("view") === "pipelines" ? "pipelines" : "jobs";
+  });
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("job");
@@ -801,6 +807,24 @@ export function App() {
         run: () => setSplitRatio(0.5),
       },
       {
+        id: "view-pipelines",
+        category: "View",
+        label: "Switch to Job Pipelines (DAGs)",
+        run: () => setWorkspaceMode("pipelines"),
+      },
+      {
+        id: "view-jobs",
+        category: "View",
+        label: "Switch to Jobs Workspace",
+        run: () => setWorkspaceMode("jobs"),
+      },
+      {
+        id: "open-mcp-settings",
+        category: "Settings",
+        label: "Configure MCP Servers & Knowledge Sources (RAG)",
+        run: () => openSettingsTab("mcp-knowledge"),
+      },
+      {
         id: "open-settings",
         category: "Settings",
         label: "Open Settings, Notifications & Templates",
@@ -1071,9 +1095,35 @@ export function App() {
 
           <div className="flex items-center gap-3">
             <BurlLockup height={28} />
+            <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("jobs")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "jobs"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>Jobs</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("pipelines")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "pipelines"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                <span>Pipelines</span>
+              </button>
+            </div>
             {serverInfo && (
               <span
-                className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 md:inline"
+                className="hidden rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 xl:inline"
                 title={`Max concurrent jobs: ${serverInfo.max_concurrent_jobs === 0 ? "unlimited" : serverInfo.max_concurrent_jobs}`}
               >
                 {serverInfo.runner} · {serverInfo.store} · v{serverInfo.version}
@@ -1232,6 +1282,17 @@ export function App() {
       </header>
 
       {/* Main Split Workspace */}
+      {workspaceMode === "pipelines" ? (
+        <PipelinesPane
+          me={me}
+          serverInfo={serverInfo}
+          onOpenJob={(jobId) => {
+            setSelectedJobId(jobId);
+            setWorkspaceMode("jobs");
+          }}
+          onOpenMcpSettings={() => openSettingsTab("mcp-knowledge")}
+        />
+      ) : (
       <div className="relative flex min-h-0 flex-1">
         {/* Sidebar (Jobs List) */}
         <aside
@@ -1774,6 +1835,7 @@ export function App() {
           )}
         </main>
       </div>
+      )}
 
       {/* Quick File Finder (Cmd+P) & Command Palette (Cmd+K) */}
       <CommandPalette

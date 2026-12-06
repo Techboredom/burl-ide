@@ -207,6 +207,10 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
         migrations::list_postgres_migrations(&self.pool).await
     }

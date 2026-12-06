@@ -277,19 +277,19 @@ pub trait JobRunner: Send + Sync {
   - Automatic OIDC Discovery (`/.well-known/openid-configuration`) + JWKS RS256/RS384/RS512/ES256/ES384 signature verification via `ring`, Just-In-Time (JIT) user provisioning on first login, and configurable OIDC `groups` / `roles` claim mapping onto Burl RBAC roles (`--oidc-group-claim`, `--oidc-admin-group`, `--oidc-operator-group`, `--oidc-developer-group`, `--oidc-approver-group`, `--oidc-viewer-group`, `--oidc-default-role`).
   - Built-in Web UI login gate ("Sign in with SSO" + cookie-backed token login), top-bar User Profile menu with Sign Out, self-service **API Tokens** PAT management tab, and Admin **Team & Audit** drawer tab while preserving zero-config loopback mode and `--trusted-auth-header` compatibility.
 
-### Phase 10 — Job Pipelines (DAGs), Artifacts & RAG / Knowledge Workflows
+### Phase 10 — Job Pipelines (DAGs), Artifacts & RAG / Knowledge Workflows (Completed)
 
 *Goal: Compose individual agent and container jobs into repeatable, triggerable multi-stage pipelines (coding workflows, document ingestion, RAG indexing & evals) while keeping Burl focused as a clean orchestrator.*
 
-- **10A — Multi-Stage Job Pipelines (DAG Engine):**
-  - Add `pipelines`, `pipeline_runs`, and `pipeline_steps` tables in `burl-store` composing existing `jobs` with `depends_on`, parallel fan-out/fan-in, conditional edges (`on_success` / `on_failure`), per-stage retries, per-step container image / resource overrides, and standalone **Approval Gate** stages between jobs.
-  - Support declarative repo-checked definitions (`.burl/pipelines/*.yaml`) alongside UI/API creation, plus a live **DAG Graph View** in the Web UI where clicking any stage opens its timeline, diff, artifacts, or terminal.
-- **10B — Artifacts, Shared Volumes & Triggers:**
-  - Add typed **step outputs & artifacts** (structured JSON outputs + files stored in `<data-dir>/artifacts`, RWX PVCs, or S3-compatible object storage) automatically passed/mounted to downstream stages (e.g. parsed documents → chunk/embed step → eval report).
-  - Add **cron schedules** (e.g. nightly doc re-indexing or codebase audits) and signed **inbound webhook triggers** (GitHub PR/issue events, new document drops, CI callbacks).
-- **10C — RAG / Knowledge Integration & MCP Wiring:**
-  - Add first-class **MCP server & Knowledge Source** configuration so pipelines and agents can attach external retrieval/vector backends (`pgvector`, Qdrant, Weaviate, docs MCP servers) without bloating `burl-server` with an embedded vector database.
-  - Ship reusable starter pipeline templates for **Document Ingestion → Chunk/Embed → Retrieval Eval**, **Issue-to-PR (Plan → Code → Test → Approve → PR)**, and **Scheduled Repo Maintenance**.
+- **10A — Multi-Stage Job Pipelines (DAG Engine) (Completed):**
+  - Added migration v7 (`pipelines`, `pipeline_runs`, `pipeline_steps`, `pipeline_artifacts`) in `burl-store` (SQLite & PostgreSQL), core YAML/JSON DAG domain & cycle-checked Kahn's topological layering (`burl-core::pipeline`), `PipelineManager` parallel fan-out/fan-in coordinator with conditional edges (`on_success` / `on_failure` / `always`), per-stage retries, per-step Kubernetes container image & CPU/memory resource overrides (`burl-runner-k8s`), and standalone **Approval Gate** stages (`POST /api/v1/pipeline-runs/{run_id}/steps/{step_key}/approve`).
+  - Added declarative repo-checked YAML import (`.burl/pipelines/*.yaml` via `POST /api/v1/pipelines/import`), prompt template interpolation (`{{inputs.*}}`, `{{steps.*.outputs.*}}`, `{{run_id}}`, `{{trigger.payload}}`), and a top-level **Jobs | Pipelines** Web UI workspace (`PipelinesPane`) featuring a live interactive **DAG Graph View** with SVG Bezier dependency edges, inline Approval Gate controls, Step Inspector, and one-click jump to any stage's Job Timeline / Diff / Code / Terminal.
+- **10B — Artifacts, Shared Volumes & Triggers (Completed):**
+  - Implemented `ArtifactStore` (`crates/burl-server/src/artifacts.rs`) supporting local disk (`<data-dir>/artifacts`), Kubernetes RWX PVC subPath mounting (`/burl-artifacts` -> `artifacts/<run_id>`), and S3-compatible object storage with native AWS SigV4 signing (`--artifacts-dir`, `--s3-bucket`, `--s3-endpoint`, `--s3-region`, `--s3-prefix`, `--s3-access-key`, `--s3-secret-key`), automatically staging upstream artifacts (`$BURL_INPUT_ARTIFACTS_DIR`) and harvesting secret-redacted structured JSON outputs (`$BURL_STEP_OUTPUT_FILE`) and file artifacts (`$BURL_ARTIFACT_DIR`, `output_artifacts`) with authenticated download (`GET /api/v1/artifacts/{id}/download`).
+  - Added zero-dependency 5-field UTC **cron scheduler** (`CronSchedule` + background 30s tick loop) and constant-time HMAC-SHA256 signed **inbound webhook triggers** (`POST /api/v1/webhooks/pipelines/{id}` verifying `X-Hub-Signature-256` / `X-Burl-Signature-256` + one-time secret reveal & rotation).
+- **10C — RAG / Knowledge Integration & MCP Wiring (Completed):**
+  - Added encrypted-at-rest **MCP Server** (`stdio`, `sse`, `streamable_http`) and **Knowledge Source** (`pgvector`, `qdrant`, `weaviate`, `docs_mcp`, `http_search`, `local_docs`) management, live connection health tests, automatic runtime env wiring (`BURL_MCP_SERVERS_JSON`, `BURL_KNOWLEDGE_SOURCES_JSON`, per-source env vars), and a dedicated **Settings → MCP & RAG** UI tab (`KnowledgeAndMcpTab`).
+  - Shipped 3 built-in starter pipeline templates (`GET /api/v1/pipelines/templates`): **RAG: Document Ingestion → Chunk & Embed → Retrieval Eval**, **Issue-to-PR (Plan → Code → Test → Approve → PR)**, and **Scheduled Repo Maintenance**.
 
 ### Phase 11 — First-Class Native Burl Agent & Containerized K8s Worker
 

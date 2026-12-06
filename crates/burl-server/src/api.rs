@@ -8,12 +8,16 @@ use crate::auth::{
 use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
 use crate::oidc::OidcService;
+use crate::pipelines::{
+    ApprovePipelineStepRequest, PipelineManager, TriggerPipelineRunRequest, UpsertPipelineRequest,
+};
 use crate::pty::{PtyManager, PtySession};
 use crate::ratelimit::IpRateLimiter;
 use crate::repos::{self, CloneRepoRequest};
 use crate::settings::{
     SettingsService, UpsertGitCredentialRequest, UpsertModelProviderRequest,
-    UpsertPolicyRuleRequest, UpsertRuntimeConfigRequest, WriteCliConfigRequest,
+    UpsertKnowledgeSourceRequest, UpsertMcpServerRequest, UpsertPolicyRuleRequest,
+    UpsertRuntimeConfigRequest, WriteCliConfigRequest,
 };
 use crate::workspace::{
     self, GitAuthor, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
@@ -21,6 +25,7 @@ use crate::workspace::{
 };
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -31,7 +36,7 @@ use burl_core::{
     constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
     AuthMethod, BurlError, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
     NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, Role, SessionRecord,
-    SteerJobRequest, User, UserJobTemplate,
+    starter_pipeline_templates, PipelineTriggerKind, SteerJobRequest, User, UserJobTemplate,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -67,6 +72,7 @@ pub struct AppState {
     pub public_url: Option<String>,
     pub session_ttl_secs: i64,
     pub default_user_role: Role,
+    pub pipelines: Arc<PipelineManager>,
 }
 
 impl AppState {
@@ -98,6 +104,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/oidc/callback", get(oidc_callback))
         .route("/auth/token-login", post(token_login))
         .route("/auth/logout", post(logout))
+        .route("/webhooks/pipelines/{id}", post(trigger_pipeline_webhook))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -185,6 +192,54 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/policies", get(list_policies).post(upsert_policy))
         .route("/settings/policies/reset", post(reset_policies))
         .route("/settings/policies/{id}", delete(delete_policy))
+        .route(
+            "/settings/mcp-servers",
+            get(list_mcp_servers).post(upsert_mcp_server),
+        )
+        .route("/settings/mcp-servers/{id}", delete(delete_mcp_server))
+        .route("/settings/mcp-servers/{id}/test", post(test_mcp_server))
+        .route(
+            "/settings/knowledge-sources",
+            get(list_knowledge_sources).post(upsert_knowledge_source),
+        )
+        .route(
+            "/settings/knowledge-sources/{id}",
+            delete(delete_knowledge_source),
+        )
+        .route(
+            "/settings/knowledge-sources/{id}/test",
+            post(test_knowledge_source),
+        )
+        .route("/pipelines/templates", get(list_pipeline_templates))
+        .route("/pipelines/import", post(import_repo_pipelines))
+        .route("/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/pipelines/{id}",
+            get(get_pipeline).put(update_pipeline).delete(delete_pipeline),
+        )
+        .route(
+            "/pipelines/{id}/webhook/rotate",
+            post(rotate_pipeline_webhook),
+        )
+        .route(
+            "/pipelines/{id}/runs",
+            get(list_runs_for_pipeline).post(trigger_pipeline_run),
+        )
+        .route("/pipeline-runs", get(list_all_pipeline_runs))
+        .route("/pipeline-runs/{run_id}", get(get_pipeline_run_detail))
+        .route("/pipeline-runs/{run_id}/cancel", post(cancel_pipeline_run))
+        .route(
+            "/pipeline-runs/{run_id}/steps/{step_key}/approve",
+            post(approve_pipeline_step),
+        )
+        .route(
+            "/pipeline-runs/{run_id}/artifacts",
+            get(list_pipeline_run_artifacts),
+        )
+        .route(
+            "/artifacts/{artifact_id}/download",
+            get(download_pipeline_artifact),
+        )
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -1623,6 +1678,7 @@ struct ServerInfoResponse {
     oidc_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc_provider_name: Option<String>,
+    artifact_storage_kind: &'static str,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -1658,6 +1714,7 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
             .oidc
             .as_ref()
             .map(|o| o.config().provider_name.clone()),
+        artifact_storage_kind: state.pipelines.artifacts().storage_kind().as_str(),
     })
 }
 
@@ -3522,6 +3579,644 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 10: Pipelines (DAGs), Artifacts, Triggers & MCP / Knowledge Sources
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ImportPipelinesRequest {
+    #[serde(default)]
+    repo_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListPipelineRunsQuery {
+    #[serde(default)]
+    pipeline_id: Option<Uuid>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_pipeline_templates() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "templates": starter_pipeline_templates(),
+    }))
+}
+
+async fn list_pipelines(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<impl IntoResponse, ApiError> {
+    let all = state.pipelines.list_pipelines().await?;
+    let visible: Vec<_> = all
+        .into_iter()
+        .filter(|p| actor.role.can_view_job(p.visibility, actor.owns_job(p.created_by)))
+        .collect();
+    Ok(Json(serde_json::json!({ "pipelines": visible })))
+}
+
+async fn get_pipeline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pipeline = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view this private pipeline".to_string(),
+        )));
+    }
+    let layers = burl_core::topological_layers(&pipeline.definition).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "pipeline": pipeline,
+        "layers": layers,
+    })))
+}
+
+async fn create_pipeline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<UpsertPipelineRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_create_jobs(&actor)?;
+    let res = state.pipelines.create_pipeline(req, &actor).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.created",
+        Some("pipeline"),
+        Some(&res.pipeline.id.to_string()),
+        format!("Created pipeline '{}'", res.pipeline.name),
+        serde_json::json!({
+            "steps": res.pipeline.definition.steps.len(),
+            "schedule_cron": res.pipeline.schedule_cron,
+            "webhook_enabled": res.pipeline.webhook_enabled,
+        }),
+        None,
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+async fn update_pipeline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpsertPipelineRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let existing = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_write_job(actor.owns_job(existing.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to edit this pipeline".to_string(),
+        )));
+    }
+    let res = state.pipelines.update_pipeline(id, req).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.updated",
+        Some("pipeline"),
+        Some(&id.to_string()),
+        format!("Updated pipeline '{}'", res.pipeline.name),
+        serde_json::json!({ "steps": res.pipeline.definition.steps.len() }),
+        None,
+    )
+    .await;
+    Ok(Json(res))
+}
+
+async fn delete_pipeline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let existing = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_write_job(actor.owns_job(existing.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to delete this pipeline".to_string(),
+        )));
+    }
+    let deleted = state.pipelines.delete_pipeline(id).await?;
+    if deleted {
+        record_control_audit(
+            state.manager.store(),
+            Some(&actor),
+            "pipeline.deleted",
+            Some("pipeline"),
+            Some(&id.to_string()),
+            format!("Deleted pipeline '{}'", existing.name),
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn import_repo_pipelines(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<ImportPipelinesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_create_jobs(&actor)?;
+    let imported = state
+        .pipelines
+        .import_repo_pipelines(&req.repo_path, &actor)
+        .await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.imported",
+        Some("repo"),
+        Some(&req.repo_path),
+        format!("Imported {} pipeline(s) from .burl/pipelines", imported.len()),
+        serde_json::json!({ "count": imported.len() }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "pipelines": imported })))
+}
+
+async fn rotate_pipeline_webhook(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let existing = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_write_job(actor.owns_job(existing.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to rotate this pipeline's webhook secret".to_string(),
+        )));
+    }
+    let (pipeline, webhook_secret) = state.pipelines.rotate_webhook_secret(id).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.webhook_rotated",
+        Some("pipeline"),
+        Some(&id.to_string()),
+        format!("Rotated inbound webhook secret for '{}'", pipeline.name),
+        serde_json::json!({}),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "pipeline": pipeline,
+        "webhook_secret": webhook_secret,
+    })))
+}
+
+async fn trigger_pipeline_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let sig = headers
+        .get("x-hub-signature-256")
+        .or_else(|| headers.get("x-burl-signature-256"))
+        .and_then(|v| v.to_str().ok());
+    let secret = headers
+        .get("x-burl-webhook-secret")
+        .and_then(|v| v.to_str().ok());
+    let event = headers
+        .get("x-github-event")
+        .or_else(|| headers.get("x-burl-event"))
+        .and_then(|v| v.to_str().ok());
+
+    let detail = state
+        .pipelines
+        .verify_and_trigger_webhook(id, &body, sig, secret, event)
+        .await?;
+    record_control_audit(
+        state.manager.store(),
+        None,
+        "pipeline.webhook_triggered",
+        Some("pipeline_run"),
+        Some(&detail.run.id.to_string()),
+        format!("Webhook triggered pipeline '{}'", detail.run.pipeline_name),
+        serde_json::json!({ "pipeline_id": id, "event": event }),
+        None,
+    )
+    .await;
+    Ok((StatusCode::ACCEPTED, Json(detail)))
+}
+
+async fn list_runs_for_pipeline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pipeline = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view runs for this private pipeline".to_string(),
+        )));
+    }
+    let runs = state.pipelines.list_runs(Some(id), 50).await?;
+    Ok(Json(serde_json::json!({ "runs": runs })))
+}
+
+async fn trigger_pipeline_run(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+    body: Option<Json<TriggerPipelineRunRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_create_jobs(&actor)?;
+    let pipeline = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to run this private pipeline".to_string(),
+        )));
+    }
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let detail = state
+        .pipelines
+        .trigger_run(id, PipelineTriggerKind::Manual, &actor, req.inputs, None)
+        .await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.run_triggered",
+        Some("pipeline_run"),
+        Some(&detail.run.id.to_string()),
+        format!("Triggered pipeline '{}'", pipeline.name),
+        serde_json::json!({ "pipeline_id": id }),
+        None,
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+async fn list_all_pipeline_runs(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Query(q): Query<ListPipelineRunsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let runs = state
+        .pipelines
+        .list_runs(q.pipeline_id, q.limit.unwrap_or(50))
+        .await?;
+    let visible: Vec<_> = runs
+        .into_iter()
+        .filter(|r| actor.role.can_view_job(r.visibility, actor.owns_job(r.created_by)))
+        .collect();
+    Ok(Json(serde_json::json!({ "runs": visible })))
+}
+
+async fn get_pipeline_run_detail(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(run_id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = state
+        .pipelines
+        .get_run_detail(run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view this private pipeline run".to_string(),
+        )));
+    }
+    Ok(Json(detail))
+}
+
+async fn cancel_pipeline_run(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(run_id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = state
+        .pipelines
+        .get_run_detail(run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
+        || !actor
+            .role
+            .can_approve_or_halt_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to cancel this pipeline run".to_string(),
+        )));
+    }
+    let run = state.pipelines.cancel_run(run_id).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "pipeline.run_cancelled",
+        Some("pipeline_run"),
+        Some(&run_id.to_string()),
+        format!("Cancelled pipeline run for '{}'", run.pipeline_name),
+        serde_json::json!({}),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "run": run })))
+}
+
+async fn approve_pipeline_step(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path((run_id, step_key)): Path<(Uuid, String)>,
+    Json(req): Json<ApprovePipelineStepRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = state
+        .pipelines
+        .get_run_detail(run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
+        || !actor
+            .role
+            .can_approve_or_halt_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to resolve approval gates on this pipeline run".to_string(),
+        )));
+    }
+    let approved = req.approved;
+    let step = state
+        .pipelines
+        .resolve_approval(run_id, &step_key, req, &actor)
+        .await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        if approved {
+            "pipeline.step_approved"
+        } else {
+            "pipeline.step_denied"
+        },
+        Some("pipeline_step"),
+        Some(&format!("{run_id}:{step_key}")),
+        format!(
+            "{} approval gate '{}' on pipeline '{}'",
+            if approved { "Approved" } else { "Denied" },
+            step_key,
+            detail.run.pipeline_name
+        ),
+        serde_json::json!({ "run_id": run_id, "step_key": step_key, "approved": approved }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "step": step })))
+}
+
+async fn list_pipeline_run_artifacts(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(run_id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let run = state
+        .manager
+        .store()
+        .get_pipeline_run(run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(run.visibility, actor.owns_job(run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view artifacts for this private pipeline run".to_string(),
+        )));
+    }
+    let artifacts = state
+        .manager
+        .store()
+        .list_pipeline_artifacts(run_id, None)
+        .await?;
+    Ok(Json(serde_json::json!({ "artifacts": artifacts })))
+}
+
+async fn download_pipeline_artifact(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let art = state
+        .manager
+        .store()
+        .get_pipeline_artifact(artifact_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("artifact '{artifact_id}' not found")))?;
+    let run = state
+        .manager
+        .store()
+        .get_pipeline_run(art.run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest("owning pipeline run not found".to_string()))?;
+    if !actor
+        .role
+        .can_view_job(run.visibility, actor.owns_job(run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to download this private artifact".to_string(),
+        )));
+    }
+    let bytes = state.pipelines.artifacts().read_artifact_bytes(&art).await?;
+    let safe_filename: String = art
+        .name
+        .rsplit('/')
+        .next()
+        .unwrap_or("artifact.bin")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let filename = if safe_filename.is_empty() {
+        "artifact.bin".to_string()
+    } else {
+        safe_filename
+    };
+    let content_type = HeaderValue::from_str(&art.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disp = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// --- Phase 10C: MCP Servers & Knowledge Sources ---
+
+async fn list_mcp_servers(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let servers = state.settings.list_mcp_servers().await?;
+    Ok(Json(serde_json::json!({ "servers": servers })))
+}
+
+async fn upsert_mcp_server(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<UpsertMcpServerRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let server = state.settings.upsert_mcp_server(req).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.mcp_server_saved",
+        Some("mcp_server"),
+        Some(&server.id),
+        format!("Saved MCP server '{}'", server.name),
+        serde_json::json!({ "transport": server.transport }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "server": server })))
+}
+
+async fn delete_mcp_server(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let deleted = state.settings.delete_mcp_server(&id).await?;
+    if deleted {
+        record_control_audit(
+            state.manager.store(),
+            Some(&actor),
+            "settings.mcp_server_deleted",
+            Some("mcp_server"),
+            Some(&id),
+            format!("Deleted MCP server '{id}'"),
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn test_mcp_server(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let result = state.settings.test_mcp_server(&id).await?;
+    Ok(Json(result))
+}
+
+async fn list_knowledge_sources(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let sources = state.settings.list_knowledge_sources().await?;
+    Ok(Json(serde_json::json!({ "sources": sources })))
+}
+
+async fn upsert_knowledge_source(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<UpsertKnowledgeSourceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let source = state.settings.upsert_knowledge_source(req).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.knowledge_source_saved",
+        Some("knowledge_source"),
+        Some(&source.id),
+        format!("Saved Knowledge Source '{}'", source.name),
+        serde_json::json!({ "kind": source.kind }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "source": source })))
+}
+
+async fn delete_knowledge_source(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let deleted = state.settings.delete_knowledge_source(&id).await?;
+    if deleted {
+        record_control_audit(
+            state.manager.store(),
+            Some(&actor),
+            "settings.knowledge_source_deleted",
+            Some("knowledge_source"),
+            Some(&id),
+            format!("Deleted Knowledge Source '{id}'"),
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn test_knowledge_source(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let result = state.settings.test_knowledge_source(&id).await?;
+    Ok(Json(result))
 }
 
 #[cfg(test)]

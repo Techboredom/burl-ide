@@ -3,6 +3,7 @@ pub mod error;
 pub mod event;
 pub mod identity;
 pub mod job;
+pub mod pipeline;
 pub mod runner;
 pub mod security;
 
@@ -24,6 +25,14 @@ pub use identity::{
 pub use job::{
     AgentKind, AgentPresetInfo, ApprovalDecisionRequest, CreateJobRequest, Job, JobStatus,
     JobVisibility, ResumeJobRequest, SteerJobRequest,
+};
+pub use pipeline::{
+    render_step_prompt, starter_pipeline_templates, topological_layers,
+    validate_pipeline_definition, ArtifactStorageKind, CronSchedule, EdgeCondition,
+    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpTransport, Pipeline,
+    PipelineArtifact, PipelineDefinition, PipelineRun, PipelineRunDetail, PipelineRunStatus,
+    PipelineStarterTemplate, PipelineStepDef, PipelineStepKind, PipelineStepRun,
+    PipelineStepStatus, PipelineTriggerKind, StepDependency, StepResources,
 };
 pub use runner::{
     ExecOutput, JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RecoveredJobState,

@@ -852,6 +852,15 @@ impl JobManager {
         req: CreateJobRequest,
         actor: &ActorContext,
     ) -> Result<Job> {
+        self.create_and_start_job_with_env(req, actor, HashMap::new()).await
+    }
+
+    pub async fn create_and_start_job_with_env(
+        self: &Arc<Self>,
+        req: CreateJobRequest,
+        actor: &ActorContext,
+        extra_env: HashMap<String, String>,
+    ) -> Result<Job> {
         if req.prompt.trim().is_empty()
             && req
                 .command_override
@@ -1005,7 +1014,7 @@ impl JobManager {
         let mgr = Arc::clone(self);
         let job_clone = created.clone();
         tokio::spawn(async move {
-            mgr.execute_job(job_clone, None, None).await;
+            mgr.execute_job(job_clone, None, None, extra_env).await;
         });
 
         Ok(created)
@@ -1052,7 +1061,7 @@ impl JobManager {
         let mgr = Arc::clone(self);
         let job_clone = updated.clone();
         tokio::spawn(async move {
-            mgr.execute_job(job_clone, Some(checkpoint), req.prompt)
+            mgr.execute_job(job_clone, Some(checkpoint), req.prompt, HashMap::new())
                 .await;
         });
 
@@ -1367,6 +1376,7 @@ impl JobManager {
         job: Job,
         resume_checkpoint: Option<String>,
         followup_prompt: Option<String>,
+        extra_env: HashMap<String, String>,
     ) {
         let job_id = job.id;
         info!(job_id = %job_id, agent = %job.agent, resuming = resume_checkpoint.is_some(), "starting job execution");
@@ -1484,6 +1494,8 @@ impl JobManager {
                     job_id,
                     repo_path: PathBuf::from(&job.repo_path),
                     base_branch: job.base_branch.clone(),
+                    container_image: None,
+                    resources: None,
                 };
 
                 match self.runner.provision(&run_spec).await {
@@ -1544,14 +1556,14 @@ impl JobManager {
 
         match job.agent {
             AgentKind::Acp => {
-                self.execute_acp_job(&job, &handle).await;
+                self.execute_acp_job(&job, &handle, &extra_env).await;
             }
             AgentKind::Native => {
                 self.execute_native_job(&job, &handle, resume_checkpoint, followup_prompt)
                     .await;
             }
             _ => {
-                self.execute_cli_job(&job, &handle).await;
+                self.execute_cli_job(&job, &handle, &extra_env).await;
             }
         }
 
@@ -1564,7 +1576,7 @@ impl JobManager {
         info!(job_id = %job_id, "job execution finished");
     }
 
-    async fn execute_acp_job(self: &Arc<Self>, job: &Job, handle: &WorkspaceHandle) {
+    async fn execute_acp_job(self: &Arc<Self>, job: &Job, handle: &WorkspaceHandle, job_extra_env: &HashMap<String, String>) {
         let job_id = job.id;
         let (control, mut approval_rx, policy) =
             self.register_control(job_id, job.require_approval).await;
@@ -1584,11 +1596,17 @@ impl JobManager {
         let job_clone = job.clone();
         let ws_path = handle.path.clone();
         let runtime_cfg = self.settings.resolve_runtime_config(AgentKind::Acp).await;
+        let job_env_clone = job_extra_env.clone();
         let acp_task = tokio::spawn(async move {
-            let (bin_ov, extra_args, extra_env) = match runtime_cfg {
+            let (bin_ov, extra_args, mut extra_env) = match runtime_cfg {
                 Some(c) => (c.binary_path, c.extra_args, c.env_vars),
                 None => (None, Vec::new(), std::collections::BTreeMap::new()),
             };
+            for (k, v) in job_env_clone {
+                if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                    extra_env.insert(k, v);
+                }
+            }
             burl_agent::acp::run_acp_job_with_config(
                 &job_clone,
                 ws_path,
@@ -1900,7 +1918,7 @@ impl JobManager {
         }
     }
 
-    async fn execute_cli_job(&self, job: &Job, handle: &WorkspaceHandle) {
+    async fn execute_cli_job(&self, job: &Job, handle: &WorkspaceHandle, job_extra_env: &HashMap<String, String>) {
         let job_id = job.id;
         let resolve_locally = self.runner_name != "k8s-pod";
         let runtime_cfg = self.settings.resolve_runtime_config(job.agent).await;
@@ -1953,6 +1971,11 @@ impl JobManager {
                 if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
                     launch_spec.env.insert(k.clone(), v.clone());
                 }
+            }
+        }
+        for (k, v) in job_extra_env {
+            if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                launch_spec.env.insert(k.clone(), v.clone());
             }
         }
 

@@ -1,4 +1,5 @@
 mod api;
+mod artifacts;
 mod assets;
 mod audit;
 mod auth;
@@ -7,6 +8,7 @@ mod manager;
 mod metrics;
 mod notify;
 mod oidc;
+mod pipelines;
 mod pty;
 mod ratelimit;
 mod redact;
@@ -15,6 +17,8 @@ mod settings;
 mod workspace;
 
 use crate::api::AppState;
+use crate::artifacts::{ArtifactStore, S3ArtifactConfig};
+use crate::pipelines::PipelineManager;
 use crate::audit::{AuditService, AuditWebhookConfig};
 use crate::auth::PresenceTracker;
 use crate::manager::{JobManager, JobManagerConfig};
@@ -321,6 +325,35 @@ struct ServeArgs {
     /// Lifetime of browser `HttpOnly` session cookies (e.g. `7d`, `24h`, `12h`)
     #[arg(long, env = "BURL_SESSION_TTL", default_value = "7d")]
     session_ttl: String,
+
+    // --- Phase 10: Pipeline Artifacts Storage (Local / RWX PVC / S3-compatible) ---
+    /// Optional explicit directory for pipeline artifacts (defaults to `<k8s-pvc-mount-path>/artifacts` or `<data-dir>/artifacts`)
+    #[arg(long, env = "BURL_ARTIFACTS_DIR")]
+    artifacts_dir: Option<PathBuf>,
+
+    /// Optional S3-compatible bucket name for durable pipeline artifact storage
+    #[arg(long, env = "BURL_S3_BUCKET")]
+    s3_bucket: Option<String>,
+
+    /// Optional S3-compatible endpoint URL (e.g. MinIO, Cloudflare R2, LocalStack)
+    #[arg(long, env = "BURL_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+
+    /// AWS / S3 region for artifact storage
+    #[arg(long, env = "BURL_S3_REGION", default_value = "us-east-1")]
+    s3_region: String,
+
+    /// Optional S3 key prefix for pipeline artifacts
+    #[arg(long, env = "BURL_S3_PREFIX", default_value = "burl-artifacts")]
+    s3_prefix: String,
+
+    /// S3 access key ID
+    #[arg(long, env = "BURL_S3_ACCESS_KEY")]
+    s3_access_key: Option<String>,
+
+    /// S3 secret access key (auto-redacted)
+    #[arg(long, env = "BURL_S3_SECRET_KEY")]
+    s3_secret_key: Option<String>,
 }
 
 /// Parses human-friendly retention durations such as `30d`, `12h`, `45m`, `3600s`, or plain seconds.
@@ -633,6 +666,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         audit_webhook_url.clone(),
         audit_webhook_secret.clone(),
         oidc_client_secret.clone(),
+        args.s3_secret_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string),
     ]
     .into_iter()
     .flatten()
@@ -695,12 +733,43 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let pty = PtyManager::new();
     let store_backend = store.backend_name();
     let notifications_enabled = notifier.is_enabled();
+    let artifacts_base_dir = args
+        .artifacts_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| k8s_pvc_mount_path.as_ref().map(|p| p.join("artifacts")))
+        .unwrap_or_else(|| args.data_dir.join("artifacts"));
+    let s3_cfg = match (
+        args.s3_bucket.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        args.s3_access_key.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        args.s3_secret_key.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(bucket), Some(access_key), Some(secret_key)) => Some(S3ArtifactConfig {
+            endpoint: args
+                .s3_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string),
+            region: args.s3_region.clone(),
+            bucket: bucket.to_string(),
+            prefix: args.s3_prefix.clone(),
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+        }),
+        _ => None,
+    };
+    let artifact_store = Arc::new(ArtifactStore::new(
+        artifacts_base_dir,
+        k8s_pvc_mount_path.is_some(),
+        s3_cfg,
+    )?);
+
     let manager = JobManager::new(
-        store,
+        store.clone(),
         runner,
         Arc::clone(&pty),
         notifier,
-        redactor,
+        Arc::clone(&redactor),
         JobManagerConfig {
             runner_name,
             local_runner,
@@ -722,6 +791,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     manager.reconcile_on_startup().await?;
     manager.start_cluster_sync();
+
+    let pipelines = PipelineManager::new(
+        store,
+        Arc::clone(&manager),
+        Arc::clone(&settings),
+        Arc::clone(&artifact_store),
+        Arc::clone(&redactor),
+    );
+    pipelines.reconcile_on_startup().await?;
+    pipelines.spawn_cron_scheduler(shutdown_token.clone());
 
     // Background periodic retention & orphaned worktree GC task
     let gc_interval = Duration::from_secs(args.gc_interval_secs.max(10));
@@ -769,6 +848,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         public_url: public_url.clone(),
         session_ttl_secs,
         default_user_role,
+        pipelines,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

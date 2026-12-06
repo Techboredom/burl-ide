@@ -11,6 +11,7 @@ import {
   Loader2,
   Pencil,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -43,9 +44,10 @@ import type {
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
+import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 
-export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "mcp-knowledge" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -761,6 +763,7 @@ export function SettingsDrawer({
               ["team", "Team & Audit", Users, canManageSystem],
               ["providers", "Providers", Cpu, true],
               ["runtimes", "Runtimes", Terminal, true],
+              ["mcp-knowledge", "MCP & RAG", Plug, true],
               ["git-auth", "Git Auth", KeyRound, true],
               ["policies", "Policies", ShieldCheck, true],
             ] as const
@@ -806,6 +809,12 @@ export function SettingsDrawer({
                         {serverInfo.schema_version != null ? ` (v${serverInfo.schema_version})` : ""}
                       </span>
                     </div>
+                    {serverInfo.artifact_storage_kind && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Artifact Storage</span>
+                        <span className="text-zinc-200">{serverInfo.artifact_storage_kind}</span>
+                      </div>
+                    )}
                     {serverInfo.runner === "k8s-pod" && (
                       <div className="flex justify-between">
                         <span className="text-zinc-500">K8s Shared PVC</span>
@@ -2186,6 +2195,11 @@ export function SettingsDrawer({
                 </button>
               </form>
             </>
+          )}
+
+          {/* ================= MCP & RAG TAB ================= */}
+          {activeTab === "mcp-knowledge" && (
+            <KnowledgeAndMcpTab canManageSystem={canManageSystem} />
           )}
         </div>
 
