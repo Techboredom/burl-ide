@@ -230,66 +230,61 @@ impl BurlClient {
             .with_context(|| format!("failed to parse JSON response: {body}"))
     }
 
-    async fn list_jobs(&self) -> Result<Vec<Job>> {
-        let url = format!("{}/api/v1/jobs", self.base_url);
+    async fn request_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T> {
         let resp = self
-            .apply_auth(self.http.get(&url))
+            .apply_auth(req)
             .send()
             .await
             .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
-        let env: JobsEnvelope = Self::parse_response(resp).await?;
+        Self::parse_response(resp).await
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>> {
+        let env: JobsEnvelope = self
+            .request_json(self.http.get(format!("{}/api/v1/jobs", self.base_url)))
+            .await?;
         Ok(env.jobs)
     }
 
     async fn get_job(&self, id: Uuid) -> Result<Job> {
-        let url = format!("{}/api/v1/jobs/{id}", self.base_url);
-        let resp = self
-            .apply_auth(self.http.get(&url))
-            .send()
-            .await
-            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
-        let env: JobEnvelope = Self::parse_response(resp).await?;
+        let env: JobEnvelope = self
+            .request_json(self.http.get(format!("{}/api/v1/jobs/{id}", self.base_url)))
+            .await?;
         Ok(env.job)
     }
 
     async fn create_job(&self, req: &CreateJobRequest) -> Result<Job> {
-        let url = format!("{}/api/v1/jobs", self.base_url);
-        let resp = self
-            .apply_auth(
+        let env: JobEnvelope = self
+            .request_json(
                 self.http
-                    .post(&url)
+                    .post(format!("{}/api/v1/jobs", self.base_url))
                     .header(CONTENT_TYPE, "application/json")
                     .json(req),
             )
-            .send()
-            .await
-            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
-        let env: JobEnvelope = Self::parse_response(resp).await?;
+            .await?;
         Ok(env.job)
     }
 
     async fn cancel_job(&self, id: Uuid) -> Result<Job> {
-        let url = format!("{}/api/v1/jobs/{id}/cancel", self.base_url);
-        let resp = self
-            .apply_auth(self.http.post(&url))
-            .send()
-            .await
-            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
-        let env: JobEnvelope = Self::parse_response(resp).await?;
+        let env: JobEnvelope = self
+            .request_json(
+                self.http
+                    .post(format!("{}/api/v1/jobs/{id}/cancel", self.base_url)),
+            )
+            .await?;
         Ok(env.job)
     }
 
     async fn list_events(&self, id: Uuid, after_seq: u64, limit: usize) -> Result<Vec<JobEvent>> {
-        let url = format!(
-            "{}/api/v1/jobs/{id}/events?after_seq={after_seq}&limit={limit}",
-            self.base_url
-        );
-        let resp = self
-            .apply_auth(self.http.get(&url))
-            .send()
-            .await
-            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
-        let env: EventsEnvelope = Self::parse_response(resp).await?;
+        let env: EventsEnvelope = self
+            .request_json(self.http.get(format!(
+                "{}/api/v1/jobs/{id}/events?after_seq={after_seq}&limit={limit}",
+                self.base_url
+            )))
+            .await?;
         Ok(env.events)
     }
 
@@ -333,13 +328,15 @@ pub fn normalize_base_url(raw: &str) -> Result<String> {
 }
 
 pub fn build_ws_url(base_url: &str, path: &str, query: &[(&str, String)]) -> Result<String> {
-    let normalized = normalize_base_url(base_url)?;
-    let ws_base = if let Some(rest) = normalized.strip_prefix("https://") {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = normalized.strip_prefix("http://") {
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
+    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        trimmed.to_string()
     } else {
-        bail!("unsupported URL scheme: {base_url}");
+        bail!("unsupported URL scheme: {base_url} (expected http://, https://, ws://, or wss://)");
     };
     let clean_path = if path.starts_with('/') {
         path.to_string()
@@ -544,10 +541,7 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         return Ok(());
     }
 
-    println!(
-        "{:<10} {:<18} {:<13} {:<8} {:<14} {}",
-        "ID", "STATUS", "AGENT", "DUR", "USAGE", "TITLE"
-    );
+    println!("ID         STATUS             AGENT         DUR      USAGE          TITLE");
     for job in jobs {
         let total_tok = job.input_tokens + job.output_tokens;
         let usage = if total_tok > 0 {

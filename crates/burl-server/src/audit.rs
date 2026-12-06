@@ -343,25 +343,19 @@ fn extract_command_from_tool(tool: &str, input: &Value) -> Option<String> {
 
 fn extract_file_change_from_tool(tool: &str, input: &Value) -> Option<(String, FileChangeKind)> {
     let lower = tool.to_ascii_lowercase();
-    let kind = if matches!(
-        lower.as_str(),
-        "write_file" | "write" | "create_file" | "write_to_file"
-    ) {
-        FileChangeKind::Modified
-    } else if matches!(
-        lower.as_str(),
-        "edit_file"
-            | "edit"
-            | "multiedit"
-            | "str_replace_editor"
-            | "apply_patch"
-            | "replace_file_content"
-    ) {
-        FileChangeKind::Modified
-    } else if matches!(lower.as_str(), "delete_file" | "remove_file") {
-        FileChangeKind::Deleted
-    } else {
-        return None;
+    let kind = match lower.as_str() {
+        "write_file"
+        | "write"
+        | "create_file"
+        | "write_to_file"
+        | "edit_file"
+        | "edit"
+        | "multiedit"
+        | "str_replace_editor"
+        | "apply_patch"
+        | "replace_file_content" => FileChangeKind::Modified,
+        "delete_file" | "remove_file" => FileChangeKind::Deleted,
+        _ => return None,
     };
 
     let path = input
@@ -392,7 +386,8 @@ pub async fn reconcile_workspace_git_changes(
     policy: &PolicyEngine,
     already_recorded: &HashSet<(String, Option<String>)>,
 ) {
-    let Ok(status) = workspace::git_status(ws_dir).await else {
+    let exec = workspace::WorkspaceExec::Local(ws_dir);
+    let Ok(status) = workspace::git_status(exec).await else {
         return;
     };
     if !status.is_git_repo || status.files.is_empty() {
@@ -431,7 +426,7 @@ pub async fn reconcile_workspace_git_changes(
             None
         };
 
-        let diff_patch = workspace::git_diff(ws_dir, Some(&f.path))
+        let diff_patch = workspace::git_diff(exec, Some(&f.path))
             .await
             .ok()
             .map(|d| d.diff)
@@ -480,7 +475,8 @@ pub async fn reconcile_remote_git_changes(
     policy: &PolicyEngine,
     already_recorded_paths: &HashSet<String>,
 ) {
-    let Ok(status) = workspace::git_status_remote(runner, job.id).await else {
+    let exec = workspace::WorkspaceExec::Remote { runner, job_id: job.id };
+    let Ok(status) = workspace::git_status(exec).await else {
         return;
     };
     if !status.is_git_repo || status.files.is_empty() {
@@ -500,7 +496,7 @@ pub async fn reconcile_remote_git_changes(
         } else {
             FileChangeKind::Modified
         };
-        let diff_patch = workspace::git_diff_remote(runner, job.id, Some(&f.path))
+        let diff_patch = workspace::git_diff(exec, Some(&f.path))
             .await
             .ok()
             .map(|d| d.diff)
@@ -542,12 +538,12 @@ pub async fn reconcile_remote_git_changes(
 
 async fn git_head_file_sha256(ws_dir: &Path, rel_path: &str) -> Option<String> {
     let spec = format!("HEAD:{rel_path}");
-    let out = Command::new("git")
-        .args(["show", &spec])
-        .current_dir(ws_dir)
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(["show", &spec]).current_dir(ws_dir);
+    for key in burl_core::CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(key);
+    }
+    let out = cmd.output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -596,41 +592,38 @@ pub fn export_audit_json(
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Formats audit records as newline-delimited JSON (JSONL), ordered by timestamp / chain_seq.
-pub fn export_audit_jsonl(commands: &[JobCommandRun], file_changes: &[JobFileChange]) -> String {
-    enum Item<'a> {
-        Cmd(&'a JobCommandRun),
-        File(&'a JobFileChange),
-    }
+enum AuditExportItem<'a> {
+    Cmd(&'a JobCommandRun),
+    File(&'a JobFileChange),
+}
 
-    let mut rows: Vec<(DateTime<Utc>, i64, Item<'_>)> =
+fn sorted_audit_items<'a>(
+    commands: &'a [JobCommandRun],
+    file_changes: &'a [JobFileChange],
+) -> Vec<AuditExportItem<'a>> {
+    let mut rows: Vec<(DateTime<Utc>, i64, AuditExportItem<'a>)> =
         Vec::with_capacity(commands.len() + file_changes.len());
     for c in commands {
-        rows.push((c.started_at, c.chain_seq, Item::Cmd(c)));
+        rows.push((c.started_at, c.chain_seq, AuditExportItem::Cmd(c)));
     }
     for f in file_changes {
-        rows.push((f.created_at, f.chain_seq, Item::File(f)));
+        rows.push((f.created_at, f.chain_seq, AuditExportItem::File(f)));
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+    rows.into_iter().map(|(_, _, item)| item).collect()
+}
 
+/// Formats audit records as newline-delimited JSON (JSONL), ordered by timestamp / chain_seq.
+pub fn export_audit_jsonl(commands: &[JobCommandRun], file_changes: &[JobFileChange]) -> String {
     let mut out = String::new();
-    for (_, _, item) in rows {
-        let val = match item {
-            Item::Cmd(c) => {
-                let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("record_type".into(), Value::String("command_run".into()));
-                }
-                v
-            }
-            Item::File(f) => {
-                let mut v = serde_json::to_value(f).unwrap_or(Value::Null);
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("record_type".into(), Value::String("file_change".into()));
-                }
-                v
-            }
+    for item in sorted_audit_items(commands, file_changes) {
+        let (record_type, mut val) = match item {
+            AuditExportItem::Cmd(c) => ("command_run", serde_json::to_value(c).unwrap_or(Value::Null)),
+            AuditExportItem::File(f) => ("file_change", serde_json::to_value(f).unwrap_or(Value::Null)),
         };
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("record_type".into(), Value::String(record_type.into()));
+        }
         if let Ok(line) = serde_json::to_string(&val) {
             out.push_str(&line);
             out.push('\n');
@@ -645,23 +638,9 @@ pub fn export_audit_csv(commands: &[JobCommandRun], file_changes: &[JobFileChang
         "record_type,timestamp,job_id,job_title,repo_path,agent,actor_name,chain_seq,event_seq,turn,tool_or_source,command_or_path,change_kind,exit_code,duration_ms,added_lines,removed_lines,before_sha256,after_sha256,approval_outcome,policy_action,policy_rule,entry_hash\n",
     );
 
-    enum Item<'a> {
-        Cmd(&'a JobCommandRun),
-        File(&'a JobFileChange),
-    }
-    let mut rows: Vec<(DateTime<Utc>, i64, Item<'_>)> =
-        Vec::with_capacity(commands.len() + file_changes.len());
-    for c in commands {
-        rows.push((c.started_at, c.chain_seq, Item::Cmd(c)));
-    }
-    for f in file_changes {
-        rows.push((f.created_at, f.chain_seq, Item::File(f)));
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, _, item) in rows {
+    for item in sorted_audit_items(commands, file_changes) {
         let cols: Vec<String> = match item {
-            Item::Cmd(c) => vec![
+            AuditExportItem::Cmd(c) => vec![
                 "command_run".into(),
                 c.started_at.to_rfc3339(),
                 c.job_id.to_string(),
@@ -688,7 +667,7 @@ pub fn export_audit_csv(commands: &[JobCommandRun], file_changes: &[JobFileChang
                 c.policy_rule.clone().unwrap_or_default(),
                 c.entry_hash.clone(),
             ],
-            Item::File(f) => vec![
+            AuditExportItem::File(f) => vec![
                 "file_change".into(),
                 f.created_at.to_rfc3339(),
                 f.job_id.to_string(),
@@ -862,7 +841,7 @@ mod tests {
             prev_hash: burl_core::AUDIT_GENESIS_HASH.into(),
             entry_hash: "abc".into(),
         };
-        let jsonl = export_audit_jsonl(&[cmd.clone()], &[]);
+        let jsonl = export_audit_jsonl(std::slice::from_ref(&cmd), &[]);
         assert!(jsonl.contains("\"record_type\":\"command_run\""));
         let csv = export_audit_csv(&[cmd], &[]);
         assert!(csv.contains("\"Fix, \"\"quote\"\"\""));

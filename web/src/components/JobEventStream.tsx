@@ -23,6 +23,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { triggerBlobDownload } from "../api";
 import type { StreamStatus } from "../hooks/useJobStream";
 import type { Job, JobEvent, PlanEntry } from "../types";
 import { formatCost, formatTimeShort, formatTokens } from "../utils/format";
@@ -58,7 +59,6 @@ type TimelineItem =
       role: string;
       messageId: string | null;
       text: string;
-      chunkCount: number;
       isStreaming: boolean;
     };
 
@@ -91,7 +91,6 @@ function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): Timel
         active.text += p.delta;
         active.lastSeq = ev.seq;
         active.ts = ev.ts;
-        active.chunkCount += 1;
         continue;
       }
 
@@ -105,7 +104,6 @@ function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): Timel
         role: p.role,
         messageId: msgId,
         text: p.delta,
-        chunkCount: 1,
         isStreaming: true,
       });
       activeDeltaIdx = items.length - 1;
@@ -180,18 +178,6 @@ function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): Timel
 }
 
 const DEFAULT_WINDOW_SIZE = 300;
-
-function downloadFile(filename: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
 
 function buildMarkdownTranscript(job: Job | undefined, items: TimelineItem[]): string {
   const lines: string[] = [];
@@ -326,8 +312,6 @@ export function JobEventStream({
           return p.text.toLowerCase().includes(q);
         case "agent_message":
           return p.text.toLowerCase().includes(q) || p.role.toLowerCase().includes(q);
-        case "agent_message_delta":
-          return p.delta.toLowerCase().includes(q) || p.role.toLowerCase().includes(q);
         case "thinking":
           return p.text.toLowerCase().includes(q);
         case "plan_updated":
@@ -365,6 +349,8 @@ export function JobEventStream({
           );
         case "system_notice":
           return p.message.toLowerCase().includes(q);
+        default:
+          return false;
       }
     });
   }, [timelineItems, query, hideRaw]);
@@ -379,12 +365,15 @@ export function JobEventStream({
 
   const handleExportMarkdown = () => {
     const md = buildMarkdownTranscript(job, timelineItems);
-    downloadFile(`${exportSlug}.md`, md, "text/markdown;charset=utf-8");
+    triggerBlobDownload(new Blob([md], { type: "text/markdown;charset=utf-8" }), `${exportSlug}.md`);
   };
 
   const handleExportJson = () => {
     const payload = JSON.stringify({ job: job ?? null, events }, null, 2);
-    downloadFile(`${exportSlug}.json`, payload, "application/json;charset=utf-8");
+    triggerBlobDownload(
+      new Blob([payload], { type: "application/json;charset=utf-8" }),
+      `${exportSlug}.json`
+    );
   };
 
   useEffect(() => {
@@ -863,18 +852,6 @@ function EventRow({
       );
     }
 
-    case "agent_message_delta":
-      return (
-        <StreamedMessageCard
-          role={payload.role}
-          text={payload.delta}
-          time={time}
-          firstSeq={seq}
-          lastSeq={seq}
-          isStreaming={false}
-        />
-      );
-
     case "tool_call_started":
       return (
         <CollapsibleToolCard
@@ -898,6 +875,9 @@ function EventRow({
           body={payload.output ?? "(empty output)"}
         />
       );
+
+    default:
+      return null;
   }
 }
 

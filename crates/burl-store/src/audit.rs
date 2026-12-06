@@ -1,19 +1,13 @@
+use crate::parse_dt;
 use burl_core::{
-    compute_command_entry_hash, compute_file_change_entry_hash, path_glob_match,
-    verify_job_audit_chain, AgentKind, ApprovalOutcome, AuditQueryFilter, BurlError,
-    FileChangeKind, JobAuditSummary, JobCommandRun, JobFileChange, NewCommandRun, NewFileChange,
-    PolicyAction, Result, AUDIT_GENESIS_HASH,
+    compute_command_entry_hash, compute_file_change_entry_hash, path_glob_match, AgentKind,
+    ApprovalOutcome, AuditQueryFilter, BurlError, FileChangeKind, JobCommandRun, JobFileChange,
+    NewCommandRun, NewFileChange, PolicyAction, Result, AUDIT_GENESIS_HASH,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Row, Sqlite, SqlitePool, Transaction};
 use std::str::FromStr;
 use uuid::Uuid;
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| BurlError::Store(format!("invalid audit timestamp '{raw}': {e}")))
-}
 
 fn pg_job_audit_lock_key(job_id: Uuid) -> i64 {
     let bytes = job_id.as_bytes();
@@ -638,23 +632,6 @@ pub async fn sqlite_list_file_changes(
     Ok(filter_file_changes(out, filter))
 }
 
-pub async fn sqlite_get_job_audit(pool: &SqlitePool, job_id: Uuid) -> Result<JobAuditSummary> {
-    let filter = AuditQueryFilter {
-        job_id: Some(job_id),
-        limit: Some(5000),
-        ..Default::default()
-    };
-    let commands = sqlite_list_command_runs(pool, &filter).await?;
-    let file_changes = sqlite_list_file_changes(pool, &filter).await?;
-    let chain = verify_job_audit_chain(&commands, &file_changes);
-    Ok(JobAuditSummary {
-        job_id,
-        commands,
-        file_changes,
-        chain,
-    })
-}
-
 pub async fn sqlite_prune_audit_records_before(
     pool: &SqlitePool,
     cutoff: DateTime<Utc>,
@@ -717,23 +694,6 @@ pub async fn pg_list_file_changes(
         out.push(pg_row_to_fc(row)?);
     }
     Ok(filter_file_changes(out, filter))
-}
-
-pub async fn pg_get_job_audit(pool: &PgPool, job_id: Uuid) -> Result<JobAuditSummary> {
-    let filter = AuditQueryFilter {
-        job_id: Some(job_id),
-        limit: Some(5000),
-        ..Default::default()
-    };
-    let commands = pg_list_command_runs(pool, &filter).await?;
-    let file_changes = pg_list_file_changes(pool, &filter).await?;
-    let chain = verify_job_audit_chain(&commands, &file_changes);
-    Ok(JobAuditSummary {
-        job_id,
-        commands,
-        file_changes,
-        chain,
-    })
 }
 
 pub async fn pg_prune_audit_records_before(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64> {

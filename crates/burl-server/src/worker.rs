@@ -35,25 +35,15 @@ pub struct WorkerArgs {
     pub workspace: PathBuf,
 }
 
-fn build_bridge_ws_url(base_url: &str, job_id: Uuid) -> Result<String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        trimmed.to_string()
-    } else {
-        bail!("invalid --control-plane-url '{base_url}': must start with http://, https://, ws://, or wss://");
-    };
-    Ok(format!("{ws_base}/api/v1/worker/jobs/{job_id}/bridge"))
-}
-
 pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     // Scrub worker bridge token from process environment immediately so child shell commands cannot read it.
     std::env::remove_var("BURL_WORKER_TOKEN");
 
-    let ws_url = build_bridge_ws_url(&args.control_plane_url, args.job_id)?;
+    let ws_url = crate::cli::build_ws_url(
+        &args.control_plane_url,
+        &format!("/api/v1/worker/jobs/{}/bridge", args.job_id),
+        &[],
+    )?;
     let mut req = ws_url
         .into_client_request()
         .context("failed to build worker WebSocket request")?;
@@ -96,10 +86,10 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                     extra_env,
                 }) => {
                     break (
-                        job,
+                        *job,
                         existing_checkpoint,
                         followup_prompt,
-                        routing,
+                        *routing,
                         policy_rules,
                         require_approval,
                         extra_env,

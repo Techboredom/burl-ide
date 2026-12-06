@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { formatKeyValueLines, parseExtraArgs, parseKeyValueLines } from "../utils/format";
 import type {
   IntegrationTestResult,
   KnowledgeSourceKind,
@@ -74,40 +75,12 @@ const KS_KINDS: Array<{
   },
 ];
 
-function parseKeyValueLines(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const k = trimmed.slice(0, eq).trim();
-    const v = trimmed.slice(eq + 1).trim();
-    if (k) out[k] = v;
-  }
-  return out;
-}
-
-function formatKeyValueLines(map: Record<string, string>): string {
-  return Object.entries(map)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("\n");
-}
-
-function parseArgs(raw: string): string[] {
-  return raw
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
   const [subTab, setSubTab] = useState<"mcp" | "knowledge">("mcp");
 
   // MCP Servers state
   const [mcpServers, setMcpServers] = useState<McpServerPublic[]>([]);
-  const [mcpLoading, setMcpLoading] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [mcpErr, setMcpErr] = useState<string | null>(null);
   const [mcpMsg, setMcpMsg] = useState<string | null>(null);
   const [mcpTests, setMcpTests] = useState<Record<string, IntegrationTestResult>>({});
@@ -130,7 +103,6 @@ export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
 
   // Knowledge Sources state
   const [sources, setSources] = useState<KnowledgeSourcePublic[]>([]);
-  const [ksLoading, setKsLoading] = useState(false);
   const [ksErr, setKsErr] = useState<string | null>(null);
   const [ksMsg, setKsMsg] = useState<string | null>(null);
   const [ksTests, setKsTests] = useState<Record<string, IntegrationTestResult>>({});
@@ -149,8 +121,7 @@ export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
   const [savingKs, setSavingKs] = useState(false);
 
   const loadAll = useCallback(async () => {
-    setMcpLoading(true);
-    setKsLoading(true);
+    setLoading(true);
     setMcpErr(null);
     setKsErr(null);
     try {
@@ -162,8 +133,7 @@ export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
       setMcpErr(msg);
       setKsErr(msg);
     } finally {
-      setMcpLoading(false);
-      setKsLoading(false);
+      setLoading(false);
     }
   }, []);
 
@@ -217,7 +187,7 @@ export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
         description: mcpDesc.trim() || undefined,
         transport: mcpTransport,
         command: mcpTransport === "stdio" ? mcpCommand.trim() : undefined,
-        args: mcpTransport === "stdio" ? parseArgs(mcpArgs) : [],
+        args: mcpTransport === "stdio" ? parseExtraArgs(mcpArgs) : [],
         url: mcpTransport !== "stdio" ? mcpUrl.trim() : undefined,
         env: parseKeyValueLines(mcpEnvText),
         secret_env: parseKeyValueLines(mcpSecretEnvText),
@@ -391,7 +361,7 @@ export function KnowledgeAndMcpTab({ canManageSystem }: Props) {
           onClick={() => void loadAll()}
           className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
         >
-          <RefreshCw className={`h-3 w-3 ${mcpLoading || ksLoading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
           Refresh
         </button>
       </div>

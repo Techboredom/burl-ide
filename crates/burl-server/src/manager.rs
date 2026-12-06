@@ -19,7 +19,6 @@ use burl_core::{
     RemoteTerminal, Result, ResumeJobRequest, RunSpec, RunningProcess, SteerJobRequest,
     WorkspaceHandle,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use burl_runner_k8s::workspace_subpath_for_job;
 use burl_runner_local::LocalWorktreeRunner;
 use burl_store::{ControlCommand, DashboardNotifyKind, JobStore, StoreNotification};
@@ -125,15 +124,6 @@ pub struct JobManager {
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
     control_plane_url: String,
     worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
-}
-
-fn is_remote_git_url(repo: &str) -> bool {
-    let trimmed = repo.trim();
-    !trimmed.starts_with('-')
-        && (trimmed.starts_with("https://")
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("ssh://")
-            || trimmed.starts_with("git@"))
 }
 
 impl JobManager {
@@ -942,7 +932,7 @@ impl JobManager {
             ));
         }
 
-        if is_remote_git_url(&repo_path) {
+        if crate::repos::is_remote_git_url(&repo_path) {
             if self.runner_name != "k8s-pod" {
                 let auth = self
                     .settings
@@ -1516,34 +1506,18 @@ impl JobManager {
                     job_id,
                     repo_path: PathBuf::from(&job.repo_path),
                     base_branch: job.base_branch.clone(),
-                    container_image: None,
-                    resources: None,
                 };
 
                 match self.runner.provision(&run_spec).await {
                     Ok(h) => h,
                     Err(e) => {
-                        self.metrics.inc_runner_error();
-                        let msg = e.to_string();
-                        let _ = self
-                            .emit_event(
-                                job_id,
-                                EventPayload::SystemNotice {
-                                    level: NoticeLevel::Error,
-                                    message: msg.clone(),
-                                },
-                            )
-                            .await;
-                        let _ = self
-                            .transition_status(
-                                job_id,
-                                Some(JobStatus::Provisioning),
-                                JobStatus::Failed,
-                                Some("Workspace provisioning failed".to_string()),
-                                None,
-                                Some(&msg),
-                            )
-                            .await;
+                        self.fail_job_with_notice(
+                            job_id,
+                            Some(JobStatus::Provisioning),
+                            "Workspace provisioning failed",
+                            &e.to_string(),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1663,18 +1637,7 @@ impl JobManager {
                             match self.emit_event(job_id, payload).await {
                                 Ok(saved) => {
                                     if let Some(entry) = tracker.observe(saved.seq, &saved.payload) {
-                                        match entry {
-                                            TrackedAuditEntry::Command(cmd) => {
-                                                if let Err(e) = self.audit.record_command(cmd).await {
-                                                    warn!(job_id = %job_id, error = %e, "failed to record ACP command audit");
-                                                }
-                                            }
-                                            TrackedAuditEntry::FileChange(fc) => {
-                                                if let Err(e) = self.audit.record_file_change(fc).await {
-                                                    warn!(job_id = %job_id, error = %e, "failed to record ACP file audit");
-                                                }
-                                            }
-                                        }
+                                        self.persist_audit_entry(job_id, entry).await;
                                     }
                                 }
                                 Err(e) => {
@@ -1724,13 +1687,54 @@ impl JobManager {
         })
     }
 
-    fn generate_worker_token(&self) -> String {
-        let rng = SystemRandom::new();
-        let mut bytes = [0u8; 32];
-        let _ = rng.fill(&mut bytes);
-        let tok: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    fn generate_worker_token(&self) -> Result<String> {
+        let tok = crate::auth::generate_random_token(32)?;
         self.redactor.register_secret(&tok);
-        tok
+        Ok(tok)
+    }
+
+    async fn fail_job_with_notice(
+        &self,
+        job_id: Uuid,
+        from: Option<JobStatus>,
+        status_message: &str,
+        error_detail: &str,
+    ) {
+        self.metrics.inc_runner_error();
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Error,
+                    message: error_detail.to_string(),
+                },
+            )
+            .await;
+        let _ = self
+            .transition_status(
+                job_id,
+                from,
+                JobStatus::Failed,
+                Some(status_message.to_string()),
+                None,
+                Some(error_detail),
+            )
+            .await;
+    }
+
+    async fn persist_audit_entry(&self, job_id: Uuid, entry: TrackedAuditEntry) {
+        match entry {
+            TrackedAuditEntry::Command(cmd) => {
+                if let Err(e) = self.audit.record_command(cmd).await {
+                    warn!(job_id = %job_id, error = %e, "failed to record command audit");
+                }
+            }
+            TrackedAuditEntry::FileChange(fc) => {
+                if let Err(e) = self.audit.record_file_change(fc).await {
+                    warn!(job_id = %job_id, error = %e, "failed to record file audit");
+                }
+            }
+        }
     }
 
     async fn execute_native_job(
@@ -1770,16 +1774,22 @@ impl JobManager {
                 }
             };
 
-            let worker_token = self.generate_worker_token();
+            let worker_token = match self.generate_worker_token() {
+                Ok(tok) => tok,
+                Err(e) => {
+                    self.finalize_structured_run(job_id, Ok(Err(e))).await;
+                    return;
+                }
+            };
             let token_hash = sha256_hex(worker_token.as_bytes());
             let (server_cmd_tx, server_cmd_rx) = mpsc::channel::<ServerToWorker>(64);
             let (finished_tx, finished_rx) = oneshot::channel::<std::result::Result<(), String>>();
 
             let init_msg = ServerToWorker::Init {
-                job: job.clone(),
+                job: Box::new(job.clone()),
                 existing_checkpoint: resume_checkpoint,
                 followup_prompt,
-                routing,
+                routing: Box::new(routing),
                 policy_rules: policy.rules().to_vec(),
                 require_approval: job.require_approval,
                 extra_env: job_extra_env.clone(),
@@ -2221,27 +2231,13 @@ impl JobManager {
         ) {
             Ok(spec) => spec,
             Err(e) => {
-                self.metrics.inc_runner_error();
-                let msg = e.to_string();
-                let _ = self
-                    .emit_event(
-                        job_id,
-                        EventPayload::SystemNotice {
-                            level: NoticeLevel::Error,
-                            message: msg.clone(),
-                        },
-                    )
-                    .await;
-                let _ = self
-                    .transition_status(
-                        job_id,
-                        Some(JobStatus::Provisioning),
-                        JobStatus::Failed,
-                        Some("Agent launch configuration failed".to_string()),
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
+                self.fail_job_with_notice(
+                    job_id,
+                    Some(JobStatus::Provisioning),
+                    "Agent launch configuration failed",
+                    &e.to_string(),
+                )
+                .await;
                 return;
             }
         };
@@ -2469,27 +2465,13 @@ impl JobManager {
         let running = match self.runner.start(handle, launch_spec).await {
             Ok(proc_handle) => proc_handle,
             Err(e) => {
-                self.metrics.inc_runner_error();
-                let msg = e.to_string();
-                let _ = self
-                    .emit_event(
-                        job_id,
-                        EventPayload::SystemNotice {
-                            level: NoticeLevel::Error,
-                            message: msg.clone(),
-                        },
-                    )
-                    .await;
-                let _ = self
-                    .transition_status(
-                        job_id,
-                        Some(JobStatus::Provisioning),
-                        JobStatus::Failed,
-                        Some("Failed to start agent process".to_string()),
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
+                self.fail_job_with_notice(
+                    job_id,
+                    Some(JobStatus::Provisioning),
+                    "Failed to start agent process",
+                    &e.to_string(),
+                )
+                .await;
                 return;
             }
         };
@@ -2566,18 +2548,7 @@ impl JobManager {
                                 match self.emit_event(job_id, other).await {
                                     Ok(saved) => {
                                         if let Some(entry) = tracker.observe(saved.seq, &saved.payload) {
-                                            match entry {
-                                                TrackedAuditEntry::Command(cmd) => {
-                                                    if let Err(e) = self.audit.record_command(cmd).await {
-                                                        warn!(job_id = %job_id, error = %e, "failed to record CLI command audit");
-                                                    }
-                                                }
-                                                TrackedAuditEntry::FileChange(fc) => {
-                                                    if let Err(e) = self.audit.record_file_change(fc).await {
-                                                        warn!(job_id = %job_id, error = %e, "failed to record CLI file audit");
-                                                    }
-                                                }
-                                            }
+                                            self.persist_audit_entry(job_id, entry).await;
                                         }
                                     }
                                     Err(e) => {

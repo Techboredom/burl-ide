@@ -74,42 +74,28 @@ pub fn is_https_request(headers: &HeaderMap, public_url: Option<&str>) -> bool {
     false
 }
 
-pub fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
-    let mut c = format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
-    );
+fn build_cookie(name: &str, value: &str, path: &str, max_age_secs: i64, secure: bool) -> String {
+    let mut c = format!("{name}={value}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age_secs}");
     if secure {
         c.push_str("; Secure");
     }
     c
+}
+
+pub fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
+    build_cookie(SESSION_COOKIE_NAME, token, "/", max_age_secs, secure)
 }
 
 pub fn build_clear_session_cookie(secure: bool) -> String {
-    let mut c = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
-    if secure {
-        c.push_str("; Secure");
-    }
-    c
+    build_cookie(SESSION_COOKIE_NAME, "", "/", 0, secure)
 }
 
 pub fn build_oidc_state_cookie(state: &str, secure: bool) -> String {
-    let mut c = format!(
-        "{OIDC_STATE_COOKIE_NAME}={state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=600"
-    );
-    if secure {
-        c.push_str("; Secure");
-    }
-    c
+    build_cookie(OIDC_STATE_COOKIE_NAME, state, "/api/v1/auth/oidc", 600, secure)
 }
 
 pub fn build_clear_oidc_state_cookie(secure: bool) -> String {
-    let mut c = format!(
-        "{OIDC_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc; Max-Age=0"
-    );
-    if secure {
-        c.push_str("; Secure");
-    }
-    c
+    build_cookie(OIDC_STATE_COOKIE_NAME, "", "/api/v1/auth/oidc", 0, secure)
 }
 
 /// Best-effort append to the control-plane security/RBAC `audit_events` log.
@@ -238,6 +224,6 @@ impl PresenceTracker {
 
 fn snapshot_room(room: &JobPresenceRoom) -> Vec<PresenceParticipant> {
     let mut list: Vec<PresenceParticipant> = room.participants.values().cloned().collect();
-    list.sort_by(|a, b| a.connected_at.cmp(&b.connected_at));
+    list.sort_by_key(|p| p.connected_at);
     list
 }

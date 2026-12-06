@@ -66,7 +66,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Start the Burl server and embedded web UI
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Launch a new agentic coding job on a Burl server
     Run(cli::RunArgs),
     /// List jobs on a Burl server
@@ -471,7 +471,7 @@ async fn main() -> Result<()> {
                 }))
                 .init();
             let args = match other {
-                Some(Commands::Serve(a)) => a,
+                Some(Commands::Serve(a)) => *a,
                 None => ServeArgs::parse_from(["serve"]),
                 _ => unreachable!(),
             };

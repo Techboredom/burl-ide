@@ -60,7 +60,7 @@ import type {
   RepoSummary,
   ServerInfo,
 } from "../types";
-import { formatRelativeTime } from "../utils/format";
+import { formatKeyValueLines, formatRelativeTime, parseKeyValueLines } from "../utils/format";
 
 interface Props {
   me: MeResponse | null;
@@ -160,27 +160,6 @@ function statusLabel(status: PipelineRunStatus | PipelineStepStatus): string {
     default:
       return status;
   }
-}
-
-function parseKeyValueLines(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const k = trimmed.slice(0, eq).trim();
-    const v = trimmed.slice(eq + 1).trim();
-    if (k) out[k] = v;
-  }
-  return out;
-}
-
-function formatKeyValueLines(map: Record<string, string>): string {
-  return Object.entries(map)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("\n");
 }
 
 export function PipelinesPane({ me, serverInfo, onOpenJob, onOpenMcpSettings }: Props) {
@@ -332,7 +311,7 @@ export function PipelinesPane({ me, serverInfo, onOpenJob, onOpenMcpSettings }: 
     setRunInputsText(formatKeyValueLines(p?.definition.default_inputs ?? {}));
     setSelectedStepKey(p?.definition.steps[0]?.key ?? null);
     void loadRunsForSelected(selectedPipelineId);
-  }, [selectedPipelineId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedPipelineId]);
 
   const refreshSelectedRun = useCallback(async () => {
     if (!selectedRunId) return;
@@ -556,12 +535,12 @@ steps:
     }
   };
 
-  const handleTriggerRun = async (customInputs?: Record<string, string>) => {
+  const handleTriggerRun = async () => {
     if (!selectedPipeline) return;
     setTriggering(true);
     setError(null);
     try {
-      const inputs = customInputs ?? parseKeyValueLines(runInputsText);
+      const inputs = parseKeyValueLines(runInputsText);
       const detail = await api.triggerPipelineRun(selectedPipeline.id, inputs);
       setRunInputsOpen(false);
       setRunDetail(detail);
@@ -1043,7 +1022,7 @@ steps:
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      onClick={() => void handleTriggerRun(parseKeyValueLines(runInputsText))}
+                      onClick={() => void handleTriggerRun()}
                       disabled={triggering}
                       className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-50"
                     >

@@ -114,14 +114,14 @@ fn env_var_for_kind(kind: AgentKind) -> Option<&'static str> {
     }
 }
 
-fn default_binary_for_kind(kind: AgentKind) -> Option<&'static str> {
+fn binary_candidates(kind: AgentKind) -> &'static [&'static str] {
     match kind {
-        AgentKind::ClaudeCode => Some("claude"),
-        AgentKind::OpenCode => Some("opencode"),
-        AgentKind::Pi => Some("pi"),
-        AgentKind::Antigravity => Some("agy"),
-        AgentKind::CustomShell => Some("/bin/sh"),
-        AgentKind::Acp | AgentKind::Native => None,
+        AgentKind::ClaudeCode => &["claude"],
+        AgentKind::OpenCode => &["opencode"],
+        AgentKind::Pi => &["pi"],
+        AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::CustomShell => &["/bin/sh", "sh"],
+        AgentKind::Acp | AgentKind::Native => &[],
     }
 }
 
@@ -140,22 +140,9 @@ pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<Pat
         }
     }
 
-    let candidates: &[&str] = match kind {
-        AgentKind::ClaudeCode => &["claude"],
-        AgentKind::OpenCode => &["opencode"],
-        AgentKind::Pi => &["pi"],
-        AgentKind::Antigravity => &["agy", "antigravity"],
-        AgentKind::CustomShell => &["/bin/sh", "sh"],
-        AgentKind::Acp | AgentKind::Native => &[],
-    };
-
-    for candidate in candidates {
-        if let Some(found) = find_executable(candidate) {
-            return Some(found);
-        }
-    }
-
-    None
+    binary_candidates(kind)
+        .iter()
+        .find_map(|candidate| find_executable(candidate))
 }
 
 /// Resolves the executable program name for a remote runner (e.g. Kubernetes agent Pod)
@@ -172,7 +159,7 @@ pub fn resolve_remote_program(kind: AgentKind, override_bin: Option<&str>) -> Op
             }
         }
     }
-    default_binary_for_kind(kind).map(ToString::to_string)
+    binary_candidates(kind).first().map(|s| (*s).to_string())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -216,12 +203,6 @@ fn safe_cli_prompt_arg(prompt: &str) -> String {
     } else {
         prompt.to_string()
     }
-}
-
-/// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`,
-/// probing the local host `PATH` for the agent binary.
-pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec> {
-    build_launch_spec_with_resolution(job, workspace_dir, true)
 }
 
 /// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`.
@@ -311,63 +292,50 @@ pub fn build_launch_spec_with_resolution(
 
     let prompt_arg = safe_cli_prompt_arg(&job.prompt);
 
-    let mut args = match job.agent {
-        AgentKind::ClaudeCode => {
-            let mut a = vec![
+    let (mut args, trailing_prompt) = match job.agent {
+        AgentKind::ClaudeCode => (
+            vec![
                 "-p".to_string(),
-                prompt_arg,
+                prompt_arg.clone(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
-            ];
-            if let Some(model) = validated_model {
-                a.push("--model".to_string());
-                a.push(model);
-            }
-            if let Some(max_turns) = job.max_turns.filter(|&t| t > 0) {
-                a.push("--max-turns".to_string());
-                a.push(max_turns.to_string());
-            }
-            a
-        }
-        AgentKind::OpenCode => {
-            let mut a = vec![
-                "run".to_string(),
-                "--format".to_string(),
-                "json".to_string(),
-            ];
-            if let Some(model) = validated_model {
-                a.push("--model".to_string());
-                a.push(model);
-            }
-            a.push(prompt_arg);
-            a
-        }
-        AgentKind::Pi => {
-            let mut a = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
-            if let Some(model) = validated_model {
-                a.push("--model".to_string());
-                a.push(model);
-            }
-            a.push(prompt_arg);
-            a
-        }
-        AgentKind::Antigravity => {
-            let mut a = vec![
+            ],
+            false,
+        ),
+        AgentKind::OpenCode => (
+            vec!["run".to_string(), "--format".to_string(), "json".to_string()],
+            true,
+        ),
+        AgentKind::Pi => (
+            vec!["-p".to_string(), "--mode".to_string(), "json".to_string()],
+            true,
+        ),
+        AgentKind::Antigravity => (
+            vec![
                 "-p".to_string(),
-                prompt_arg,
+                prompt_arg.clone(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
-            ];
-            if let Some(model) = validated_model {
-                a.push("--model".to_string());
-                a.push(model);
-            }
-            a
-        }
+            ],
+            false,
+        ),
         AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => unreachable!(),
     };
+    if let Some(model) = validated_model {
+        args.push("--model".to_string());
+        args.push(model);
+    }
+    if job.agent == AgentKind::ClaudeCode {
+        if let Some(max_turns) = job.max_turns.filter(|&t| t > 0) {
+            args.push("--max-turns".to_string());
+            args.push(max_turns.to_string());
+        }
+    }
+    if trailing_prompt {
+        args.push(prompt_arg);
+    }
 
     args.retain(|s| !s.is_empty());
 
@@ -383,12 +351,12 @@ pub fn build_launch_spec_with_resolution(
 /// unified `EventPayload`s. Automatically extracts structured JSON-lines events
 /// (Claude stream-json, Antigravity stream-json, OpenCode/Pi JSON streams) and
 /// falls back to `RawOutput`.
-pub fn parse_output_line(agent: AgentKind, stream: OutputStream, line: &str) -> Vec<EventPayload> {
+pub fn parse_output_line(_agent: AgentKind, stream: OutputStream, line: &str) -> Vec<EventPayload> {
     let trimmed = line.trim();
     if stream == OutputStream::Stdout && trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
             if let Some(events) =
-                parse_antigravity_event_json(&json).or_else(|| parse_structured_json(agent, &json))
+                parse_antigravity_event_json(&json).or_else(|| parse_structured_json(&json))
             {
                 return events;
             }
@@ -427,27 +395,7 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                 }
             }
             if let Some(usage) = res.get("usage") {
-                let input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let total_tokens = usage
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(input_tokens + output_tokens);
-                if input_tokens > 0 || output_tokens > 0 || total_tokens > 0 {
-                    out.push(EventPayload::UsageUpdated {
-                        turn: 1,
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        estimated_cost_usd: None,
-                    });
-                }
+                push_usage_event(usage, 1, None, &mut out);
             }
             Some(out)
         }
@@ -455,9 +403,10 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
             let su = json.get("step_update")?;
             let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
             let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+            let delta = su.get("text_delta").and_then(Value::as_str);
 
             // Stream live token-by-token text_delta into coalesced assistant message bubbles.
-            if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+            if let Some(delta) = delta {
                 if !delta.is_empty() && step_type != "thinking" {
                     let message_id = su
                         .get("step_index")
@@ -469,29 +418,20 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                         delta: delta.to_string(),
                     });
                 }
-                if state == "DONE" {
-                    if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
-                        if !thought.trim().is_empty() {
-                            out.push(EventPayload::Thinking {
-                                text: thought.to_string(),
-                            });
-                        }
-                    }
-                }
-                return Some(out);
             }
 
-            if matches!(
-                step_type,
-                "agent_response" | "thinking" | "planner_response"
-            ) {
+            if delta.is_some()
+                || matches!(step_type, "agent_response" | "thinking" | "planner_response")
+            {
                 if state == "DONE" {
-                    if let Some(thought) = su.get("thinking").and_then(Value::as_str) {
-                        if !thought.trim().is_empty() {
-                            out.push(EventPayload::Thinking {
-                                text: thought.to_string(),
-                            });
-                        }
+                    if let Some(thought) = su
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        out.push(EventPayload::Thinking {
+                            text: thought.to_string(),
+                        });
                     }
                 }
                 return Some(out);
@@ -519,23 +459,50 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
             Some(out)
         }
         "error" => {
-            let msg = json
-                .get("message")
-                .or_else(|| json.pointer("/error/message"))
-                .and_then(Value::as_str)
-                .unwrap_or("Antigravity reported an error")
-                .to_string();
-            out.push(EventPayload::SystemNotice {
-                level: NoticeLevel::Error,
-                message: msg,
-            });
+            push_error_notice(json, "Antigravity reported an error", &mut out);
             Some(out)
         }
         _ => None,
     }
 }
 
-fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPayload>> {
+fn push_error_notice(json: &Value, default_msg: &str, out: &mut Vec<EventPayload>) {
+    let msg = json
+        .get("message")
+        .or_else(|| json.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .unwrap_or(default_msg)
+        .to_string();
+    out.push(EventPayload::SystemNotice {
+        level: NoticeLevel::Error,
+        message: msg,
+    });
+}
+
+fn push_usage_event(
+    usage: &Value,
+    turn: u32,
+    estimated_cost_usd: Option<f64>,
+    out: &mut Vec<EventPayload>,
+) {
+    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input_tokens + output_tokens);
+    if input_tokens > 0 || output_tokens > 0 || total_tokens > 0 || estimated_cost_usd.is_some() {
+        out.push(EventPayload::UsageUpdated {
+            turn,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            estimated_cost_usd,
+        });
+    }
+}
+
+fn parse_structured_json(json: &Value) -> Option<Vec<EventPayload>> {
     let event_type = json.get("type")?.as_str()?;
     let mut out = Vec::new();
 
@@ -768,28 +735,12 @@ fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPay
                 }
             }
             if let Some(usage) = json.get("usage") {
-                let input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 let turns = json.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32;
                 let cost = json
                     .get("total_cost_usd")
                     .or_else(|| json.get("cost_usd"))
                     .and_then(Value::as_f64);
-                if input_tokens > 0 || output_tokens > 0 || cost.is_some() {
-                    out.push(EventPayload::UsageUpdated {
-                        turn: turns,
-                        input_tokens,
-                        output_tokens,
-                        total_tokens: input_tokens + output_tokens,
-                        estimated_cost_usd: cost,
-                    });
-                }
+                push_usage_event(usage, turns, cost, &mut out);
             }
         }
         "system" => {
@@ -807,18 +758,7 @@ fn parse_structured_json(_agent: AgentKind, json: &Value) -> Option<Vec<EventPay
                 message: msg,
             });
         }
-        "error" => {
-            let msg = json
-                .get("message")
-                .or_else(|| json.pointer("/error/message"))
-                .and_then(Value::as_str)
-                .unwrap_or("agent reported an error")
-                .to_string();
-            out.push(EventPayload::SystemNotice {
-                level: NoticeLevel::Error,
-                message: msg,
-            });
-        }
+        "error" => push_error_notice(json, "agent reported an error", &mut out),
         _ => return None,
     }
 

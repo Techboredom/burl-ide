@@ -168,8 +168,23 @@ function serverTemplateToLocal(t: UserJobTemplate): JobTemplate {
   };
 }
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia(query).matches : true
+  );
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    setMatches(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [query]);
+  return matches;
+}
+
 export function App() {
   const initialLayout = useMemo(loadLayout, []);
+  const isDesktop = useMediaQuery("(min-width: 1024px)");
 
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
@@ -274,12 +289,6 @@ export function App() {
     };
   }, [draggingSplit]);
 
-  // Tick every second so active job durations stay live
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
   useEffect(() => {
     if (!profileMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
@@ -328,6 +337,17 @@ export function App() {
   }, []);
 
   const { jobs, connectionState } = useDashboardStream(authReady);
+
+  // Tick every second only while at least one job is active on the jobs view;
+  // otherwise refresh relative timestamps once a minute.
+  const hasJobs = jobs.length > 0;
+  const hasActiveJobs = useMemo(() => jobs.some((j) => isActiveStatus(j.status)), [jobs]);
+  useEffect(() => {
+    if (!authReady || workspaceMode !== "jobs" || !hasJobs) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), hasActiveJobs ? 1000 : 60_000);
+    return () => window.clearInterval(id);
+  }, [authReady, workspaceMode, hasJobs, hasActiveJobs]);
 
   const handleDesktopAlertsChange = (enabled: boolean) => {
     setDesktopAlertsEnabled(enabled);
@@ -864,7 +884,7 @@ export function App() {
     }
 
     return cmds;
-  }, [splitView, sidebarCollapsed, selectedJob, jobs]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [splitView, sidebarCollapsed, selectedJob, jobs]);
 
   if (needsAuth) {
     const oidcEnabled = Boolean(healthInfo?.oidc_enabled);
@@ -1786,43 +1806,34 @@ export function App() {
 
               {/* Active IDE Content Area */}
               <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-                {splitView ? (
-                  <>
-                    {/* Desktop Split View (lg+): Draggable split with Code/Diff/Terminal on left, Timeline on right */}
+                {splitView && isDesktop ? (
+                  /* Desktop Split View (lg+): Draggable split with Code/Diff/Terminal on left, Timeline on right */
+                  <div
+                    ref={splitContainerRef}
+                    className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                  >
                     <div
-                      ref={splitContainerRef}
-                      className="hidden min-h-0 min-w-0 flex-1 overflow-hidden lg:flex"
+                      style={{ width: `${splitRatio * 100}%` }}
+                      className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
                     >
-                      <div
-                        style={{ width: `${splitRatio * 100}%` }}
-                        className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
-                      >
-                        {renderIdeToolPane(rightPaneTab)}
-                      </div>
-                      <div
-                        role="separator"
-                        aria-orientation="vertical"
-                        onMouseDown={() => setDraggingSplit(true)}
-                        onDoubleClick={() => setSplitRatio(0.5)}
-                        title="Drag to resize · Double-click to reset 50/50"
-                        className={`w-1.5 shrink-0 cursor-col-resize border-x border-zinc-800/80 transition ${
-                          draggingSplit
-                            ? "bg-amber-500/60"
-                            : "bg-zinc-900 hover:bg-amber-500/40"
-                        }`}
-                      />
-                      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                        {renderTimelinePane()}
-                      </div>
+                      {renderIdeToolPane(rightPaneTab)}
                     </div>
-
-                    {/* Smaller screens fall back to single activeTab */}
-                    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden lg:hidden">
-                      {activeTab === "timeline"
-                        ? renderTimelinePane()
-                        : renderIdeToolPane(activeTab)}
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      onMouseDown={() => setDraggingSplit(true)}
+                      onDoubleClick={() => setSplitRatio(0.5)}
+                      title="Drag to resize · Double-click to reset 50/50"
+                      className={`w-1.5 shrink-0 cursor-col-resize border-x border-zinc-800/80 transition ${
+                        draggingSplit
+                          ? "bg-amber-500/60"
+                          : "bg-zinc-900 hover:bg-amber-500/40"
+                      }`}
+                    />
+                    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                      {renderTimelinePane()}
                     </div>
-                  </>
+                  </div>
                 ) : (
                   <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                     {activeTab === "timeline"

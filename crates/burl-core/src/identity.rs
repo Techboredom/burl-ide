@@ -27,16 +27,6 @@ impl Role {
         }
     }
 
-    pub fn priority(self) -> u8 {
-        match self {
-            Self::Viewer => 1,
-            Self::Approver => 2,
-            Self::Developer => 3,
-            Self::Operator => 4,
-            Self::Admin => 5,
-        }
-    }
-
     /// Can manage team-wide settings (model providers, runtimes, policies, notifications, global credentials)
     /// and view control-plane audit logs.
     pub fn can_manage_system(self) -> bool {

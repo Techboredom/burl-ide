@@ -1,8 +1,9 @@
-use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::{path_glob_match, BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use tokio::process::Command;
 
 const MAX_OUTPUT_BYTES: usize = 32_768;
@@ -28,11 +29,14 @@ const IGNORED_DIRS: &[&str] = &[
 /// Extra worker-side secret env vars stripped from agent-spawned child commands.
 const WORKER_SECRET_ENVS: &[&str] = &["BURL_WORKER_TOKEN"];
 
+fn canonical_root(workspace_root: &Path) -> PathBuf {
+    std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf())
+}
+
 /// Resolves `rel_or_abs` ensuring the resulting path is strictly contained
 /// within `workspace_root` (preventing path traversal outside the worktree).
 pub fn resolve_jailed_path(workspace_root: &Path, input: &str) -> Result<PathBuf> {
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_root = canonical_root(workspace_root);
 
     let candidate = Path::new(input);
     let combined = if candidate.is_absolute() {
@@ -109,9 +113,8 @@ fn entry_stays_in_root(canonical_root: &Path, entry: &std::fs::DirEntry) -> Opti
     }
 }
 
-/// Returns `true` if a tool is strictly read-only and safe to execute concurrently
-/// in parallel batches within a turn (excluding policy-gated `web_fetch`).
-pub fn is_parallel_read_only_tool(name: &str) -> bool {
+/// Returns `true` if a tool is strictly read-only and permitted inside delegated sub-agents.
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
         "list_dir"
@@ -120,8 +123,14 @@ pub fn is_parallel_read_only_tool(name: &str) -> bool {
             | "grep_search"
             | "git_status"
             | "git_diff"
-            | "spawn_subagent"
+            | "web_fetch"
     )
+}
+
+/// Returns `true` if a tool is strictly read-only and safe to execute concurrently
+/// in parallel batches within a turn (excluding policy-gated `web_fetch`).
+pub fn is_parallel_read_only_tool(name: &str) -> bool {
+    (is_read_only_tool(name) && name != "web_fetch") || name == "spawn_subagent"
 }
 
 /// Returns `true` if a tool mutates workspace files and should be policy-checked and file-audited.
@@ -333,7 +342,7 @@ pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value)
     };
 
     match result {
-        Ok(out) => (truncate_output(out), false),
+        Ok(out) => (truncate_utf8(&out, MAX_OUTPUT_BYTES, "\n… [truncated]"), false),
         Err(e) => (format!("Error: {e}"), true),
     }
 }
@@ -341,8 +350,7 @@ pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value)
 fn tool_list_dir(workspace_root: &Path, input: &Value) -> Result<String> {
     let rel = input.get("path").and_then(Value::as_str).unwrap_or(".");
     let dir = resolve_jailed_path(workspace_root, rel)?;
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_root = canonical_root(workspace_root);
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
@@ -372,19 +380,32 @@ fn tool_find_files(workspace_root: &Path, input: &Value) -> Result<String> {
         .unwrap_or(DEFAULT_FIND_RESULTS);
 
     let start_dir = resolve_jailed_path(workspace_root, rel)?;
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root = canonical_root(workspace_root);
 
+    let pattern_lower = pattern.to_ascii_lowercase();
     let match_against_path = pattern.contains('/');
     let mut found = Vec::new();
-    find_walk(
-        &canonical_root,
-        &start_dir,
-        pattern,
-        match_against_path,
-        max_results,
-        &mut found,
-    );
+    walk_jailed_files(&root, &start_dir, &mut |_path, name, rel_path| {
+        if found.len() >= max_results {
+            return false;
+        }
+        let rel_lower = rel_path.to_ascii_lowercase();
+        let candidate = if match_against_path {
+            rel_lower.as_str()
+        } else {
+            name
+        };
+        let matched = if match_against_path {
+            path_glob_match(&pattern_lower, candidate)
+        } else {
+            path_glob_match(&pattern_lower, &candidate.to_ascii_lowercase())
+                || path_glob_match(&pattern_lower, &rel_lower)
+        };
+        if matched {
+            found.push(rel_path.to_string());
+        }
+        found.len() < max_results
+    });
     found.sort();
     if found.is_empty() {
         Ok(format!("No files matched pattern '{pattern}'."))
@@ -398,24 +419,17 @@ fn tool_find_files(workspace_root: &Path, input: &Value) -> Result<String> {
     }
 }
 
-fn find_walk(
+/// Walks files strictly inside `root` (skipping `IGNORED_DIRS` and escaping symlinks).
+/// Return `false` from `on_file` to stop traversal early.
+fn walk_jailed_files(
     root: &Path,
     dir: &Path,
-    pattern: &str,
-    match_against_path: bool,
-    max_results: usize,
-    found: &mut Vec<String>,
-) {
-    if found.len() >= max_results {
-        return;
-    }
+    on_file: &mut impl FnMut(&Path, &str, &str) -> bool,
+) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return true;
     };
     for entry in entries.flatten() {
-        if found.len() >= max_results {
-            break;
-        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -426,80 +440,21 @@ fn find_walk(
             continue;
         };
         if is_dir {
-            find_walk(root, &path, pattern, match_against_path, max_results, found);
+            if !walk_jailed_files(root, &path, on_file) {
+                return false;
+            }
         } else if is_file {
             let rel_path = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let candidate = if match_against_path {
-                rel_path.as_str()
-            } else {
-                name_str.as_ref()
-            };
-            if glob_match(pattern, candidate)
-                || (!match_against_path && glob_match(pattern, &rel_path))
-            {
-                found.push(rel_path);
+            if !on_file(&path, name_str.as_ref(), &rel_path) {
+                return false;
             }
         }
     }
-}
-
-/// Lightweight glob matcher supporting `*` (single segment), `**` (recursive segments), and `?`.
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_match_inner(&p, &t, 0, 0)
-}
-
-fn glob_match_inner(p: &[char], t: &[char], mut pi: usize, mut ti: usize) -> bool {
-    while pi < p.len() {
-        if p[pi] == '*' {
-            // Check for `**`
-            if pi + 1 < p.len() && p[pi + 1] == '*' {
-                let mut next_pi = pi + 2;
-                if next_pi < p.len() && p[next_pi] == '/' {
-                    next_pi += 1;
-                }
-                if next_pi == p.len() {
-                    return true;
-                }
-                for skip in ti..=t.len() {
-                    if glob_match_inner(p, t, next_pi, skip) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                // Single `*`: match any non-'/' characters
-                let next_pi = pi + 1;
-                for skip in ti..=t.len() {
-                    if skip > ti && t[skip - 1] == '/' {
-                        break;
-                    }
-                    if glob_match_inner(p, t, next_pi, skip) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        } else if p[pi] == '?' {
-            if ti >= t.len() || t[ti] == '/' {
-                return false;
-            }
-            pi += 1;
-            ti += 1;
-        } else {
-            if ti >= t.len() || p[pi].to_ascii_lowercase() != t[ti].to_ascii_lowercase() {
-                return false;
-            }
-            pi += 1;
-            ti += 1;
-        }
-    }
-    ti == t.len()
+    true
 }
 
 fn tool_read_file(workspace_root: &Path, input: &Value) -> Result<String> {
@@ -554,6 +509,34 @@ fn tool_write_file(workspace_root: &Path, input: &Value) -> Result<String> {
     Ok(format!("Wrote {} bytes to {rel}", content.len()))
 }
 
+fn apply_exact_edit(
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+    rel: &str,
+    context: Option<&str>,
+) -> Result<String> {
+    let count = content.matches(old_text).count();
+    let prefix = context.map(|c| format!("{c}: ")).unwrap_or_default();
+    let suffix = if context.is_some() {
+        " (file left unchanged)"
+    } else {
+        "; provide more surrounding context"
+    };
+    if count == 0 {
+        return Err(BurlError::Agent(format!(
+            "{prefix}old_text not found in '{rel}'{}",
+            if context.is_some() { " (file left unchanged)" } else { "" }
+        )));
+    }
+    if count > 1 {
+        return Err(BurlError::Agent(format!(
+            "{prefix}old_text matched {count} times in '{rel}'{suffix}"
+        )));
+    }
+    Ok(content.replacen(old_text, new_text, 1))
+}
+
 fn tool_edit_file(workspace_root: &Path, input: &Value) -> Result<String> {
     let rel = input
         .get("path")
@@ -570,17 +553,7 @@ fn tool_edit_file(workspace_root: &Path, input: &Value) -> Result<String> {
 
     let path = resolve_jailed_path(workspace_root, rel)?;
     let content = std::fs::read_to_string(&path)?;
-    let occurrences = content.matches(old_text).count();
-    if occurrences == 0 {
-        return Err(BurlError::Agent(format!("old_text not found in '{rel}'")));
-    }
-    if occurrences > 1 {
-        return Err(BurlError::Agent(format!(
-            "old_text matched {occurrences} times in '{rel}'; provide more surrounding context"
-        )));
-    }
-
-    let updated = content.replacen(old_text, new_text, 1);
+    let updated = apply_exact_edit(&content, old_text, new_text, rel, None)?;
     std::fs::write(&path, updated)?;
     Ok(format!("Successfully updated {rel}"))
 }
@@ -613,18 +586,8 @@ fn tool_apply_patch(workspace_root: &Path, input: &Value) -> Result<String> {
                 .ok_or_else(|| {
                     BurlError::InvalidRequest(format!("edits[{idx}] missing 'new_text'"))
                 })?;
-            let count = working.matches(old_text).count();
-            if count == 0 {
-                return Err(BurlError::Agent(format!(
-                    "apply_patch failed at edits[{idx}]: old_text not found in '{rel}' (file left unchanged)"
-                )));
-            }
-            if count > 1 {
-                return Err(BurlError::Agent(format!(
-                    "apply_patch failed at edits[{idx}]: old_text matched {count} times in '{rel}' (file left unchanged)"
-                )));
-            }
-            working = working.replacen(old_text, new_text, 1);
+            let ctx = format!("apply_patch failed at edits[{idx}]");
+            working = apply_exact_edit(&working, old_text, new_text, rel, Some(&ctx))?;
         }
         std::fs::write(&path, working)?;
         return Ok(format!("Applied {} edit hunk(s) to {rel}", edits.len()));
@@ -751,8 +714,7 @@ fn tool_delete_file(workspace_root: &Path, input: &Value) -> Result<String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| BurlError::InvalidRequest("delete_file requires 'path'".into()))?;
     let path = resolve_jailed_path(workspace_root, rel)?;
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_root = canonical_root(workspace_root);
     if path == canonical_root {
         return Err(BurlError::Agent("cannot delete workspace root".into()));
     }
@@ -787,62 +749,38 @@ fn tool_grep_search(workspace_root: &Path, input: &Value) -> Result<String> {
     }
     let rel = input.get("path").and_then(Value::as_str).unwrap_or(".");
     let start_dir = resolve_jailed_path(workspace_root, rel)?;
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root = canonical_root(workspace_root);
 
     let query_lower = query.to_lowercase();
     let mut matches = Vec::new();
-    grep_walk(&canonical_root, &start_dir, &query_lower, &mut matches);
+    walk_jailed_files(&root, &start_dir, &mut |path, _name, rel_path| {
+        if matches.len() >= MAX_GREP_MATCHES {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return true;
+        };
+        if meta.len() > 512 * 1024 {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return true;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&query_lower) {
+                matches.push(format!("{rel_path}:{}: {}", idx + 1, line.trim()));
+                if matches.len() >= MAX_GREP_MATCHES {
+                    return false;
+                }
+            }
+        }
+        true
+    });
 
     if matches.is_empty() {
         Ok(format!("No matches found for '{query}'."))
     } else {
         Ok(matches.join("\n"))
-    }
-}
-
-fn grep_walk(root: &Path, dir: &Path, query_lower: &str, matches: &mut Vec<String>) {
-    if matches.len() >= MAX_GREP_MATCHES {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if matches.len() >= MAX_GREP_MATCHES {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if IGNORED_DIRS.contains(&name_str.as_ref()) {
-            continue;
-        }
-        let Some((is_dir, is_file)) = entry_stays_in_root(root, &entry) else {
-            continue;
-        };
-        if is_dir {
-            grep_walk(root, &path, query_lower, matches);
-        } else if is_file {
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if meta.len() > 512 * 1024 {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let rel = path.strip_prefix(root).unwrap_or(&path).display();
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(query_lower) {
-                    matches.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
-                    if matches.len() >= MAX_GREP_MATCHES {
-                        break;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -861,45 +799,51 @@ fn sanitized_command(program: &str, workspace_root: &Path) -> Command {
     cmd
 }
 
-async fn tool_git_status(workspace_root: &Path, input: &Value) -> Result<String> {
-    let short = input.get("short").and_then(Value::as_bool).unwrap_or(true);
+async fn run_git_readonly(
+    workspace_root: &Path,
+    args: &[String],
+    label: &str,
+    empty_msg: &str,
+) -> Result<String> {
     let mut cmd = sanitized_command("git", workspace_root);
-    if short {
-        cmd.args(["status", "--porcelain=v1", "-b"]);
-    } else {
-        cmd.arg("status");
-    }
+    cmd.args(args);
     let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
         .await
-        .map_err(|_| BurlError::Agent("git status timed out".into()))??;
+        .map_err(|_| BurlError::Agent(format!("{label} timed out")))??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(BurlError::Agent(format!(
-            "git status failed: {}",
+            "{label} failed: {}",
             stderr.trim()
         )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if stdout.trim().is_empty() {
-        Ok("Working tree clean.".to_string())
+        Ok(empty_msg.to_string())
     } else {
         Ok(stdout)
     }
 }
 
+async fn tool_git_status(workspace_root: &Path, input: &Value) -> Result<String> {
+    let short = input.get("short").and_then(Value::as_bool).unwrap_or(true);
+    let args: Vec<String> = if short {
+        vec!["status".into(), "--porcelain=v1".into(), "-b".into()]
+    } else {
+        vec!["status".into()]
+    };
+    run_git_readonly(workspace_root, &args, "git status", "Working tree clean.").await
+}
+
 async fn tool_git_diff(workspace_root: &Path, input: &Value) -> Result<String> {
-    let staged = input
-        .get("staged")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let staged = input.get("staged").and_then(Value::as_bool).unwrap_or(false);
     let stat = input.get("stat").and_then(Value::as_bool).unwrap_or(false);
-    let mut cmd = sanitized_command("git", workspace_root);
-    cmd.arg("diff");
+    let mut args = vec!["diff".to_string()];
     if staged {
-        cmd.arg("--cached");
+        args.push("--cached".to_string());
     }
     if stat {
-        cmd.arg("--stat");
+        args.push("--stat".to_string());
     }
     if let Some(rel) = input
         .get("path")
@@ -912,34 +856,17 @@ async fn tool_git_diff(workspace_root: &Path, input: &Value) -> Result<String> {
                 "git_diff 'path' cannot start with '-'".into(),
             ));
         }
-        // Verify path stays jailed inside workspace
         let resolved = resolve_jailed_path(workspace_root, rel)?;
-        let canonical_root =
-            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let root = canonical_root(workspace_root);
         let safe_rel = resolved
-            .strip_prefix(&canonical_root)
+            .strip_prefix(&root)
             .unwrap_or(&resolved)
             .to_string_lossy()
             .to_string();
-        cmd.arg("--").arg(safe_rel);
+        args.push("--".to_string());
+        args.push(safe_rel);
     }
-
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| BurlError::Agent("git diff timed out".into()))??;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(BurlError::Agent(format!(
-            "git diff failed: {}",
-            stderr.trim()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if stdout.trim().is_empty() {
-        Ok("No differences.".to_string())
-    } else {
-        Ok(stdout)
-    }
+    run_git_readonly(workspace_root, &args, "git diff", "No differences.").await
 }
 
 async fn tool_web_fetch(input: &Value) -> Result<String> {
@@ -961,11 +888,18 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
 
     let mut current_url = validate_fetch_url(raw_url, allow_local).await?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Burl-Agent/0.1")
-        .build()
+    static WEB_FETCH_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
+        OnceLock::new();
+    let client = WEB_FETCH_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("Burl-Agent/0.1")
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
         .map_err(|e| BurlError::Agent(format!("web_fetch client error: {e}")))?;
 
     for hop in 0..=MAX_WEB_FETCH_REDIRECTS {
@@ -1024,16 +958,8 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
             raw_text
         };
 
-        let mut out = format!("status: {status}\nurl: {current_url}\n---\n{cleaned}");
-        if out.len() > max_bytes {
-            let mut end = max_bytes;
-            while end > 0 && !out.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.truncate(end);
-            out.push_str("\n… [truncated]");
-        }
-        return Ok(out);
+        let out = format!("status: {status}\nurl: {current_url}\n---\n{cleaned}");
+        return Ok(truncate_utf8(&out, max_bytes, "\n… [truncated]"));
     }
 
     Err(BurlError::Agent("web_fetch failed unexpectedly".into()))
@@ -1137,8 +1063,9 @@ fn is_blocked_ssrf_v6(ip: Ipv6Addr) -> bool {
 }
 
 fn strip_html_to_text(html: &str) -> String {
-    // Drop <script>...</script> and <style>...</style> blocks, then strip remaining tags
-    let lower = html.to_lowercase();
+    // Drop <script>...</script> and <style>...</style> blocks, then strip remaining tags.
+    // ASCII-only lowercasing preserves 1:1 byte offsets with `html` for all Unicode characters.
+    let lower = html.to_ascii_lowercase();
     let mut cleaned = String::with_capacity(html.len().min(32_768));
     let mut idx = 0usize;
     let bytes = html.as_bytes();
@@ -1213,17 +1140,15 @@ async fn tool_run_command(workspace_root: &Path, input: &Value) -> Result<String
     Ok(combined)
 }
 
-fn truncate_output(mut s: String) -> String {
-    if s.len() <= MAX_OUTPUT_BYTES {
-        return s;
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
     }
-    let mut end = MAX_OUTPUT_BYTES;
-    while !s.is_char_boundary(end) && end > 0 {
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    s.truncate(end);
-    s.push_str("\n… [truncated]");
-    s
+    format!("{}{suffix}", &s[..end])
 }
 
 #[cfg(test)]
@@ -1384,5 +1309,16 @@ mod tests {
         assert!(validate_fetch_url("http://127.0.0.1:8080/ok", true)
             .await
             .is_ok());
+    }
+
+    #[test]
+    fn strip_html_handles_non_ascii_case_expansion_without_panic() {
+        // Turkish capital I with dot ('İ') changes UTF-8 byte length under Unicode to_lowercase()
+        let html = "<html><style>body{color:red}</style><p>İstanbul &amp; <script>bad()</script>OK</p></html>";
+        let text = strip_html_to_text(html);
+        assert!(text.contains("İstanbul"));
+        assert!(text.contains("OK"));
+        assert!(!text.contains("bad()"));
+        assert!(!text.contains("color:red"));
     }
 }

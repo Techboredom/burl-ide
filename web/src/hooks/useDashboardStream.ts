@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../api";
 import type { DashboardMessage, Job } from "../types";
 
-export type ConnectionState = "connecting" | "connected" | "reconnecting";
+type ConnectionState = "connecting" | "connected" | "reconnecting";
 
 export function useDashboardStream(enabled: boolean) {
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -75,5 +75,5 @@ export function useDashboardStream(enabled: boolean) {
     };
   }, [enabled]);
 
-  return { jobs, setJobs, connectionState };
+  return { jobs, connectionState };
 }

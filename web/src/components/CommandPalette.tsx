@@ -66,7 +66,6 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     setQuery("");
-    setSelectedIdx(0);
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [open, mode]);
 
@@ -127,7 +126,7 @@ export function CommandPalette({
 
   useEffect(() => {
     setSelectedIdx(0);
-  }, [query, mode]);
+  }, [open, query, mode]);
 
   const triggerSelected = (idx: number) => {
     if (mode === "files") {

@@ -1,3 +1,4 @@
+use crate::{parse_dt, parse_uuid};
 use burl_core::{
     AgentKind, ApiTokenPublic, BurlError, ControlPlaneAuditEvent, JobVisibility,
     NewControlPlaneAuditEvent, Result, Role, SessionRecord, User, UserJobTemplate,
@@ -6,16 +7,6 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row, SqlitePool};
 use std::str::FromStr;
 use uuid::Uuid;
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| BurlError::Store(format!("invalid identity timestamp '{raw}': {e}")))
-}
-
-fn parse_uuid(raw: &str, label: &str) -> Result<Uuid> {
-    Uuid::parse_str(raw).map_err(|e| BurlError::Store(format!("invalid {label} uuid '{raw}': {e}")))
-}
 
 fn sanitize_username(raw: &str) -> String {
     let cleaned: String = raw

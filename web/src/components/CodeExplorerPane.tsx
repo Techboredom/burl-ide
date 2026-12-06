@@ -113,19 +113,8 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   }, [expanded, loadDir]);
 
   useEffect(() => {
-    setDirMap({});
-    setExpanded(new Set(["."]));
-    setSelectedPath(null);
-    setContent("");
-    setSavedContent("");
-    setIsBinary(false);
-    setError(null);
-    setCreateKind(null);
-    setRenamingPath(null);
-    setConfirmDeletePath(null);
-    setSearchMatches([]);
     void loadDir(".");
-  }, [jobId, loadDir]);
+  }, [loadDir]);
 
   // Triggered by Cmd/Ctrl+Shift+F from App
   useEffect(() => {
@@ -201,18 +190,19 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   }, [openFileRequest, openFile]);
 
   const toggleDir = (dirPath: string) => {
+    const isOpening = !expanded.has(dirPath);
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) {
         next.delete(dirPath);
       } else {
         next.add(dirPath);
-        if (!dirMap[dirPath]) {
-          void loadDir(dirPath);
-        }
       }
       return next;
     });
+    if (isOpening && !dirMap[dirPath]) {
+      void loadDir(dirPath);
+    }
   };
 
   const handleSave = useCallback(async () => {

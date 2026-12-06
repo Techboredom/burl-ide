@@ -11,12 +11,12 @@ use std::collections::HashMap;
 pub enum ServerToWorker {
     /// Initial job bootstrap payload sent immediately after the worker connects and sends `Ready`.
     Init {
-        job: Job,
+        job: Box<Job>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         existing_checkpoint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         followup_prompt: Option<String>,
-        routing: NativeRoutingConfig,
+        routing: Box<NativeRoutingConfig>,
         #[serde(default)]
         policy_rules: Vec<PolicyRule>,
         #[serde(default)]

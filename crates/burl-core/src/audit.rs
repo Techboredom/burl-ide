@@ -142,7 +142,7 @@ pub struct PolicyDecision {
 }
 
 impl PolicyDecision {
-    pub fn allowed_default() -> Self {
+    fn allowed_default() -> Self {
         Self {
             action: PolicyAction::Allow,
             rule_id: None,
@@ -218,21 +218,17 @@ impl PolicyEngine {
         &self.rules
     }
 
-    pub fn evaluate_command(&self, command: &str) -> PolicyDecision {
-        let mut winning: Option<&PolicyRule> = None;
-        for rule in &self.rules {
-            if !rule.enabled || rule.target != PolicyTarget::Command {
-                continue;
-            }
-            if command_pattern_match(&rule.pattern, command) {
-                if winning
-                    .as_ref()
-                    .is_none_or(|cur| rule.action.priority() > cur.action.priority())
-                {
-                    winning = Some(rule);
-                }
-            }
-        }
+    fn evaluate(
+        &self,
+        target: PolicyTarget,
+        label: &str,
+        matches_rule: impl Fn(&PolicyRule) -> bool,
+    ) -> PolicyDecision {
+        let winning = self
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.target == target && matches_rule(r))
+            .max_by_key(|r| r.action.priority());
         match winning {
             Some(rule) => PolicyDecision {
                 action: rule.action,
@@ -241,40 +237,23 @@ impl PolicyEngine {
                 reason: rule
                     .description
                     .clone()
-                    .unwrap_or_else(|| format!("Matched command rule '{}'", rule.pattern)),
+                    .unwrap_or_else(|| format!("Matched {label} rule '{}'", rule.pattern)),
             },
             None => PolicyDecision::allowed_default(),
         }
     }
 
+    pub fn evaluate_command(&self, command: &str) -> PolicyDecision {
+        self.evaluate(PolicyTarget::Command, "command", |r| {
+            command_pattern_match(&r.pattern, command)
+        })
+    }
+
     pub fn evaluate_path(&self, path: &str) -> PolicyDecision {
         let normalized = normalize_rel_path(path);
-        let mut winning: Option<&PolicyRule> = None;
-        for rule in &self.rules {
-            if !rule.enabled || rule.target != PolicyTarget::Path {
-                continue;
-            }
-            if path_glob_match(&rule.pattern, &normalized) {
-                if winning
-                    .as_ref()
-                    .is_none_or(|cur| rule.action.priority() > cur.action.priority())
-                {
-                    winning = Some(rule);
-                }
-            }
-        }
-        match winning {
-            Some(rule) => PolicyDecision {
-                action: rule.action,
-                rule_id: Some(rule.id.clone()),
-                rule_name: Some(rule.name.clone()),
-                reason: rule
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| format!("Matched path rule '{}'", rule.pattern)),
-            },
-            None => PolicyDecision::allowed_default(),
-        }
+        self.evaluate(PolicyTarget::Path, "path", |r| {
+            path_glob_match(&r.pattern, &normalized)
+        })
     }
 }
 
@@ -302,7 +281,7 @@ pub fn path_glob_match(pattern: &str, text: &str) -> bool {
 
 /// Command pattern matcher: case-insensitive glob if pattern contains `*` or `?`,
 /// otherwise case-insensitive substring match.
-pub fn command_pattern_match(pattern: &str, command: &str) -> bool {
+fn command_pattern_match(pattern: &str, command: &str) -> bool {
     let pat = pattern.trim().to_ascii_lowercase();
     if pat.is_empty() {
         return false;
@@ -538,17 +517,21 @@ pub struct JobAuditSummary {
     pub chain: AuditChainVerification,
 }
 
+fn finish_sha256_hex(ctx: Context) -> String {
+    use std::fmt::Write as _;
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 /// Computes lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut ctx = Context::new(&SHA256);
     ctx.update(bytes);
-    let digest = ctx.finish();
-    let mut hex = String::with_capacity(64);
-    for b in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    finish_sha256_hex(ctx)
 }
 
 fn push_field(ctx: &mut Context, label: &str, val: &str) {
@@ -598,14 +581,7 @@ pub fn compute_command_entry_hash(cmd: &JobCommandRun) -> String {
         "policy_rule",
         cmd.policy_rule.as_deref().unwrap_or(""),
     );
-
-    let digest = ctx.finish();
-    let mut hex = String::with_capacity(64);
-    for b in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    finish_sha256_hex(ctx)
 }
 
 /// Computes the deterministic SHA-256 hash linking a file change entry to `prev_hash`.
@@ -650,14 +626,7 @@ pub fn compute_file_change_entry_hash(fc: &JobFileChange) -> String {
         fc.policy_rule.as_deref().unwrap_or(""),
     );
     push_field(&mut ctx, "created_at", &fc.created_at.to_rfc3339());
-
-    let digest = ctx.finish();
-    let mut hex = String::with_capacity(64);
-    for b in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    finish_sha256_hex(ctx)
 }
 
 /// Verifies the contiguous per-job SHA-256 hash chain across both command runs and file changes.
@@ -691,9 +660,8 @@ pub fn verify_job_audit_chain(
     }
 
     let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
-    let mut expected_seq: i64 = 1;
 
-    for (seq, entry) in &entries {
+    for (expected_seq, (seq, entry)) in (1_i64..).zip(entries.iter()) {
         if *seq != expected_seq {
             return AuditChainVerification {
                 valid: false,
@@ -744,7 +712,6 @@ pub fn verify_job_audit_chain(
         }
 
         expected_prev = recomputed;
-        expected_seq += 1;
     }
 
     AuditChainVerification {

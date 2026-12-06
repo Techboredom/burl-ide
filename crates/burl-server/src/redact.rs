@@ -25,20 +25,14 @@ impl SecretRedactor {
             .collect();
 
         // Automatically capture sensitive process environment variables
-        for env_key in [
-            "BURL_TOKEN",
-            "BURL_WEBHOOK_URL",
-            "BURL_WEBHOOK_SECRET",
-            "BURL_DATABASE_URL",
-            "BURL_ENCRYPTION_KEY",
-            "POSTGRES_PASSWORD",
+        for env_key in burl_core::CONTROL_PLANE_SECRET_ENVS.iter().copied().chain([
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "BURL_LLM_API_KEY",
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "GITLAB_TOKEN",
-        ] {
+        ]) {
             if let Ok(val) = std::env::var(env_key) {
                 let trimmed = val.trim();
                 if trimmed.len() >= 8 {

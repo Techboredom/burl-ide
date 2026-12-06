@@ -47,15 +47,6 @@ fn split_command(raw: &str) -> Option<(String, Vec<String>)> {
 
 /// Runs a job through an Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server,
 /// supporting HITL permission approvals, pause/resume, and steering follow-up turns.
-pub async fn run_acp_job(
-    job: &Job,
-    workspace_dir: PathBuf,
-    event_tx: mpsc::Sender<EventPayload>,
-    control: AgentControl,
-) -> Result<()> {
-    run_acp_job_with_config(job, workspace_dir, None, &[], &std::collections::BTreeMap::new(), event_tx, control).await
-}
-
 pub async fn run_acp_job_with_config(
     job: &Job,
     workspace_dir: PathBuf,
@@ -90,8 +81,9 @@ pub async fn run_acp_job_with_config(
     for secret_key in CONTROL_PLANE_SECRET_ENVS {
         std_cmd.env_remove(secret_key);
     }
+    std_cmd.env_remove("BURL_WORKER_TOKEN");
     for (k, v) in extra_env {
-        if !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+        if !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) && k != "BURL_WORKER_TOKEN" {
             std_cmd.env(k, v);
         }
     }
@@ -351,10 +343,10 @@ async fn wait_for_response(
             }
             _ = flush_interval.tick() => {
                 if msg_buf.contains("\n\n") || msg_buf.len() > 600 {
-                    flush_message_buf(msg_buf, event_tx).await;
+                    flush_text_buf(msg_buf, event_tx, false).await;
                 }
                 if thought_buf.contains("\n\n") || thought_buf.len() > 600 {
-                    flush_thought_buf(thought_buf, event_tx).await;
+                    flush_text_buf(thought_buf, event_tx, true).await;
                 }
             }
             line_res = stdout_lines.next_line() => {
@@ -432,13 +424,13 @@ async fn handle_session_update(
 
     match kind {
         "agent_message_chunk" => {
-            flush_thought_buf(thought_buf, event_tx).await;
+            flush_text_buf(thought_buf, event_tx, true).await;
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
                 msg_buf.push_str(text);
             }
         }
         "agent_thought_chunk" => {
-            flush_message_buf(msg_buf, event_tx).await;
+            flush_text_buf(msg_buf, event_tx, false).await;
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
                 thought_buf.push_str(text);
             }
@@ -812,24 +804,18 @@ async fn handle_agent_request(
     Ok(())
 }
 
-async fn flush_message_buf(buf: &mut String, event_tx: &mpsc::Sender<EventPayload>) {
+async fn flush_text_buf(buf: &mut String, event_tx: &mpsc::Sender<EventPayload>, is_thought: bool) {
     if !buf.trim().is_empty() {
         let text = std::mem::take(buf);
-        let _ = event_tx
-            .send(EventPayload::AgentMessage {
+        let payload = if is_thought {
+            EventPayload::Thinking { text }
+        } else {
+            EventPayload::AgentMessage {
                 role: "assistant".to_string(),
                 text,
-            })
-            .await;
-    } else {
-        buf.clear();
-    }
-}
-
-async fn flush_thought_buf(buf: &mut String, event_tx: &mpsc::Sender<EventPayload>) {
-    if !buf.trim().is_empty() {
-        let text = std::mem::take(buf);
-        let _ = event_tx.send(EventPayload::Thinking { text }).await;
+            }
+        };
+        let _ = event_tx.send(payload).await;
     } else {
         buf.clear();
     }
@@ -840,8 +826,8 @@ async fn flush_buffers(
     thought_buf: &mut String,
     event_tx: &mpsc::Sender<EventPayload>,
 ) {
-    flush_thought_buf(thought_buf, event_tx).await;
-    flush_message_buf(msg_buf, event_tx).await;
+    flush_text_buf(thought_buf, event_tx, true).await;
+    flush_text_buf(msg_buf, event_tx, false).await;
 }
 
 async fn terminate_child(pid: Option<u32>, child: &mut tokio::process::Child) {

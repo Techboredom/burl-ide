@@ -891,22 +891,7 @@ async fn oidc_callback(
         )));
     }
 
-    let session_tok = generate_random_token(32)?;
-    let now = Utc::now();
-    let session = SessionRecord {
-        id: Uuid::new_v4(),
-        user_id: user.id,
-        token_hash: hash_token(&session_tok),
-        created_at: now,
-        expires_at: now + ChronoDuration::seconds(state.session_ttl_secs),
-        last_seen_at: now,
-        user_agent: headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.chars().take(240).collect()),
-        ip_address: ip.clone(),
-    };
-    store.create_session(&session).await?;
+    let session_tok = create_browser_session(&state, user.id, &headers, ip.clone()).await?;
 
     let actor = ActorContext::from_user(&user, AuthMethod::SessionCookie);
     record_control_audit(
@@ -943,6 +928,31 @@ async fn oidc_callback(
         resp.headers_mut().append(header::SET_COOKIE, val);
     }
     Ok(resp)
+}
+
+async fn create_browser_session(
+    state: &AppState,
+    user_id: Uuid,
+    headers: &HeaderMap,
+    ip_address: Option<String>,
+) -> Result<String, ApiError> {
+    let session_tok = generate_random_token(32)?;
+    let now = Utc::now();
+    let session = SessionRecord {
+        id: Uuid::new_v4(),
+        user_id,
+        token_hash: hash_token(&session_tok),
+        created_at: now,
+        expires_at: now + ChronoDuration::seconds(state.session_ttl_secs),
+        last_seen_at: now,
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(240).collect()),
+        ip_address,
+    };
+    state.manager.store().create_session(&session).await?;
+    Ok(session_tok)
 }
 
 #[derive(Deserialize)]
@@ -986,22 +996,7 @@ async fn token_login(
         )));
     };
 
-    let session_tok = generate_random_token(32)?;
-    let now = Utc::now();
-    let session = SessionRecord {
-        id: Uuid::new_v4(),
-        user_id,
-        token_hash: hash_token(&session_tok),
-        created_at: now,
-        expires_at: now + ChronoDuration::seconds(state.session_ttl_secs),
-        last_seen_at: now,
-        user_agent: headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.chars().take(240).collect()),
-        ip_address: ip.clone(),
-    };
-    state.manager.store().create_session(&session).await?;
+    let session_tok = create_browser_session(&state, user_id, &headers, ip.clone()).await?;
 
     let mut session_actor = actor.clone();
     session_actor.auth_method = AuthMethod::SessionCookie;
@@ -2004,6 +1999,34 @@ async fn delete_job(
 
 // --- Workspace Files & Git Endpoints (Local, K8s Shared PVC, and K8s pods/exec) ---
 
+fn workspace_exec<'a>(
+    target: &'a WorkspaceTarget,
+    state: &'a AppState,
+) -> workspace::WorkspaceExec<'a> {
+    match target {
+        WorkspaceTarget::Local(ws) => workspace::WorkspaceExec::Local(ws),
+        WorkspaceTarget::RemoteExec(job_id) => workspace::WorkspaceExec::Remote {
+            runner: state.manager.runner().as_ref(),
+            job_id: *job_id,
+        },
+    }
+}
+
+async fn resolve_target_git_auth(
+    state: &AppState,
+    target: &WorkspaceTarget,
+    user_id: Option<Uuid>,
+) -> Result<Option<crate::settings::GitAuthEnv>, ApiError> {
+    let WorkspaceTarget::Local(ws) = target else {
+        return Ok(None);
+    };
+    let origin = workspace::git_remote_origin_url(ws).await;
+    Ok(state
+        .settings
+        .resolve_git_auth_for_user(origin.as_deref(), None, user_id)
+        .await?)
+}
+
 #[derive(Deserialize)]
 struct PathQuery {
     #[serde(default)]
@@ -2093,13 +2116,8 @@ async fn git_status(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitStatusResponse>, ApiError> {
     let _ = load_job_for_view(&state, &actor, id).await?;
-    let status = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_status(&ws).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_status_remote(state.manager.runner().as_ref(), job_id).await?
-        }
-    };
-    Ok(Json(status))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(workspace::git_status(workspace_exec(&target, &state)).await?))
 }
 
 #[derive(Deserialize)]
@@ -2114,18 +2132,10 @@ async fn git_diff(
     Query(query): Query<OptionalPathQuery>,
 ) -> Result<Json<workspace::GitDiffResponse>, ApiError> {
     let _ = load_job_for_view(&state, &actor, id).await?;
-    let diff = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_diff(&ws, query.path.as_deref()).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_diff_remote(
-                state.manager.runner().as_ref(),
-                job_id,
-                query.path.as_deref(),
-            )
-            .await?
-        }
-    };
-    Ok(Json(diff))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(
+        workspace::git_diff(workspace_exec(&target, &state), query.path.as_deref()).await?,
+    ))
 }
 
 async fn git_commit(
@@ -2138,18 +2148,8 @@ async fn git_commit(
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
     let author = actor_git_author(&actor);
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_commit(&ws, &req, Some(&author)).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_commit_remote(
-                state.manager.runner().as_ref(),
-                job_id,
-                &req,
-                Some(&author),
-            )
-            .await?
-        }
-    };
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let res = workspace::git_commit(workspace_exec(&target, &state), &req, Some(&author)).await?;
     state
         .manager
         .emit_notice(
@@ -2185,19 +2185,9 @@ async fn git_push(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => {
-            let origin = workspace::git_remote_origin_url(&ws).await;
-            let auth = state
-                .settings
-                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
-                .await?;
-            workspace::git_push_with_auth(&ws, auth.as_ref()).await?
-        }
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_push_remote(state.manager.runner().as_ref(), job_id).await?
-        }
-    };
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
+    let res = workspace::git_push(workspace_exec(&target, &state), auth.as_ref()).await?;
     state
         .manager
         .emit_notice(
@@ -2233,12 +2223,8 @@ async fn git_create_pr(
     Json(req): Json<GitCreatePrRequest>,
 ) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_create_pr(&ws, &req).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_create_pr_remote(state.manager.runner().as_ref(), job_id, &req).await?
-        }
-    };
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let res = workspace::git_create_pr(workspace_exec(&target, &state), &req).await?;
     state
         .manager
         .emit_notice(
@@ -2366,13 +2352,8 @@ async fn git_stage(
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_stage(&ws, &req).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_stage_remote(state.manager.runner().as_ref(), job_id, &req).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(workspace::git_stage(workspace_exec(&target, &state), &req).await?))
 }
 
 async fn git_unstage(
@@ -2382,13 +2363,8 @@ async fn git_unstage(
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_unstage(&ws, &req).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_unstage_remote(state.manager.runner().as_ref(), job_id, &req).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(workspace::git_unstage(workspace_exec(&target, &state), &req).await?))
 }
 
 async fn git_discard(
@@ -2398,13 +2374,8 @@ async fn git_discard(
     Json(req): Json<GitDiscardRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_discard(&ws, &req).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_discard_remote(state.manager.runner().as_ref(), job_id, &req).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(workspace::git_discard(workspace_exec(&target, &state), &req).await?))
 }
 
 async fn git_branches(
@@ -2413,13 +2384,8 @@ async fn git_branches(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitBranchesResponse>, ApiError> {
     let _ = load_job_for_view(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_branches(&ws).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_branches_remote(state.manager.runner().as_ref(), job_id).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(workspace::git_branches(workspace_exec(&target, &state)).await?))
 }
 
 async fn git_checkout(
@@ -2429,12 +2395,8 @@ async fn git_checkout(
     Json(req): Json<GitCheckoutRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_checkout(&ws, &req).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_checkout_remote(state.manager.runner().as_ref(), job_id, &req).await?
-        }
-    };
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let res = workspace::git_checkout(workspace_exec(&target, &state), &req).await?;
     state
         .manager
         .emit_notice(
@@ -2452,20 +2414,11 @@ async fn git_fetch(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => {
-            let origin = workspace::git_remote_origin_url(&ws).await;
-            let auth = state
-                .settings
-                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
-                .await?;
-            workspace::git_fetch(&ws, auth.as_ref()).await?
-        }
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_fetch_remote(state.manager.runner().as_ref(), job_id).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
+    Ok(Json(
+        workspace::git_fetch(workspace_exec(&target, &state), auth.as_ref()).await?,
+    ))
 }
 
 async fn git_pull(
@@ -2474,19 +2427,9 @@ async fn git_pull(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let _ = load_job_for_write(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => {
-            let origin = workspace::git_remote_origin_url(&ws).await;
-            let auth = state
-                .settings
-                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
-                .await?;
-            workspace::git_pull(&ws, auth.as_ref()).await?
-        }
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_pull_remote(state.manager.runner().as_ref(), job_id).await?
-        }
-    };
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
+    let res = workspace::git_pull(workspace_exec(&target, &state), auth.as_ref()).await?;
     state
         .manager
         .emit_notice(id, NoticeLevel::Info, format!("Git pull: {}", res.output))
@@ -2511,13 +2454,10 @@ async fn git_log(
     Query(query): Query<GitLogQuery>,
 ) -> Result<Json<workspace::GitLogResponse>, ApiError> {
     let _ = load_job_for_view(&state, &actor, id).await?;
-    let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_log(&ws, query.limit).await?,
-        WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_log_remote(state.manager.runner().as_ref(), job_id, query.limit).await?
-        }
-    };
-    Ok(Json(res))
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    Ok(Json(
+        workspace::git_log(workspace_exec(&target, &state), query.limit).await?,
+    ))
 }
 
 // --- Phase 7B: Managed Repositories ---
@@ -2683,21 +2623,6 @@ async fn discover_models(
     Ok(Json(serde_json::json!({ "models": models })))
 }
 
-fn parse_agent_kind(raw: &str) -> Result<AgentKind, ApiError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude-code" => Ok(AgentKind::ClaudeCode),
-        "opencode" => Ok(AgentKind::OpenCode),
-        "pi" => Ok(AgentKind::Pi),
-        "antigravity" => Ok(AgentKind::Antigravity),
-        "acp" => Ok(AgentKind::Acp),
-        "native" => Ok(AgentKind::Native),
-        "custom-shell" => Ok(AgentKind::CustomShell),
-        other => Err(ApiError(BurlError::InvalidRequest(format!(
-            "unknown agent runtime '{other}'"
-        )))),
-    }
-}
-
 async fn list_runtimes(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let runtimes = state.settings.list_runtime_configs().await?;
     Ok(Json(serde_json::json!({ "runtimes": runtimes })))
@@ -2710,7 +2635,11 @@ async fn upsert_runtime(
     Json(req): Json<UpsertRuntimeConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_system_admin(&actor)?;
-    let kind = parse_agent_kind(&kind_str)?;
+    let kind: AgentKind = kind_str
+        .trim()
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|e: String| ApiError(BurlError::InvalidRequest(e)))?;
     let runtime = state.settings.upsert_runtime_config(kind, req).await?;
     Ok(Json(serde_json::json!({ "runtime": runtime })))
 }
@@ -2721,7 +2650,11 @@ async fn test_runtime(
     Path(kind_str): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_system_admin(&actor)?;
-    let kind = parse_agent_kind(&kind_str)?;
+    let kind: AgentKind = kind_str
+        .trim()
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|e: String| ApiError(BurlError::InvalidRequest(e)))?;
     let result = state.settings.test_runtime(kind).await?;
     Ok(Json(serde_json::json!({ "result": result })))
 }
@@ -2831,7 +2764,11 @@ struct GlobalAuditQuery {
 
 fn build_audit_filter(q: &GlobalAuditQuery) -> Result<AuditQueryFilter, ApiError> {
     let agent = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(a) => Some(parse_agent_kind(a)?),
+        Some(a) => Some(
+            a.to_ascii_lowercase()
+                .parse::<AgentKind>()
+                .map_err(|e| ApiError(BurlError::InvalidRequest(e)))?,
+        ),
         None => None,
     };
     let since = match q.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2949,13 +2886,7 @@ async fn export_job_audit(
     let fmt = query.format.as_deref().unwrap_or("json");
     let (content_type, ext, body) = audit::export_job_summary(&summary, fmt);
     let filename = format!("burl-audit-job-{}.{ext}", &id.to_string()[..8]);
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
-    }
-    Ok(resp)
+    Ok(attachment_response(content_type, &filename, body))
 }
 
 async fn list_audit_commands(
@@ -3018,13 +2949,22 @@ async fn export_global_audit(
         ),
     };
     let filename = format!("burl-audit-ledger.{ext}");
+    Ok(attachment_response(content_type, &filename, body))
+}
+
+fn attachment_response(
+    content_type: &str,
+    filename: &str,
+    body: impl IntoResponse,
+) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
-    }
-    Ok(resp)
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disp = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
+    resp
 }
 
 // --- Attachable Multi-Client PTY Terminal WebSocket ---
@@ -3076,106 +3016,87 @@ async fn terminal_ws(
 
     let (presence_guard, _presence_rx, _initial) = state.presence.join(id, &actor, "terminal");
 
-    if let Some(remote) = state
+    let backend = if let Some(remote) = state
         .manager
         .open_remote_terminal(id, query.cols, query.rows)
         .await?
     {
-        let metrics = Arc::clone(&state.metrics);
-        let shutdown = state.shutdown_token.clone();
-        return Ok(ws.on_upgrade(move |socket| {
-            handle_remote_terminal_socket(socket, remote, metrics, shutdown, presence_guard)
-        }));
-    }
-
-    let cwd = state.manager.resolve_job_workspace(id).await?;
-    let session = state
-        .pty
-        .get_or_spawn(id, cwd, query.cols, query.rows)
-        .await?;
+        TerminalBackend::Remote(remote)
+    } else {
+        let cwd = state.manager.resolve_job_workspace(id).await?;
+        let session = state
+            .pty
+            .get_or_spawn(id, cwd, query.cols, query.rows)
+            .await?;
+        TerminalBackend::Local(session)
+    };
     let metrics = Arc::clone(&state.metrics);
     let shutdown = state.shutdown_token.clone();
     Ok(ws.on_upgrade(move |socket| {
-        handle_terminal_socket(socket, session, metrics, shutdown, presence_guard)
+        handle_terminal_socket(socket, backend, metrics, shutdown, presence_guard)
     }))
 }
 
-async fn handle_remote_terminal_socket(
-    socket: WebSocket,
-    mut remote: RemoteTerminal,
-    metrics: Arc<Metrics>,
-    shutdown: CancellationToken,
-    _presence_guard: PresenceGuard,
-) {
-    let _guard = metrics.track_ws(WsKind::Terminal);
-    let (mut ws_tx, mut ws_rx) = socket.split();
+enum TerminalBackend {
+    Local(Arc<PtySession>),
+    Remote(RemoteTerminal),
+}
 
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
-                let _ = ws_tx.send(Message::Close(None)).await;
-                break;
-            }
-            chunk = remote.output_rx.recv() => {
-                match chunk {
-                    Some(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        let frame = serde_json::json!({ "type": "output", "data": text });
-                        if send_frame(&mut ws_tx, &frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
+enum TerminalOutputRx {
+    Local(tokio::sync::broadcast::Receiver<Vec<u8>>),
+    Remote(tokio::sync::mpsc::Receiver<Vec<u8>>),
+}
+
+impl TerminalOutputRx {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        match self {
+            TerminalOutputRx::Local(rx) => loop {
+                match rx.recv().await {
+                    Ok(bytes) => return Some(bytes),
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
                 }
-            }
-            incoming = ws_rx.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(raw))) => {
-                        if let Ok(frame) = serde_json::from_str::<TerminalClientFrame>(&raw) {
-                            match frame {
-                                TerminalClientFrame::Input { data } => {
-                                    if remote.input_tx.send(data.into_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                TerminalClientFrame::Resize { cols, rows } => {
-                                    let _ = remote.resize_tx.send((cols, rows)).await;
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if remote.input_tx.send(bytes.to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
+            },
+            TerminalOutputRx::Remote(rx) => rx.recv().await,
         }
     }
 }
 
 async fn handle_terminal_socket(
     socket: WebSocket,
-    session: Arc<PtySession>,
+    backend: TerminalBackend,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
     _presence_guard: PresenceGuard,
 ) {
     let _guard = metrics.track_ws(WsKind::Terminal);
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (scrollback, mut live_rx) = session.attach();
+
+    enum TerminalSink {
+        Local(Arc<PtySession>),
+        Remote {
+            input_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+            resize_tx: tokio::sync::mpsc::Sender<(u16, u16)>,
+        },
+    }
+
+    let (scrollback, mut output_rx, sink) = match backend {
+        TerminalBackend::Local(session) => {
+            let (scrollback, live_rx) = session.attach();
+            (scrollback, TerminalOutputRx::Local(live_rx), TerminalSink::Local(session))
+        }
+        TerminalBackend::Remote(remote) => (
+            Vec::new(),
+            TerminalOutputRx::Remote(remote.output_rx),
+            TerminalSink::Remote {
+                input_tx: remote.input_tx,
+                resize_tx: remote.resize_tx,
+            },
+        ),
+    };
 
     if !scrollback.is_empty() {
-        let text = String::from_utf8_lossy(&scrollback).into_owned();
-        let frame = serde_json::json!({ "type": "output", "data": text });
+        let frame = serde_json::json!({ "type": "output", "data": String::from_utf8_lossy(&scrollback) });
         if send_frame(&mut ws_tx, &frame).await.is_err() {
             return;
         }
@@ -3187,17 +3108,11 @@ async fn handle_terminal_socket(
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
             }
-            chunk = live_rx.recv() => {
-                match chunk {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        let frame = serde_json::json!({ "type": "output", "data": text });
-                        if send_frame(&mut ws_tx, &frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
+            chunk = output_rx.recv() => {
+                let Some(bytes) = chunk else { break };
+                let frame = serde_json::json!({ "type": "output", "data": String::from_utf8_lossy(&bytes) });
+                if send_frame(&mut ws_tx, &frame).await.is_err() {
+                    break;
                 }
             }
             incoming = ws_rx.next() => {
@@ -3205,22 +3120,39 @@ async fn handle_terminal_socket(
                     Some(Ok(Message::Text(raw))) => {
                         if let Ok(frame) = serde_json::from_str::<TerminalClientFrame>(&raw) {
                             match frame {
-                                TerminalClientFrame::Input { data } => {
-                                    if session.write_input(data.as_bytes()).is_err() {
-                                        break;
+                                TerminalClientFrame::Input { data } => match &sink {
+                                    TerminalSink::Local(s) => {
+                                        if s.write_input(data.as_bytes()).is_err() {
+                                            break;
+                                        }
                                     }
-                                }
-                                TerminalClientFrame::Resize { cols, rows } => {
-                                    session.resize(cols, rows);
-                                }
+                                    TerminalSink::Remote { input_tx, .. } => {
+                                        if input_tx.send(data.into_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                },
+                                TerminalClientFrame::Resize { cols, rows } => match &sink {
+                                    TerminalSink::Local(s) => s.resize(cols, rows),
+                                    TerminalSink::Remote { resize_tx, .. } => {
+                                        let _ = resize_tx.send((cols, rows)).await;
+                                    }
+                                },
                             }
                         }
                     }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if session.write_input(&bytes).is_err() {
-                            break;
+                    Some(Ok(Message::Binary(bytes))) => match &sink {
+                        TerminalSink::Local(s) => {
+                            if s.write_input(&bytes).is_err() {
+                                break;
+                            }
                         }
-                    }
+                        TerminalSink::Remote { input_tx, .. } => {
+                            if input_tx.send(bytes.to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
                     Some(Ok(Message::Ping(payload))) => {
                         if ws_tx.send(Message::Pong(payload)).await.is_err() {
                             break;
@@ -3608,6 +3540,87 @@ struct ListPipelineRunsQuery {
     limit: Option<usize>,
 }
 
+async fn load_pipeline_for_view(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<burl_core::Pipeline, ApiError> {
+    let pipeline = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to access this private pipeline".to_string(),
+        )));
+    }
+    Ok(pipeline)
+}
+
+async fn load_pipeline_for_write(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<burl_core::Pipeline, ApiError> {
+    let pipeline = state
+        .pipelines
+        .get_pipeline(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+    if !actor
+        .role
+        .can_write_job(actor.owns_job(pipeline.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to modify this pipeline".to_string(),
+        )));
+    }
+    Ok(pipeline)
+}
+
+async fn load_pipeline_run_for_view(
+    state: &AppState,
+    actor: &ActorContext,
+    run_id: Uuid,
+) -> Result<burl_core::PipelineRun, ApiError> {
+    let run = state
+        .manager
+        .store()
+        .get_pipeline_run(run_id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
+    if !actor
+        .role
+        .can_view_job(run.visibility, actor.owns_job(run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view this private pipeline run".to_string(),
+        )));
+    }
+    Ok(run)
+}
+
+async fn load_pipeline_run_for_approve_or_halt(
+    state: &AppState,
+    actor: &ActorContext,
+    run_id: Uuid,
+) -> Result<burl_core::PipelineRun, ApiError> {
+    let run = load_pipeline_run_for_view(state, actor, run_id).await?;
+    if !actor
+        .role
+        .can_approve_or_halt_job(run.visibility, actor.owns_job(run.created_by))
+    {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to approve or halt this pipeline run".to_string(),
+        )));
+    }
+    Ok(run)
+}
+
 async fn list_pipeline_templates() -> impl IntoResponse {
     Json(serde_json::json!({
         "templates": starter_pipeline_templates(),
@@ -3631,19 +3644,7 @@ async fn get_pipeline(
     Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let pipeline = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to view this private pipeline".to_string(),
-        )));
-    }
+    let pipeline = load_pipeline_for_view(&state, &actor, id).await?;
     let layers = burl_core::topological_layers(&pipeline.definition).unwrap_or_default();
     Ok(Json(serde_json::json!({
         "pipeline": pipeline,
@@ -3682,19 +3683,7 @@ async fn update_pipeline(
     Path(id): Path<Uuid>,
     Json(req): Json<UpsertPipelineRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let existing = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_write_job(actor.owns_job(existing.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to edit this pipeline".to_string(),
-        )));
-    }
+    let _existing = load_pipeline_for_write(&state, &actor, id).await?;
     let res = state.pipelines.update_pipeline(id, req).await?;
     record_control_audit(
         state.manager.store(),
@@ -3715,19 +3704,7 @@ async fn delete_pipeline(
     Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let existing = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_write_job(actor.owns_job(existing.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to delete this pipeline".to_string(),
-        )));
-    }
+    let existing = load_pipeline_for_write(&state, &actor, id).await?;
     let deleted = state.pipelines.delete_pipeline(id).await?;
     if deleted {
         record_control_audit(
@@ -3774,19 +3751,7 @@ async fn rotate_pipeline_webhook(
     Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let existing = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_write_job(actor.owns_job(existing.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to rotate this pipeline's webhook secret".to_string(),
-        )));
-    }
+    let _existing = load_pipeline_for_write(&state, &actor, id).await?;
     let (pipeline, webhook_secret) = state.pipelines.rotate_webhook_secret(id).await?;
     record_control_audit(
         state.manager.store(),
@@ -3846,19 +3811,7 @@ async fn list_runs_for_pipeline(
     Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let pipeline = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to view runs for this private pipeline".to_string(),
-        )));
-    }
+    let _pipeline = load_pipeline_for_view(&state, &actor, id).await?;
     let runs = state.pipelines.list_runs(Some(id), 50).await?;
     Ok(Json(serde_json::json!({ "runs": runs })))
 }
@@ -3870,19 +3823,7 @@ async fn trigger_pipeline_run(
     body: Option<Json<TriggerPipelineRunRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_create_jobs(&actor)?;
-    let pipeline = state
-        .pipelines
-        .get_pipeline(id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(pipeline.visibility, actor.owns_job(pipeline.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to run this private pipeline".to_string(),
-        )));
-    }
+    let pipeline = load_pipeline_for_view(&state, &actor, id).await?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let detail = state
         .pipelines
@@ -3923,19 +3864,12 @@ async fn get_pipeline_run_detail(
     Extension(actor): Extension<ActorContext>,
     Path(run_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _run = load_pipeline_run_for_view(&state, &actor, run_id).await?;
     let detail = state
         .pipelines
         .get_run_detail(run_id)
         .await?
         .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to view this private pipeline run".to_string(),
-        )));
-    }
     Ok(Json(detail))
 }
 
@@ -3944,22 +3878,7 @@ async fn cancel_pipeline_run(
     Extension(actor): Extension<ActorContext>,
     Path(run_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let detail = state
-        .pipelines
-        .get_run_detail(run_id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
-        || !actor
-            .role
-            .can_approve_or_halt_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to cancel this pipeline run".to_string(),
-        )));
-    }
+    let _run = load_pipeline_run_for_approve_or_halt(&state, &actor, run_id).await?;
     let run = state.pipelines.cancel_run(run_id).await?;
     record_control_audit(
         state.manager.store(),
@@ -3981,22 +3900,7 @@ async fn approve_pipeline_step(
     Path((run_id, step_key)): Path<(Uuid, String)>,
     Json(req): Json<ApprovePipelineStepRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let detail = state
-        .pipelines
-        .get_run_detail(run_id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
-        || !actor
-            .role
-            .can_approve_or_halt_job(detail.run.visibility, actor.owns_job(detail.run.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to resolve approval gates on this pipeline run".to_string(),
-        )));
-    }
+    let run = load_pipeline_run_for_approve_or_halt(&state, &actor, run_id).await?;
     let approved = req.approved;
     let step = state
         .pipelines
@@ -4016,7 +3920,7 @@ async fn approve_pipeline_step(
             "{} approval gate '{}' on pipeline '{}'",
             if approved { "Approved" } else { "Denied" },
             step_key,
-            detail.run.pipeline_name
+            run.pipeline_name
         ),
         serde_json::json!({ "run_id": run_id, "step_key": step_key, "approved": approved }),
         None,
@@ -4030,20 +3934,7 @@ async fn list_pipeline_run_artifacts(
     Extension(actor): Extension<ActorContext>,
     Path(run_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let run = state
-        .manager
-        .store()
-        .get_pipeline_run(run_id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline run '{run_id}' not found")))?;
-    if !actor
-        .role
-        .can_view_job(run.visibility, actor.owns_job(run.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to view artifacts for this private pipeline run".to_string(),
-        )));
-    }
+    let _run = load_pipeline_run_for_view(&state, &actor, run_id).await?;
     let artifacts = state
         .manager
         .store()
@@ -4063,20 +3954,7 @@ async fn download_pipeline_artifact(
         .get_pipeline_artifact(artifact_id)
         .await?
         .ok_or_else(|| BurlError::InvalidRequest(format!("artifact '{artifact_id}' not found")))?;
-    let run = state
-        .manager
-        .store()
-        .get_pipeline_run(art.run_id)
-        .await?
-        .ok_or_else(|| BurlError::InvalidRequest("owning pipeline run not found".to_string()))?;
-    if !actor
-        .role
-        .can_view_job(run.visibility, actor.owns_job(run.created_by))
-    {
-        return Err(ApiError(BurlError::Forbidden(
-            "you do not have permission to download this private artifact".to_string(),
-        )));
-    }
+    let _run = load_pipeline_run_for_view(&state, &actor, art.run_id).await?;
     let bytes = state.pipelines.artifacts().read_artifact_bytes(&art).await?;
     let safe_filename: String = art
         .name
@@ -4091,18 +3969,7 @@ async fn download_pipeline_artifact(
     } else {
         safe_filename
     };
-    let content_type = HeaderValue::from_str(&art.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let disp = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(attachment_response(&art.content_type, &filename, bytes))
 }
 
 // --- Phase 10C: MCP Servers & Knowledge Sources ---
@@ -4300,30 +4167,21 @@ async fn handle_worker_bridge_socket(
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                if let Ok(raw) = serde_json::to_string(&ServerToWorker::Ping) {
-                    if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                if send_frame(&mut ws_tx, &ServerToWorker::Ping).await.is_err() {
+                    break;
+                }
+            }
+            cmd = server_cmd_rx.recv() => {
+                if let Some(frame) = cmd {
+                    if send_frame(&mut ws_tx, &frame).await.is_err() {
                         break;
                     }
                 }
             }
-            cmd = server_cmd_rx.recv() => {
-                match cmd {
-                    Some(frame) => {
-                        if let Ok(raw) = serde_json::to_string(&frame) {
-                            if ws_tx.send(Message::Text(raw.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
             out = outbound_rx.recv() => {
                 if let Some(frame) = out {
-                    if let Ok(raw) = serde_json::to_string(&frame) {
-                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
-                            break;
-                        }
+                    if send_frame(&mut ws_tx, &frame).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -4334,10 +4192,8 @@ async fn handle_worker_bridge_socket(
                             Ok(WorkerToServer::Ready { hostname, workspace_dir }) => {
                                 debug!(job_id = %job_id, hostname = %hostname, workspace = %workspace_dir, "headless worker connected");
                                 if let Some(init_frame) = init_pending.take() {
-                                    if let Ok(raw) = serde_json::to_string(&init_frame) {
-                                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
-                                            break;
-                                        }
+                                    if send_frame(&mut ws_tx, &init_frame).await.is_err() {
+                                        break;
                                     }
                                 }
                             }

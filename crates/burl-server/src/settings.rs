@@ -515,24 +515,12 @@ impl SettingsService {
 
     // ---- Git Credentials ----
 
-    #[allow(dead_code)]
-    pub async fn list_git_credentials(&self) -> Result<Vec<GitCredentialPublic>> {
-        self.list_git_credentials_filtered(None, true).await
-    }
-
     pub async fn list_git_credentials_for_actor(
         &self,
         actor: &ActorContext,
     ) -> Result<Vec<GitCredentialPublic>> {
-        self.list_git_credentials_filtered(actor.user_id, actor.role.can_manage_system())
-            .await
-    }
-
-    async fn list_git_credentials_filtered(
-        &self,
-        user_id: Option<Uuid>,
-        include_all_personal: bool,
-    ) -> Result<Vec<GitCredentialPublic>> {
+        let user_id = actor.user_id;
+        let include_all_personal = actor.role.can_manage_system();
         let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
         let mut out = Vec::new();
         for (_, raw) in rows {
@@ -565,14 +553,6 @@ impl SettingsService {
         }
         out.sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
-    }
-
-    #[allow(dead_code)]
-    pub async fn upsert_git_credential(
-        &self,
-        req: UpsertGitCredentialRequest,
-    ) -> Result<GitCredentialPublic> {
-        self.upsert_git_credential_for_actor(req, None, true).await
     }
 
     pub async fn upsert_git_credential_for_actor(
@@ -703,11 +683,6 @@ impl SettingsService {
         })
     }
 
-    #[allow(dead_code)]
-    pub async fn delete_git_credential(&self, id: &str) -> Result<bool> {
-        self.store.delete_setting(NS_GIT_CREDENTIALS, id).await
-    }
-
     pub async fn delete_git_credential_for_actor(
         &self,
         id: &str,
@@ -731,16 +706,6 @@ impl SettingsService {
 
     /// Resolves a matching Git credential for `remote_url` (or explicit `credential_id`),
     /// preferring `user_id`'s personal credentials before falling back to global team credentials.
-    #[allow(dead_code)]
-    pub async fn resolve_git_auth(
-        &self,
-        remote_url: Option<&str>,
-        credential_id: Option<&str>,
-    ) -> Result<Option<GitAuthEnv>> {
-        self.resolve_git_auth_for_user(remote_url, credential_id, None)
-            .await
-    }
-
     pub async fn resolve_git_auth_for_user(
         &self,
         remote_url: Option<&str>,
@@ -1138,79 +1103,31 @@ impl SettingsService {
             .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
             .collect();
 
-        let to_native = |rec: &ModelProviderStored, model_override: Option<&str>| {
-            let api_key = rec
-                .api_key_enc
-                .as_deref()
-                .and_then(|enc| self.secret_box.decrypt(enc).ok())
-                .unwrap_or_else(|| {
-                    if rec.kind == ModelProviderKind::Ollama {
-                        "ollama".to_string()
-                    } else {
-                        String::new()
-                    }
-                });
-            let (provider, base_url) = match rec.kind {
-                ModelProviderKind::Anthropic => (LlmProvider::Anthropic, rec.base_url.clone()),
-                _ => {
-                    let clean = rec.base_url.trim_end_matches('/');
-                    let normalized = if clean.ends_with("/v1") {
-                        clean.to_string()
-                    } else {
-                        format!("{clean}/v1")
-                    };
-                    (LlmProvider::OpenAiCompatible, normalized)
-                }
-            };
-            let model = model_override
-                .map(ToString::to_string)
-                .or_else(|| rec.default_model.clone())
-                .unwrap_or_else(|| match rec.kind {
-                    ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
-                    ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
-                    _ => "gpt-4o-mini".to_string(),
-                });
-            NativeProviderConfig {
-                provider,
-                base_url,
-                api_key,
-                model,
-            }
-        };
-
         if let Some(m) = req {
             // 1. Match explicit `<provider_id>/<model>`
             if let Some((prefix, rest)) = m.split_once('/') {
-                if let Some(rec) = providers.iter().find(|p| p.id == prefix) {
-                    return Some(to_native(rec, Some(rest)));
-                }
-                if prefix == "ollama" {
-                    if let Some(rec) = providers
-                        .iter()
-                        .find(|p| p.kind == ModelProviderKind::Ollama)
-                    {
-                        return Some(to_native(rec, Some(rest)));
-                    }
-                }
-                if prefix == "anthropic" {
-                    if let Some(rec) = providers
-                        .iter()
-                        .find(|p| p.kind == ModelProviderKind::Anthropic)
-                    {
-                        return Some(to_native(rec, Some(rest)));
-                    }
-                }
-                if prefix == "openai" {
-                    if let Some(rec) = providers.iter().find(|p| {
-                        matches!(
-                            p.kind,
-                            ModelProviderKind::OpenaiCompatible
-                                | ModelProviderKind::LmStudio
-                                | ModelProviderKind::Vllm
-                        )
-                    }) {
-                        return Some(to_native(rec, Some(rest)));
-                    }
+                let matched = providers
+                    .iter()
+                    .find(|p| p.id == prefix)
+                    .or_else(|| match prefix {
+                        "ollama" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::Ollama),
+                        "anthropic" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::Anthropic),
+                        "openai" => providers.iter().find(|p| {
+                            matches!(
+                                p.kind,
+                                ModelProviderKind::OpenaiCompatible
+                                    | ModelProviderKind::LmStudio
+                                    | ModelProviderKind::Vllm
+                            )
+                        }),
+                        _ => None,
+                    });
+                if let Some(rec) = matched {
+                    return Some(self.provider_to_native_config(rec, Some(rest)));
                 }
             }
         }
@@ -1221,11 +1138,48 @@ impl SettingsService {
             .find(|p| p.is_default)
             .or_else(|| providers.first())
         {
-            return Some(to_native(rec, req));
+            return Some(self.provider_to_native_config(rec, req));
         }
 
         // 3. Fall back to process environment variables
         detect_native_provider(req)
+    }
+
+    fn provider_to_native_config(
+        &self,
+        rec: &ModelProviderStored,
+        model_override: Option<&str>,
+    ) -> NativeProviderConfig {
+        let api_key = rec
+            .api_key_enc
+            .as_deref()
+            .and_then(|enc| self.secret_box.decrypt(enc).ok())
+            .unwrap_or_else(|| {
+                if rec.kind == ModelProviderKind::Ollama {
+                    "ollama".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let provider = match rec.kind {
+            ModelProviderKind::Anthropic => LlmProvider::Anthropic,
+            _ => LlmProvider::OpenAiCompatible,
+        };
+        let base_url = ensure_v1_url(&rec.base_url, rec.kind);
+        let model = model_override
+            .map(ToString::to_string)
+            .or_else(|| rec.default_model.clone())
+            .unwrap_or_else(|| match rec.kind {
+                ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
+                ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
+                _ => "gpt-4o-mini".to_string(),
+            });
+        NativeProviderConfig {
+            provider,
+            base_url,
+            api_key,
+            model,
+        }
     }
 
     /// Resolves the full Phase 11 [`NativeRoutingConfig`] (primary model, explicit + secondary
@@ -1291,41 +1245,8 @@ impl SettingsService {
                 .into_iter()
                 .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
                 .collect();
-            for rec in providers {
-                let api_key = rec
-                    .api_key_enc
-                    .as_deref()
-                    .and_then(|enc| self.secret_box.decrypt(enc).ok())
-                    .unwrap_or_else(|| {
-                        if rec.kind == ModelProviderKind::Ollama {
-                            "ollama".to_string()
-                        } else {
-                            String::new()
-                        }
-                    });
-                let (provider, base_url) = match rec.kind {
-                    ModelProviderKind::Anthropic => (LlmProvider::Anthropic, rec.base_url.clone()),
-                    _ => {
-                        let clean = rec.base_url.trim_end_matches('/');
-                        let normalized = if clean.ends_with("/v1") {
-                            clean.to_string()
-                        } else {
-                            format!("{clean}/v1")
-                        };
-                        (LlmProvider::OpenAiCompatible, normalized)
-                    }
-                };
-                let model = rec.default_model.clone().unwrap_or_else(|| match rec.kind {
-                    ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
-                    ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
-                    _ => "gpt-4o-mini".to_string(),
-                });
-                push_unique(NativeProviderConfig {
-                    provider,
-                    base_url,
-                    api_key,
-                    model,
-                });
+            for rec in &providers {
+                push_unique(self.provider_to_native_config(rec, None));
             }
         }
 
@@ -1766,7 +1687,7 @@ impl SettingsService {
             .into_iter()
             .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|r| r.name.to_lowercase());
         Ok(out)
     }
 
@@ -1854,7 +1775,7 @@ impl SettingsService {
             .filter_map(|(_, raw)| serde_json::from_str::<McpServerStored>(&raw).ok())
             .map(|r| r.to_public())
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|s| s.name.to_lowercase());
         Ok(out)
     }
 
@@ -2022,7 +1943,7 @@ impl SettingsService {
             .filter_map(|(_, raw)| serde_json::from_str::<KnowledgeSourceStored>(&raw).ok())
             .map(|r| r.to_public())
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|k| k.name.to_lowercase());
         Ok(out)
     }
 
@@ -2223,10 +2144,7 @@ impl SettingsService {
         let mut selected_ks_json = Vec::new();
         let mut linked_mcp_ids = std::collections::HashSet::new();
         for ks in &all_ks {
-            if !knowledge_refs.is_empty() && !matches_ref(knowledge_refs, &ks.id, &ks.name) {
-                continue;
-            }
-            if knowledge_refs.is_empty() {
+            if knowledge_refs.is_empty() || !matches_ref(knowledge_refs, &ks.id, &ks.name) {
                 continue;
             }
             if let Some(mid) = &ks.mcp_server_id {
@@ -2552,15 +2470,19 @@ mod tests {
             .unwrap();
 
         let cred = svc
-            .upsert_git_credential(UpsertGitCredentialRequest {
-                id: None,
-                name: "GitHub PAT".to_string(),
-                host: "github.com".to_string(),
-                kind: GitCredentialKind::HttpsToken,
-                username: Some("octocat".to_string()),
-                secret: Some("ghp_my_private_pat_token_1234567890".to_string()),
-                personal: false,
-            })
+            .upsert_git_credential_for_actor(
+                UpsertGitCredentialRequest {
+                    id: None,
+                    name: "GitHub PAT".to_string(),
+                    host: "github.com".to_string(),
+                    kind: GitCredentialKind::HttpsToken,
+                    username: Some("octocat".to_string()),
+                    secret: Some("ghp_my_private_pat_token_1234567890".to_string()),
+                    personal: false,
+                },
+                None,
+                true,
+            )
             .await
             .unwrap();
         assert!(cred.has_secret);
@@ -2580,7 +2502,7 @@ mod tests {
         // Ephemeral askpass guard creates & cleans up file on drop
         let askpass_path = {
             let auth = svc
-                .resolve_git_auth(Some("https://github.com/org/repo.git"), None)
+                .resolve_git_auth_for_user(Some("https://github.com/org/repo.git"), None, None)
                 .await
                 .unwrap()
                 .expect("should match github.com credential");

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, info, warn};
@@ -16,13 +16,24 @@ use uuid::Uuid;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-struct ActiveProcess {
-    pid: u32,
-}
-
 pub struct LocalWorktreeRunner {
     worktrees_dir: PathBuf,
-    active: Arc<Mutex<HashMap<Uuid, ActiveProcess>>>,
+    active: Arc<Mutex<HashMap<Uuid, u32>>>,
+}
+
+fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    stream: OutputStream,
+    tx: mpsc::Sender<OutputChunk>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tx.send(OutputChunk { stream, line }).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 fn sanitized_git() -> Command {
@@ -59,10 +70,6 @@ impl LocalWorktreeRunner {
             worktrees_dir,
             active: Arc::new(Mutex::new(HashMap::new())),
         })
-    }
-
-    pub fn worktrees_dir(&self) -> &Path {
-        &self.worktrees_dir
     }
 
     /// Removes orphaned UUID worktree directories under `worktrees_dir` that do not belong to any
@@ -336,7 +343,7 @@ impl JobRunner for LocalWorktreeRunner {
 
         {
             let mut active = self.active.lock().await;
-            active.insert(handle.job_id, ActiveProcess { pid });
+            active.insert(handle.job_id, pid);
         }
 
         let stdout = child.stdout.take();
@@ -345,43 +352,10 @@ impl JobRunner for LocalWorktreeRunner {
         let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(512);
         let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
 
-        let stdout_task = stdout.map(|out| {
-            let tx = output_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx
-                        .send(OutputChunk {
-                            stream: OutputStream::Stdout,
-                            line,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        });
-
-        let stderr_task = stderr.map(|err| {
-            let tx = output_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx
-                        .send(OutputChunk {
-                            stream: OutputStream::Stderr,
-                            line,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        });
+        let stdout_task = stdout
+            .map(|out| spawn_line_reader(out, OutputStream::Stdout, output_tx.clone()));
+        let stderr_task = stderr
+            .map(|err| spawn_line_reader(err, OutputStream::Stderr, output_tx.clone()));
         drop(output_tx);
 
         let active_ref = Arc::clone(&self.active);
@@ -411,7 +385,7 @@ impl JobRunner for LocalWorktreeRunner {
     async fn cancel(&self, job_id: Uuid) -> Result<()> {
         let pid = {
             let active = self.active.lock().await;
-            active.get(&job_id).map(|p| p.pid)
+            active.get(&job_id).copied()
         };
 
         let Some(pid) = pid else {

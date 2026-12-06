@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,8 +20,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
-import type {
-  AgentKind,
+import {
+  isActiveStatus,
+  type AgentKind,
   ApprovalOutcome,
   AuditQueryParams,
   FileChangeKind,
@@ -523,13 +524,17 @@ export function AuditTrailPane({
     void loadJobAudit();
   }, [loadJobAudit, jobStatus]);
 
-  // Soft refresh while active job emits new events
+  // Soft refresh while active job emits new events (skip initial mount)
+  const prevSeqRef = useRef(lastSeq);
   useEffect(() => {
+    if (lastSeq === prevSeqRef.current) return;
+    prevSeqRef.current = lastSeq;
+    if (!isActiveStatus(jobStatus)) return;
     const timer = window.setTimeout(() => {
       void loadJobAudit();
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [lastSeq, loadJobAudit]);
+  }, [lastSeq, jobStatus, loadJobAudit]);
 
   useEffect(() => {
     if (subTab === "global") {

@@ -29,7 +29,6 @@ import type {
   MeResponse,
   ModelProviderPublic,
   PolicyRule,
-  PresenceParticipant,
   ProviderTestResult,
   RepoSummary,
   Role,
@@ -46,7 +45,6 @@ import type {
   KnowledgeSourcePublic,
   McpServerPublic,
   Pipeline,
-  PipelineArtifact,
   PipelineRun,
   PipelineRunDetail,
   PipelineStarterTemplate,
@@ -72,7 +70,11 @@ export function setStoredToken(token: string): void {
   }
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function authedFetch(
+  path: string,
+  init: RequestInit | undefined,
+  errorPrefix: string
+): Promise<Response> {
   const token = getStoredToken();
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
@@ -87,7 +89,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new UnauthorizedError();
   }
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    let msg = `${errorPrefix} (${res.status})`;
     try {
       const body = (await res.json()) as { error?: string };
       if (body.error) msg = body.error;
@@ -96,36 +98,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  return (await res.json()) as T;
+  return res;
 }
 
-async function apiDownload(path: string, fallbackFilename: string): Promise<void> {
-  const token = getStoredToken();
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const res = await fetch(path, { headers, credentials: "include" });
-  if (res.status === 401) {
-    throw new UnauthorizedError();
-  }
-  if (!res.ok) {
-    let msg = `Export failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) msg = body.error;
-    } catch {
-      // ignore non-json error bodies
-    }
-    throw new Error(msg);
-  }
-  const disp = res.headers.get("Content-Disposition") ?? "";
-  const match = disp.match(/filename="([^"]+)"/);
-  const filename = match ? match[1] : fallbackFilename;
-  const blob = await res.blob();
+export function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -134,6 +110,22 @@ async function apiDownload(path: string, fallbackFilename: string): Promise<void
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await authedFetch(path, init, "Request failed");
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+async function apiDownload(path: string, fallbackFilename: string): Promise<void> {
+  const res = await authedFetch(path, undefined, "Export failed");
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = disp.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : fallbackFilename;
+  triggerBlobDownload(await res.blob(), filename);
 }
 
 function buildAuditQueryParams(params?: AuditQueryParams, format?: "json" | "jsonl" | "csv"): string {
@@ -184,10 +176,6 @@ export const api = {
   agents: async (): Promise<AgentPresetInfo[]> => {
     const res = await apiFetch<{ agents: AgentPresetInfo[] }>("/api/v1/agents");
     return res.agents;
-  },
-  listJobs: async (): Promise<Job[]> => {
-    const res = await apiFetch<{ jobs: Job[] }>("/api/v1/jobs");
-    return res.jobs;
   },
   createJob: async (req: CreateJobRequest): Promise<Job> => {
     const res = await apiFetch<{ job: Job }>("/api/v1/jobs", {
@@ -613,12 +601,6 @@ export const api = {
     );
     return res.events;
   },
-  jobPresence: async (id: string): Promise<PresenceParticipant[]> => {
-    const res = await apiFetch<{ participants: PresenceParticipant[] }>(
-      `/api/v1/jobs/${id}/presence`
-    );
-    return res.participants;
-  },
 
   // --- Phase 10: Pipelines (DAGs), Artifacts, Triggers & MCP / Knowledge ---
   listPipelineTemplates: async (): Promise<PipelineStarterTemplate[]> => {
@@ -631,8 +613,6 @@ export const api = {
     const res = await apiFetch<{ pipelines: Pipeline[] }>("/api/v1/pipelines");
     return res.pipelines;
   },
-  getPipeline: (id: string): Promise<{ pipeline: Pipeline; layers: string[][] }> =>
-    apiFetch<{ pipeline: Pipeline; layers: string[][] }>(`/api/v1/pipelines/${id}`),
   createPipeline: (req: UpsertPipelineRequest): Promise<UpsertPipelineResponse> =>
     apiFetch<UpsertPipelineResponse>("/api/v1/pipelines", {
       method: "POST",
@@ -661,12 +641,6 @@ export const api = {
     ),
   listRunsForPipeline: async (pipelineId: string): Promise<PipelineRun[]> => {
     const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipelines/${pipelineId}/runs`);
-    return res.runs;
-  },
-  listAllPipelineRuns: async (pipelineId?: string, limit = 50): Promise<PipelineRun[]> => {
-    const q = new URLSearchParams({ limit: String(limit) });
-    if (pipelineId) q.set("pipeline_id", pipelineId);
-    const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipeline-runs?${q}`);
     return res.runs;
   },
   triggerPipelineRun: (
@@ -699,12 +673,6 @@ export const api = {
       }
     );
     return res.step;
-  },
-  listPipelineRunArtifacts: async (runId: string): Promise<PipelineArtifact[]> => {
-    const res = await apiFetch<{ artifacts: PipelineArtifact[] }>(
-      `/api/v1/pipeline-runs/${runId}/artifacts`
-    );
-    return res.artifacts;
   },
   downloadPipelineArtifact: (artifactId: string, fallbackName: string): Promise<void> =>
     apiDownload(`/api/v1/artifacts/${artifactId}/download`, fallbackName),

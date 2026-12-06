@@ -1,16 +1,12 @@
 use crate::migrations::{self, AppliedMigration};
-use crate::StoreMetricsSnapshot;
+use crate::{build_metrics_snapshot, parse_dt, StoreMetricsSnapshot};
 use burl_core::{
-    AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError, ControlPlaneAuditEvent, EventPayload,
-    Job, JobAuditSummary, JobCommandRun, JobEvent, JobFileChange, JobStatus, JobVisibility,
-    NewCommandRun, NewControlPlaneAuditEvent, NewFileChange, NoticeLevel, Result, Role,
-    SessionRecord, User, UserJobTemplate,
+    AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, JobVisibility, Result,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgListener, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -193,10 +189,6 @@ impl PostgresStore {
         };
         migrations::run_postgres_migrations(&store.pool).await?;
         Ok(store)
-    }
-
-    pub fn origin_id(&self) -> Uuid {
-        self.origin_id
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -420,19 +412,6 @@ impl PostgresStore {
         rows.into_iter().map(pg_row_to_job).collect()
     }
 
-    pub async fn list_expired_terminal_jobs(
-        &self,
-        cutoff: Option<DateTime<Utc>>,
-        max_terminal_jobs: Option<usize>,
-    ) -> Result<Vec<Job>> {
-        let jobs = self.list_jobs().await?;
-        Ok(crate::select_expired_terminal_jobs(
-            jobs,
-            cutoff,
-            max_terminal_jobs,
-        ))
-    }
-
     pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
         let rows = sqlx::query(
             r#"
@@ -450,42 +429,15 @@ impl PostgresStore {
         .await
         .map_err(|e| BurlError::Store(format!("postgres metrics_snapshot failed: {e}")))?;
 
-        let mut by_status = BTreeMap::new();
-        let mut active_jobs = 0_u64;
-        let mut queued_jobs = 0_u64;
-        let mut total_input_tokens = 0_u64;
-        let mut total_output_tokens = 0_u64;
-        let mut total_estimated_cost_usd = 0.0_f64;
-
-        for row in rows {
-            let status_str: String = row.get("status");
-            let cnt = row.get::<i64, _>("cnt").max(0) as u64;
-            let sum_in = row.get::<i64, _>("sum_in").max(0) as u64;
-            let sum_out = row.get::<i64, _>("sum_out").max(0) as u64;
-            let sum_cost: f64 = row.get("sum_cost");
-
-            if let Ok(st) = JobStatus::from_str(&status_str) {
-                if st.is_active() {
-                    active_jobs += cnt;
-                }
-                if st == JobStatus::Queued {
-                    queued_jobs += cnt;
-                }
-            }
-            by_status.insert(status_str, cnt);
-            total_input_tokens += sum_in;
-            total_output_tokens += sum_out;
-            total_estimated_cost_usd += sum_cost;
-        }
-
-        Ok(StoreMetricsSnapshot {
-            by_status,
-            active_jobs,
-            queued_jobs,
-            total_input_tokens,
-            total_output_tokens,
-            total_estimated_cost_usd,
-        })
+        Ok(build_metrics_snapshot(rows.into_iter().map(|row| {
+            (
+                row.get::<String, _>("status"),
+                row.get::<i64, _>("cnt"),
+                row.get::<i64, _>("sum_in"),
+                row.get::<i64, _>("sum_out"),
+                row.get::<f64, _>("sum_cost"),
+            )
+        })))
     }
 
     pub async fn update_job_workspace(
@@ -732,69 +684,6 @@ impl PostgresStore {
         rows.into_iter().map(pg_row_to_event).collect()
     }
 
-    pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
-        self.mark_interrupted_jobs_with_options(
-            keep_active_ids,
-            None,
-            "Server restarted before job completed",
-        )
-        .await
-    }
-
-    pub async fn mark_interrupted_jobs_with_options(
-        &self,
-        keep_active_ids: &[Uuid],
-        min_age_secs: Option<i64>,
-        message: &str,
-    ) -> Result<Vec<Job>> {
-        let now = Utc::now();
-        let jobs = self.list_jobs().await?;
-        let mut updated = Vec::new();
-        for job in jobs {
-            if !job.status.is_active() || keep_active_ids.contains(&job.id) {
-                continue;
-            }
-            if let Some(min_age) = min_age_secs {
-                let ref_ts = job.started_at.unwrap_or(job.created_at);
-                if (now - ref_ts).num_seconds() < min_age {
-                    continue;
-                }
-            }
-            let msg = message.to_string();
-            let _ = self
-                .append_event(
-                    job.id,
-                    EventPayload::SystemNotice {
-                        level: NoticeLevel::Warn,
-                        message: msg.clone(),
-                    },
-                )
-                .await;
-            let _ = self
-                .append_event(
-                    job.id,
-                    EventPayload::StatusChanged {
-                        from: Some(job.status),
-                        to: JobStatus::Failed,
-                        message: Some(msg.clone()),
-                    },
-                )
-                .await;
-            let finished = self
-                .update_job_status(
-                    job.id,
-                    JobStatus::Failed,
-                    None,
-                    Some(Utc::now()),
-                    None,
-                    Some(&msg),
-                )
-                .await?;
-            updated.push(finished);
-        }
-        Ok(updated)
-    }
-
     pub async fn upsert_setting(
         &self,
         namespace: &str,
@@ -857,143 +746,6 @@ impl PostgresStore {
         .map_err(|e| BurlError::Store(format!("pg delete_setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
-    pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
-        crate::audit::pg_append_command_run(&self.pool, entry).await
-    }
-
-    pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
-        crate::audit::pg_append_file_change(&self.pool, entry).await
-    }
-
-    pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
-        crate::audit::pg_list_command_runs(&self.pool, filter).await
-    }
-
-    pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
-        crate::audit::pg_list_file_changes(&self.pool, filter).await
-    }
-
-    pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
-        crate::audit::pg_get_job_audit(&self.pool, job_id).await
-    }
-
-    pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
-        crate::audit::pg_prune_audit_records_before(&self.pool, cutoff).await
-    }
-
-    pub async fn create_user(&self, user: &User) -> Result<()> {
-        crate::identity::pg_create_user(&self.pool, user).await
-    }
-    pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
-        crate::identity::pg_get_user(&self.pool, id).await
-    }
-    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
-        crate::identity::pg_get_user_by_username(&self.pool, username).await
-    }
-    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
-        crate::identity::pg_get_user_by_oidc(&self.pool, issuer, subject).await
-    }
-    pub async fn list_users(&self) -> Result<Vec<User>> {
-        crate::identity::pg_list_users(&self.pool).await
-    }
-    pub async fn update_user_role_and_status(
-        &self,
-        id: Uuid,
-        role: Option<Role>,
-        disabled: Option<bool>,
-    ) -> Result<User> {
-        crate::identity::pg_update_user_role_and_status(&self.pool, id, role, disabled).await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn upsert_oidc_user(
-        &self,
-        issuer: &str,
-        subject: &str,
-        preferred_username: &str,
-        display_name: &str,
-        email: Option<&str>,
-        avatar_url: Option<&str>,
-        mapped_role: Option<Role>,
-        default_role: Role,
-    ) -> Result<User> {
-        crate::identity::pg_upsert_oidc_user(
-            &self.pool, issuer, subject, preferred_username, display_name, email, avatar_url,
-            mapped_role, default_role,
-        )
-        .await
-    }
-    pub async fn ensure_local_user(
-        &self,
-        username: &str,
-        display_name: &str,
-        email: Option<&str>,
-        default_role: Role,
-    ) -> Result<User> {
-        crate::identity::pg_ensure_local_user(&self.pool, username, display_name, email, default_role).await
-    }
-    pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
-        crate::identity::pg_create_session(&self.pool, session).await
-    }
-    pub async fn resolve_session_by_hash(&self, token_hash: &str) -> Result<Option<(SessionRecord, User)>> {
-        crate::identity::pg_resolve_session_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
-        crate::identity::pg_delete_session_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
-        crate::identity::pg_delete_user_sessions(&self.pool, user_id).await
-    }
-    pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
-        crate::identity::pg_prune_expired_sessions(&self.pool, now).await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_api_token(
-        &self,
-        id: Uuid,
-        user_id: Uuid,
-        name: &str,
-        token_prefix: &str,
-        token_hash: &str,
-        scopes: &[String],
-        expires_at: Option<DateTime<Utc>>,
-    ) -> Result<ApiTokenPublic> {
-        crate::identity::pg_create_api_token(&self.pool, id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
-    }
-    pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
-        crate::identity::pg_list_user_api_tokens(&self.pool, user_id).await
-    }
-    pub async fn resolve_api_token_by_hash(&self, token_hash: &str) -> Result<Option<(ApiTokenPublic, User)>> {
-        crate::identity::pg_resolve_api_token_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
-        crate::identity::pg_revoke_api_token(&self.pool, token_id, owner_filter).await
-    }
-    pub async fn append_audit_event(&self, entry: NewControlPlaneAuditEvent) -> Result<ControlPlaneAuditEvent> {
-        crate::identity::pg_append_audit_event(&self.pool, entry).await
-    }
-    pub async fn list_audit_events(
-        &self,
-        action: Option<&str>,
-        actor: Option<&str>,
-        limit: i64,
-    ) -> Result<Vec<ControlPlaneAuditEvent>> {
-        crate::identity::pg_list_audit_events(&self.pool, action, actor, limit).await
-    }
-    pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
-        crate::identity::pg_list_user_templates(&self.pool, user_id).await
-    }
-    pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
-        crate::identity::pg_upsert_user_template(&self.pool, tpl).await
-    }
-    pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
-        crate::identity::pg_delete_user_template(&self.pool, user_id, template_id).await
-    }
-}
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| BurlError::Store(format!("invalid timestamp '{raw}': {e}")))
 }
 
 fn pg_row_to_job(row: PgRow) -> Result<Job> {

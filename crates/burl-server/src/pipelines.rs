@@ -203,26 +203,10 @@ impl PipelineManager {
     ) -> Result<UpsertPipelineResponse> {
         let (mut def, yaml_source) = parse_definition_from_req(&req)?;
         apply_req_overrides(&mut def, &req);
-        validate_pipeline_definition(&def)?;
 
-        let schedule_cron = def
-            .schedule_cron
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let schedule_enabled = req
-            .schedule_enabled
-            .unwrap_or_else(|| schedule_cron.is_some());
         let now = Utc::now();
-        let next_run_at = if schedule_enabled {
-            schedule_cron
-                .as_deref()
-                .and_then(|c| CronSchedule::parse(c).ok())
-                .and_then(|s| s.next_after(now))
-        } else {
-            None
-        };
+        let (schedule_cron, schedule_enabled, next_run_at) =
+            compute_schedule_fields(def.schedule_cron.as_deref(), req.schedule_enabled, None, now);
 
         let webhook_enabled = req.webhook_enabled.unwrap_or(def.webhook_enabled);
         def.webhook_enabled = webhook_enabled;
@@ -279,26 +263,14 @@ impl PipelineManager {
 
         let (mut def, yaml_source) = parse_definition_from_req(&req)?;
         apply_req_overrides(&mut def, &req);
-        validate_pipeline_definition(&def)?;
 
-        let schedule_cron = def
-            .schedule_cron
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let schedule_enabled = req
-            .schedule_enabled
-            .unwrap_or(existing.schedule_enabled && schedule_cron.is_some());
         let now = Utc::now();
-        let next_run_at = if schedule_enabled {
-            schedule_cron
-                .as_deref()
-                .and_then(|c| CronSchedule::parse(c).ok())
-                .and_then(|s| s.next_after(now))
-        } else {
-            None
-        };
+        let (schedule_cron, schedule_enabled, next_run_at) = compute_schedule_fields(
+            def.schedule_cron.as_deref(),
+            req.schedule_enabled,
+            Some(existing.schedule_enabled),
+            now,
+        );
 
         let webhook_enabled = req.webhook_enabled.unwrap_or(def.webhook_enabled);
         def.webhook_enabled = webhook_enabled;
@@ -332,10 +304,7 @@ impl PipelineManager {
             last_run_at: existing.last_run_at,
         };
 
-        let secret_arg = match &secret_update {
-            Some(opt) => Some(opt.as_deref()),
-            None => None,
-        };
+        let secret_arg = secret_update.as_ref().map(|opt| opt.as_deref());
         self.store.upsert_pipeline(&updated, secret_arg).await?;
 
         Ok(UpsertPipelineResponse {
@@ -435,24 +404,12 @@ impl PipelineManager {
                 .find_pipeline_by_source(&repo_str, &rel_source)
                 .await?;
             let now = Utc::now();
-            let schedule_cron = def
-                .schedule_cron
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let schedule_enabled = existing
-                .as_ref()
-                .map(|e| e.schedule_enabled)
-                .unwrap_or(schedule_cron.is_some());
-            let next_run_at = if schedule_enabled {
-                schedule_cron
-                    .as_deref()
-                    .and_then(|c| CronSchedule::parse(c).ok())
-                    .and_then(|s| s.next_after(now))
-            } else {
-                None
-            };
+            let (schedule_cron, schedule_enabled, next_run_at) = compute_schedule_fields(
+                def.schedule_cron.as_deref(),
+                existing.as_ref().map(|e| e.schedule_enabled),
+                None,
+                now,
+            );
 
             let (id, created_at, last_run_at, existing_wh_cfg) = match &existing {
                 Some(e) => (
@@ -759,6 +716,15 @@ impl PipelineManager {
             actor_name: actor.display_name.clone(),
         };
 
+        step.status = if req.approved {
+            PipelineStepStatus::Succeeded
+        } else {
+            PipelineStepStatus::Failed
+        };
+        step.approval_note = req.note;
+        step.approved_by_id = actor.user_id;
+        step.approved_by_name = Some(actor.display_name.clone());
+
         if let Some(handle) = self.active_runs.read().await.get(&run_id).cloned() {
             handle
                 .approvals
@@ -766,29 +732,12 @@ impl PipelineManager {
                 .await
                 .insert(step_key.to_string(), decision);
             handle.wake.notify_waiters();
-            step.status = if req.approved {
-                PipelineStepStatus::Succeeded
-            } else {
-                PipelineStepStatus::Failed
-            };
-            step.approval_note = req.note;
-            step.approved_by_id = actor.user_id;
-            step.approved_by_name = Some(actor.display_name.clone());
-            Ok(step)
         } else {
             // Fallback if run coordinator is no longer in memory
-            step.status = if req.approved {
-                PipelineStepStatus::Succeeded
-            } else {
-                PipelineStepStatus::Failed
-            };
-            step.approval_note = req.note;
-            step.approved_by_id = actor.user_id;
-            step.approved_by_name = Some(actor.display_name.clone());
             step.finished_at = Some(Utc::now());
             self.store.update_pipeline_step(&step).await?;
-            Ok(step)
         }
+        Ok(step)
     }
 
     pub async fn cancel_run(&self, run_id: Uuid) -> Result<PipelineRun> {
@@ -834,13 +783,6 @@ impl PipelineManager {
         handle: Arc<ActiveRunHandle>,
     ) {
         let run_id = run.id;
-        let def_map: HashMap<String, PipelineStepDef> = pipeline
-            .definition
-            .steps
-            .iter()
-            .cloned()
-            .map(|s| (s.key.clone(), s))
-            .collect();
 
         let state = Arc::new(Mutex::new(
             initial_steps
@@ -1051,7 +993,6 @@ impl PipelineManager {
                 continue;
             }
 
-            let _ = def_map.len(); // keep compiler happy if needed
             tokio::select! {
                 _ = handle.cancel.cancelled() => {},
                 _ = handle.wake.notified() => {},
@@ -1408,6 +1349,31 @@ fn parse_definition_from_req(
     Err(BurlError::InvalidRequest(
         "request must include either 'yaml' or 'definition'".to_string(),
     ))
+}
+
+fn compute_schedule_fields(
+    raw_cron: Option<&str>,
+    explicit_enabled: Option<bool>,
+    existing_enabled: Option<bool>,
+    now: chrono::DateTime<Utc>,
+) -> (Option<String>, bool, Option<chrono::DateTime<Utc>>) {
+    let schedule_cron = raw_cron
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let schedule_enabled = explicit_enabled.unwrap_or_else(|| match existing_enabled {
+        Some(prev) => prev && schedule_cron.is_some(),
+        None => schedule_cron.is_some(),
+    });
+    let next_run_at = if schedule_enabled {
+        schedule_cron
+            .as_deref()
+            .and_then(|c| CronSchedule::parse(c).ok())
+            .and_then(|s| s.next_after(now))
+    } else {
+        None
+    };
+    (schedule_cron, schedule_enabled, next_run_at)
 }
 
 fn apply_req_overrides(def: &mut PipelineDefinition, req: &UpsertPipelineRequest) {

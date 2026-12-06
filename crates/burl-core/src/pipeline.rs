@@ -39,16 +39,6 @@ pub enum EdgeCondition {
     Always,
 }
 
-impl EdgeCondition {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::OnSuccess => "on_success",
-            Self::OnFailure => "on_failure",
-            Self::Always => "always",
-        }
-    }
-}
-
 /// Represents a dependency edge from an upstream step to this step.
 /// Accepts either a plain step key string (`"plan"`) or an object (`{ step: "test", condition: "on_failure" }`)
 /// in YAML/JSON definitions.
@@ -886,16 +876,6 @@ pub enum McpTransport {
     StreamableHttp,
 }
 
-impl McpTransport {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Stdio => "stdio",
-            Self::Sse => "sse",
-            Self::StreamableHttp => "streamable_http",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerPublic {
     pub id: String,
@@ -922,19 +902,6 @@ pub enum KnowledgeSourceKind {
     DocsMcp,
     HttpSearch,
     LocalDocs,
-}
-
-impl KnowledgeSourceKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PgVector => "pgvector",
-            Self::Qdrant => "qdrant",
-            Self::Weaviate => "weaviate",
-            Self::DocsMcp => "docs_mcp",
-            Self::HttpSearch => "http_search",
-            Self::LocalDocs => "local_docs",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

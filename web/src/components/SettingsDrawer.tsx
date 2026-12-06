@@ -41,6 +41,7 @@ import type {
   RuntimeTestResult,
   ServerInfo,
 } from "../types";
+import { formatKeyValueLines, parseExtraArgs, parseKeyValueLines } from "../utils/format";
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
@@ -140,34 +141,6 @@ function formatRetention(maxAgeSecs?: number | null, maxJobs?: number | null): s
     parts.push(`≤ ${maxJobs} jobs`);
   }
   return parts.length > 0 ? parts.join(" · ") : "unlimited";
-}
-
-function parseKeyValueLines(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const k = trimmed.slice(0, eq).trim();
-    const v = trimmed.slice(eq + 1).trim();
-    if (k) out[k] = v;
-  }
-  return out;
-}
-
-function formatKeyValueLines(map: Record<string, string>): string {
-  return Object.entries(map)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join("\n");
-}
-
-function parseExtraArgs(raw: string): string[] {
-  return raw
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
 }
 
 export function SettingsDrawer({
@@ -372,7 +345,7 @@ export function SettingsDrawer({
     } else if (activeTab === "policies") {
       void loadPolicies();
     }
-  }, [open, activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, activeTab]);
 
   if (!open) return null;
 

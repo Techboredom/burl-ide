@@ -1,25 +1,22 @@
-pub mod audit;
-pub mod identity;
-pub mod migrations;
-pub mod pipelines;
-pub mod postgres;
+mod audit;
+mod identity;
+mod migrations;
+mod pipelines;
+mod postgres;
 
 pub use migrations::{AppliedMigration, LATEST_SCHEMA_VERSION};
-pub use postgres::{
-    ControlCommand, DashboardNotifyKind, PostgresStore, StoreNotification, PG_CHANNEL_CONTROL,
-    PG_CHANNEL_DASHBOARD, PG_CHANNEL_JOB_EVENTS,
-};
+pub use postgres::{ControlCommand, DashboardNotifyKind, PostgresStore, StoreNotification};
 
 use burl_core::{
-    AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError, ControlPlaneAuditEvent, EventPayload,
-    Job, JobAuditSummary, JobCommandRun, JobEvent, JobFileChange, JobStatus, JobVisibility,
-    NewCommandRun, NewControlPlaneAuditEvent, NewFileChange, NoticeLevel, Result, Role,
-    Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus, PipelineStepRun, SessionRecord,
-    User, UserJobTemplate,
+    verify_job_audit_chain, AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError,
+    ControlPlaneAuditEvent, EventPayload, Job, JobAuditSummary, JobCommandRun, JobEvent,
+    JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
+    NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
+    PipelineStepRun, Result, Role, SessionRecord, User, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Executor, Row, SqlitePool};
+use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
@@ -72,6 +69,44 @@ pub(crate) fn select_expired_terminal_jobs(
     }
 
     expired
+}
+
+pub(crate) fn build_metrics_snapshot(
+    rows: impl IntoIterator<Item = (String, i64, i64, i64, f64)>,
+) -> StoreMetricsSnapshot {
+    let mut by_status = BTreeMap::new();
+    let mut active_jobs = 0_u64;
+    let mut queued_jobs = 0_u64;
+    let mut total_input_tokens = 0_u64;
+    let mut total_output_tokens = 0_u64;
+    let mut total_estimated_cost_usd = 0.0_f64;
+
+    for (status_str, cnt_raw, sum_in_raw, sum_out_raw, sum_cost) in rows {
+        let cnt = cnt_raw.max(0) as u64;
+        let sum_in = sum_in_raw.max(0) as u64;
+        let sum_out = sum_out_raw.max(0) as u64;
+        if let Ok(st) = JobStatus::from_str(&status_str) {
+            if st.is_active() {
+                active_jobs += cnt;
+            }
+            if st == JobStatus::Queued {
+                queued_jobs += cnt;
+            }
+        }
+        by_status.insert(status_str, cnt);
+        total_input_tokens += sum_in;
+        total_output_tokens += sum_out;
+        total_estimated_cost_usd += sum_cost;
+    }
+
+    StoreMetricsSnapshot {
+        by_status,
+        active_jobs,
+        queued_jobs,
+        total_input_tokens,
+        total_output_tokens,
+        total_estimated_cost_usd,
+    }
 }
 
 /// Unified persistence facade supporting embedded SQLite WAL (single-binary default)
@@ -142,16 +177,8 @@ impl JobStore {
         cutoff: Option<DateTime<Utc>>,
         max_terminal_jobs: Option<usize>,
     ) -> Result<Vec<Job>> {
-        match self {
-            Self::Sqlite(s) => {
-                s.list_expired_terminal_jobs(cutoff, max_terminal_jobs)
-                    .await
-            }
-            Self::Postgres(p) => {
-                p.list_expired_terminal_jobs(cutoff, max_terminal_jobs)
-                    .await
-            }
-        }
+        let jobs = self.list_jobs().await?;
+        Ok(select_expired_terminal_jobs(jobs, cutoff, max_terminal_jobs))
     }
 
     pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
@@ -314,13 +341,6 @@ impl JobStore {
         }
     }
 
-    pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
-        match self {
-            Self::Sqlite(s) => s.mark_interrupted_jobs(keep_active_ids).await,
-            Self::Postgres(p) => p.mark_interrupted_jobs(keep_active_ids).await,
-        }
-    }
-
     pub async fn upsert_setting(
         &self,
         namespace: &str,
@@ -353,78 +373,87 @@ impl JobStore {
             Self::Postgres(p) => p.delete_setting(namespace, key).await,
         }
     }
+
     pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
         match self {
-            Self::Sqlite(s) => s.append_command_run(entry).await,
-            Self::Postgres(p) => p.append_command_run(entry).await,
+            Self::Sqlite(s) => audit::sqlite_append_command_run(&s.pool, entry).await,
+            Self::Postgres(p) => audit::pg_append_command_run(p.pool(), entry).await,
         }
     }
 
     pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
         match self {
-            Self::Sqlite(s) => s.append_file_change(entry).await,
-            Self::Postgres(p) => p.append_file_change(entry).await,
+            Self::Sqlite(s) => audit::sqlite_append_file_change(&s.pool, entry).await,
+            Self::Postgres(p) => audit::pg_append_file_change(p.pool(), entry).await,
         }
     }
 
     pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
         match self {
-            Self::Sqlite(s) => s.list_command_runs(filter).await,
-            Self::Postgres(p) => p.list_command_runs(filter).await,
+            Self::Sqlite(s) => audit::sqlite_list_command_runs(&s.pool, filter).await,
+            Self::Postgres(p) => audit::pg_list_command_runs(p.pool(), filter).await,
         }
     }
 
     pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
         match self {
-            Self::Sqlite(s) => s.list_file_changes(filter).await,
-            Self::Postgres(p) => p.list_file_changes(filter).await,
+            Self::Sqlite(s) => audit::sqlite_list_file_changes(&s.pool, filter).await,
+            Self::Postgres(p) => audit::pg_list_file_changes(p.pool(), filter).await,
         }
     }
 
     pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
-        match self {
-            Self::Sqlite(s) => s.get_job_audit(job_id).await,
-            Self::Postgres(p) => p.get_job_audit(job_id).await,
-        }
+        let filter = AuditQueryFilter {
+            job_id: Some(job_id),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let commands = self.list_command_runs(&filter).await?;
+        let file_changes = self.list_file_changes(&filter).await?;
+        let chain = verify_job_audit_chain(&commands, &file_changes);
+        Ok(JobAuditSummary {
+            job_id,
+            commands,
+            file_changes,
+            chain,
+        })
     }
 
     pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
         match self {
-            Self::Sqlite(s) => s.prune_audit_records_before(cutoff).await,
-            Self::Postgres(p) => p.prune_audit_records_before(cutoff).await,
+            Self::Sqlite(s) => audit::sqlite_prune_audit_records_before(&s.pool, cutoff).await,
+            Self::Postgres(p) => audit::pg_prune_audit_records_before(p.pool(), cutoff).await,
         }
     }
 
     pub async fn create_user(&self, user: &User) -> Result<()> {
         match self {
-            Self::Sqlite(s) => s.create_user(user).await,
-            Self::Postgres(p) => p.create_user(user).await,
+            Self::Sqlite(s) => identity::sqlite_create_user(&s.pool, user).await,
+            Self::Postgres(p) => identity::pg_create_user(p.pool(), user).await,
         }
     }
+
     pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
         match self {
-            Self::Sqlite(s) => s.get_user(id).await,
-            Self::Postgres(p) => p.get_user(id).await,
+            Self::Sqlite(s) => identity::sqlite_get_user(&s.pool, id).await,
+            Self::Postgres(p) => identity::pg_get_user(p.pool(), id).await,
         }
     }
+
     pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
         match self {
-            Self::Sqlite(s) => s.get_user_by_username(username).await,
-            Self::Postgres(p) => p.get_user_by_username(username).await,
+            Self::Sqlite(s) => identity::sqlite_get_user_by_username(&s.pool, username).await,
+            Self::Postgres(p) => identity::pg_get_user_by_username(p.pool(), username).await,
         }
     }
-    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
-        match self {
-            Self::Sqlite(s) => s.get_user_by_oidc(issuer, subject).await,
-            Self::Postgres(p) => p.get_user_by_oidc(issuer, subject).await,
-        }
-    }
+
     pub async fn list_users(&self) -> Result<Vec<User>> {
         match self {
-            Self::Sqlite(s) => s.list_users().await,
-            Self::Postgres(p) => p.list_users().await,
+            Self::Sqlite(s) => identity::sqlite_list_users(&s.pool).await,
+            Self::Postgres(p) => identity::pg_list_users(p.pool()).await,
         }
     }
+
     pub async fn update_user_role_and_status(
         &self,
         id: Uuid,
@@ -432,10 +461,11 @@ impl JobStore {
         disabled: Option<bool>,
     ) -> Result<User> {
         match self {
-            Self::Sqlite(s) => s.update_user_role_and_status(id, role, disabled).await,
-            Self::Postgres(p) => p.update_user_role_and_status(id, role, disabled).await,
+            Self::Sqlite(s) => identity::sqlite_update_user_role_and_status(&s.pool, id, role, disabled).await,
+            Self::Postgres(p) => identity::pg_update_user_role_and_status(p.pool(), id, role, disabled).await,
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_oidc_user(
         &self,
@@ -450,21 +480,22 @@ impl JobStore {
     ) -> Result<User> {
         match self {
             Self::Sqlite(s) => {
-                s.upsert_oidc_user(
-                    issuer, subject, preferred_username, display_name, email, avatar_url,
+                identity::sqlite_upsert_oidc_user(
+                    &s.pool, issuer, subject, preferred_username, display_name, email, avatar_url,
                     mapped_role, default_role,
                 )
                 .await
             }
             Self::Postgres(p) => {
-                p.upsert_oidc_user(
-                    issuer, subject, preferred_username, display_name, email, avatar_url,
+                identity::pg_upsert_oidc_user(
+                    p.pool(), issuer, subject, preferred_username, display_name, email, avatar_url,
                     mapped_role, default_role,
                 )
                 .await
             }
         }
     }
+
     pub async fn ensure_local_user(
         &self,
         username: &str,
@@ -473,43 +504,53 @@ impl JobStore {
         default_role: Role,
     ) -> Result<User> {
         match self {
-            Self::Sqlite(s) => s.ensure_local_user(username, display_name, email, default_role).await,
-            Self::Postgres(p) => p.ensure_local_user(username, display_name, email, default_role).await,
+            Self::Sqlite(s) => {
+                identity::sqlite_ensure_local_user(&s.pool, username, display_name, email, default_role).await
+            }
+            Self::Postgres(p) => {
+                identity::pg_ensure_local_user(p.pool(), username, display_name, email, default_role).await
+            }
         }
     }
+
     pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
         match self {
-            Self::Sqlite(s) => s.create_session(session).await,
-            Self::Postgres(p) => p.create_session(session).await,
+            Self::Sqlite(s) => identity::sqlite_create_session(&s.pool, session).await,
+            Self::Postgres(p) => identity::pg_create_session(p.pool(), session).await,
         }
     }
+
     pub async fn resolve_session_by_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<(SessionRecord, User)>> {
         match self {
-            Self::Sqlite(s) => s.resolve_session_by_hash(token_hash).await,
-            Self::Postgres(p) => p.resolve_session_by_hash(token_hash).await,
+            Self::Sqlite(s) => identity::sqlite_resolve_session_by_hash(&s.pool, token_hash).await,
+            Self::Postgres(p) => identity::pg_resolve_session_by_hash(p.pool(), token_hash).await,
         }
     }
+
     pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
         match self {
-            Self::Sqlite(s) => s.delete_session_by_hash(token_hash).await,
-            Self::Postgres(p) => p.delete_session_by_hash(token_hash).await,
+            Self::Sqlite(s) => identity::sqlite_delete_session_by_hash(&s.pool, token_hash).await,
+            Self::Postgres(p) => identity::pg_delete_session_by_hash(p.pool(), token_hash).await,
         }
     }
+
     pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
         match self {
-            Self::Sqlite(s) => s.delete_user_sessions(user_id).await,
-            Self::Postgres(p) => p.delete_user_sessions(user_id).await,
+            Self::Sqlite(s) => identity::sqlite_delete_user_sessions(&s.pool, user_id).await,
+            Self::Postgres(p) => identity::pg_delete_user_sessions(p.pool(), user_id).await,
         }
     }
+
     pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
         match self {
-            Self::Sqlite(s) => s.prune_expired_sessions(now).await,
-            Self::Postgres(p) => p.prune_expired_sessions(now).await,
+            Self::Sqlite(s) => identity::sqlite_prune_expired_sessions(&s.pool, now).await,
+            Self::Postgres(p) => identity::pg_prune_expired_sessions(p.pool(), now).await,
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_api_token(
         &self,
@@ -523,43 +564,54 @@ impl JobStore {
     ) -> Result<ApiTokenPublic> {
         match self {
             Self::Sqlite(s) => {
-                s.create_api_token(id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+                identity::sqlite_create_api_token(
+                    &s.pool, id, user_id, name, token_prefix, token_hash, scopes, expires_at,
+                )
+                .await
             }
             Self::Postgres(p) => {
-                p.create_api_token(id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+                identity::pg_create_api_token(
+                    p.pool(), id, user_id, name, token_prefix, token_hash, scopes, expires_at,
+                )
+                .await
             }
         }
     }
+
     pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
         match self {
-            Self::Sqlite(s) => s.list_user_api_tokens(user_id).await,
-            Self::Postgres(p) => p.list_user_api_tokens(user_id).await,
+            Self::Sqlite(s) => identity::sqlite_list_user_api_tokens(&s.pool, user_id).await,
+            Self::Postgres(p) => identity::pg_list_user_api_tokens(p.pool(), user_id).await,
         }
     }
+
     pub async fn resolve_api_token_by_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<(ApiTokenPublic, User)>> {
         match self {
-            Self::Sqlite(s) => s.resolve_api_token_by_hash(token_hash).await,
-            Self::Postgres(p) => p.resolve_api_token_by_hash(token_hash).await,
+            Self::Sqlite(s) => identity::sqlite_resolve_api_token_by_hash(&s.pool, token_hash).await,
+            Self::Postgres(p) => identity::pg_resolve_api_token_by_hash(p.pool(), token_hash).await,
         }
     }
+
     pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
         match self {
-            Self::Sqlite(s) => s.revoke_api_token(token_id, owner_filter).await,
-            Self::Postgres(p) => p.revoke_api_token(token_id, owner_filter).await,
+            Self::Sqlite(s) => identity::sqlite_revoke_api_token(&s.pool, token_id, owner_filter).await,
+            Self::Postgres(p) => identity::pg_revoke_api_token(p.pool(), token_id, owner_filter).await,
         }
     }
+
     pub async fn append_audit_event(
         &self,
         entry: NewControlPlaneAuditEvent,
     ) -> Result<ControlPlaneAuditEvent> {
         match self {
-            Self::Sqlite(s) => s.append_audit_event(entry).await,
-            Self::Postgres(p) => p.append_audit_event(entry).await,
+            Self::Sqlite(s) => identity::sqlite_append_audit_event(&s.pool, entry).await,
+            Self::Postgres(p) => identity::pg_append_audit_event(p.pool(), entry).await,
         }
     }
+
     pub async fn list_audit_events(
         &self,
         action: Option<&str>,
@@ -567,26 +619,29 @@ impl JobStore {
         limit: i64,
     ) -> Result<Vec<ControlPlaneAuditEvent>> {
         match self {
-            Self::Sqlite(s) => s.list_audit_events(action, actor, limit).await,
-            Self::Postgres(p) => p.list_audit_events(action, actor, limit).await,
+            Self::Sqlite(s) => identity::sqlite_list_audit_events(&s.pool, action, actor, limit).await,
+            Self::Postgres(p) => identity::pg_list_audit_events(p.pool(), action, actor, limit).await,
         }
     }
+
     pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
         match self {
-            Self::Sqlite(s) => s.list_user_templates(user_id).await,
-            Self::Postgres(p) => p.list_user_templates(user_id).await,
+            Self::Sqlite(s) => identity::sqlite_list_user_templates(&s.pool, user_id).await,
+            Self::Postgres(p) => identity::pg_list_user_templates(p.pool(), user_id).await,
         }
     }
+
     pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
         match self {
-            Self::Sqlite(s) => s.upsert_user_template(tpl).await,
-            Self::Postgres(p) => p.upsert_user_template(tpl).await,
+            Self::Sqlite(s) => identity::sqlite_upsert_user_template(&s.pool, tpl).await,
+            Self::Postgres(p) => identity::pg_upsert_user_template(p.pool(), tpl).await,
         }
     }
+
     pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
         match self {
-            Self::Sqlite(s) => s.delete_user_template(user_id, template_id).await,
-            Self::Postgres(p) => p.delete_user_template(user_id, template_id).await,
+            Self::Sqlite(s) => identity::sqlite_delete_user_template(&s.pool, user_id, template_id).await,
+            Self::Postgres(p) => identity::pg_delete_user_template(p.pool(), user_id, template_id).await,
         }
     }
 
@@ -773,16 +828,52 @@ impl JobStore {
         min_age_secs: Option<i64>,
         message: &str,
     ) -> Result<Vec<Job>> {
-        match self {
-            Self::Sqlite(s) => {
-                s.mark_interrupted_jobs_with_options(keep_active_ids, min_age_secs, message)
-                    .await
+        let now = Utc::now();
+        let jobs = self.list_jobs().await?;
+        let mut updated = Vec::new();
+        for job in jobs {
+            if !job.status.is_active() || keep_active_ids.contains(&job.id) {
+                continue;
             }
-            Self::Postgres(p) => {
-                p.mark_interrupted_jobs_with_options(keep_active_ids, min_age_secs, message)
-                    .await
+            if let Some(min_age) = min_age_secs {
+                let ref_ts = job.started_at.unwrap_or(job.created_at);
+                if (now - ref_ts).num_seconds() < min_age {
+                    continue;
+                }
             }
+            let msg = message.to_string();
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    },
+                )
+                .await;
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::StatusChanged {
+                        from: Some(job.status),
+                        to: JobStatus::Failed,
+                        message: Some(msg.clone()),
+                    },
+                )
+                .await;
+            let finished = self
+                .update_job_status(
+                    job.id,
+                    JobStatus::Failed,
+                    None,
+                    Some(Utc::now()),
+                    None,
+                    Some(&msg),
+                )
+                .await?;
+            updated.push(finished);
         }
+        Ok(updated)
     }
 }
 
@@ -927,19 +1018,6 @@ impl SqliteStore {
         rows.into_iter().map(row_to_job).collect()
     }
 
-    pub async fn list_expired_terminal_jobs(
-        &self,
-        cutoff: Option<DateTime<Utc>>,
-        max_terminal_jobs: Option<usize>,
-    ) -> Result<Vec<Job>> {
-        let jobs = self.list_jobs().await?;
-        Ok(select_expired_terminal_jobs(
-            jobs,
-            cutoff,
-            max_terminal_jobs,
-        ))
-    }
-
     pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
         let rows = sqlx::query(
             r#"
@@ -957,42 +1035,15 @@ impl SqliteStore {
         .await
         .map_err(|e| BurlError::Store(format!("sqlite metrics_snapshot failed: {e}")))?;
 
-        let mut by_status = BTreeMap::new();
-        let mut active_jobs = 0_u64;
-        let mut queued_jobs = 0_u64;
-        let mut total_input_tokens = 0_u64;
-        let mut total_output_tokens = 0_u64;
-        let mut total_estimated_cost_usd = 0.0_f64;
-
-        for row in rows {
-            let status_str: String = row.get("status");
-            let cnt = row.get::<i64, _>("cnt").max(0) as u64;
-            let sum_in = row.get::<i64, _>("sum_in").max(0) as u64;
-            let sum_out = row.get::<i64, _>("sum_out").max(0) as u64;
-            let sum_cost: f64 = row.get("sum_cost");
-
-            if let Ok(st) = JobStatus::from_str(&status_str) {
-                if st.is_active() {
-                    active_jobs += cnt;
-                }
-                if st == JobStatus::Queued {
-                    queued_jobs += cnt;
-                }
-            }
-            by_status.insert(status_str, cnt);
-            total_input_tokens += sum_in;
-            total_output_tokens += sum_out;
-            total_estimated_cost_usd += sum_cost;
-        }
-
-        Ok(StoreMetricsSnapshot {
-            by_status,
-            active_jobs,
-            queued_jobs,
-            total_input_tokens,
-            total_output_tokens,
-            total_estimated_cost_usd,
-        })
+        Ok(build_metrics_snapshot(rows.into_iter().map(|row| {
+            (
+                row.get::<String, _>("status"),
+                row.get::<i64, _>("cnt"),
+                row.get::<i64, _>("sum_in"),
+                row.get::<i64, _>("sum_out"),
+                row.get::<f64, _>("sum_cost"),
+            )
+        })))
     }
 
     pub async fn update_job_workspace(
@@ -1123,75 +1174,59 @@ impl SqliteStore {
     /// concurrent SQLite writers serialize cleanly via `busy_timeout` without `SQLITE_BUSY`
     /// deferred-upgrade errors or `(job_id, seq)` collisions.
     pub async fn append_event(&self, job_id: Uuid, payload: EventPayload) -> Result<JobEvent> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
-            .await
-            .map_err(|e| BurlError::Store(format!("acquire sqlite conn failed: {e}")))?;
-
-        conn.execute("BEGIN IMMEDIATE")
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin immediate tx failed: {e}")))?;
 
-        let result = async {
-            let row = sqlx::query("SELECT last_seq FROM jobs WHERE id = ?1")
-                .bind(job_id.to_string())
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|e| BurlError::Store(format!("select last_seq failed: {e}")))?;
+        let row = sqlx::query("SELECT last_seq FROM jobs WHERE id = ?1")
+            .bind(job_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("select last_seq failed: {e}")))?;
 
-            let current_seq: i64 = match row {
-                Some(r) => r.get("last_seq"),
-                None => return Err(BurlError::JobNotFound(job_id)),
-            };
+        let current_seq: i64 = match row {
+            Some(r) => r.get("last_seq"),
+            None => return Err(BurlError::JobNotFound(job_id)),
+        };
 
-            let next_seq = (current_seq + 1) as u64;
-            let ts = Utc::now();
-            let payload_json = serde_json::to_string(&payload)
-                .map_err(|e| BurlError::Store(format!("serialize event payload failed: {e}")))?;
+        let next_seq = (current_seq + 1) as u64;
+        let ts = Utc::now();
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|e| BurlError::Store(format!("serialize event payload failed: {e}")))?;
 
-            sqlx::query(
-                r#"
-                INSERT INTO job_events (job_id, seq, ts, payload)
-                VALUES (?1, ?2, ?3, ?4)
-                "#,
-            )
+        sqlx::query(
+            r#"
+            INSERT INTO job_events (job_id, seq, ts, payload)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(next_seq as i64)
+        .bind(ts.to_rfc3339())
+        .bind(payload_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("insert job_event failed: {e}")))?;
+
+        sqlx::query("UPDATE jobs SET last_seq = ?2 WHERE id = ?1")
             .bind(job_id.to_string())
             .bind(next_seq as i64)
-            .bind(ts.to_rfc3339())
-            .bind(payload_json)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| BurlError::Store(format!("insert job_event failed: {e}")))?;
+            .map_err(|e| BurlError::Store(format!("update last_seq failed: {e}")))?;
 
-            sqlx::query("UPDATE jobs SET last_seq = ?2 WHERE id = ?1")
-                .bind(job_id.to_string())
-                .bind(next_seq as i64)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| BurlError::Store(format!("update last_seq failed: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit event tx failed: {e}")))?;
 
-            Ok(JobEvent {
-                job_id,
-                seq: next_seq,
-                ts,
-                payload,
-            })
-        }
-        .await;
-
-        match result {
-            Ok(ev) => {
-                conn.execute("COMMIT")
-                    .await
-                    .map_err(|e| BurlError::Store(format!("commit event tx failed: {e}")))?;
-                Ok(ev)
-            }
-            Err(err) => {
-                let _ = conn.execute("ROLLBACK").await;
-                Err(err)
-            }
-        }
+        Ok(JobEvent {
+            job_id,
+            seq: next_seq,
+            ts,
+            payload,
+        })
     }
 
     pub async fn get_event(&self, job_id: Uuid, seq: u64) -> Result<Option<JobEvent>> {
@@ -1234,69 +1269,6 @@ impl SqliteStore {
         .map_err(|e| BurlError::Store(format!("list_events_after failed: {e}")))?;
 
         rows.into_iter().map(row_to_event).collect()
-    }
-
-    pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
-        self.mark_interrupted_jobs_with_options(
-            keep_active_ids,
-            None,
-            "Server restarted before local job completed",
-        )
-        .await
-    }
-
-    pub async fn mark_interrupted_jobs_with_options(
-        &self,
-        keep_active_ids: &[Uuid],
-        min_age_secs: Option<i64>,
-        message: &str,
-    ) -> Result<Vec<Job>> {
-        let now = Utc::now();
-        let jobs = self.list_jobs().await?;
-        let mut updated = Vec::new();
-        for job in jobs {
-            if !job.status.is_active() || keep_active_ids.contains(&job.id) {
-                continue;
-            }
-            if let Some(min_age) = min_age_secs {
-                let ref_ts = job.started_at.unwrap_or(job.created_at);
-                if (now - ref_ts).num_seconds() < min_age {
-                    continue;
-                }
-            }
-            let msg = message.to_string();
-            let _ = self
-                .append_event(
-                    job.id,
-                    EventPayload::SystemNotice {
-                        level: NoticeLevel::Warn,
-                        message: msg.clone(),
-                    },
-                )
-                .await;
-            let _ = self
-                .append_event(
-                    job.id,
-                    EventPayload::StatusChanged {
-                        from: Some(job.status),
-                        to: JobStatus::Failed,
-                        message: Some(msg.clone()),
-                    },
-                )
-                .await;
-            let finished = self
-                .update_job_status(
-                    job.id,
-                    JobStatus::Failed,
-                    None,
-                    Some(Utc::now()),
-                    None,
-                    Some(&msg),
-                )
-                .await?;
-            updated.push(finished);
-        }
-        Ok(updated)
     }
 
     pub async fn upsert_setting(
@@ -1361,143 +1333,16 @@ impl SqliteStore {
         .map_err(|e| BurlError::Store(format!("sqlite delete_setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
-    pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
-        audit::sqlite_append_command_run(&self.pool, entry).await
-    }
-
-    pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
-        audit::sqlite_append_file_change(&self.pool, entry).await
-    }
-
-    pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
-        audit::sqlite_list_command_runs(&self.pool, filter).await
-    }
-
-    pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
-        audit::sqlite_list_file_changes(&self.pool, filter).await
-    }
-
-    pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
-        audit::sqlite_get_job_audit(&self.pool, job_id).await
-    }
-
-    pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
-        audit::sqlite_prune_audit_records_before(&self.pool, cutoff).await
-    }
-
-    pub async fn create_user(&self, user: &User) -> Result<()> {
-        identity::sqlite_create_user(&self.pool, user).await
-    }
-    pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
-        identity::sqlite_get_user(&self.pool, id).await
-    }
-    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
-        identity::sqlite_get_user_by_username(&self.pool, username).await
-    }
-    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
-        identity::sqlite_get_user_by_oidc(&self.pool, issuer, subject).await
-    }
-    pub async fn list_users(&self) -> Result<Vec<User>> {
-        identity::sqlite_list_users(&self.pool).await
-    }
-    pub async fn update_user_role_and_status(
-        &self,
-        id: Uuid,
-        role: Option<Role>,
-        disabled: Option<bool>,
-    ) -> Result<User> {
-        identity::sqlite_update_user_role_and_status(&self.pool, id, role, disabled).await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn upsert_oidc_user(
-        &self,
-        issuer: &str,
-        subject: &str,
-        preferred_username: &str,
-        display_name: &str,
-        email: Option<&str>,
-        avatar_url: Option<&str>,
-        mapped_role: Option<Role>,
-        default_role: Role,
-    ) -> Result<User> {
-        identity::sqlite_upsert_oidc_user(
-            &self.pool, issuer, subject, preferred_username, display_name, email, avatar_url,
-            mapped_role, default_role,
-        )
-        .await
-    }
-    pub async fn ensure_local_user(
-        &self,
-        username: &str,
-        display_name: &str,
-        email: Option<&str>,
-        default_role: Role,
-    ) -> Result<User> {
-        identity::sqlite_ensure_local_user(&self.pool, username, display_name, email, default_role).await
-    }
-    pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
-        identity::sqlite_create_session(&self.pool, session).await
-    }
-    pub async fn resolve_session_by_hash(&self, token_hash: &str) -> Result<Option<(SessionRecord, User)>> {
-        identity::sqlite_resolve_session_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
-        identity::sqlite_delete_session_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
-        identity::sqlite_delete_user_sessions(&self.pool, user_id).await
-    }
-    pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
-        identity::sqlite_prune_expired_sessions(&self.pool, now).await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_api_token(
-        &self,
-        id: Uuid,
-        user_id: Uuid,
-        name: &str,
-        token_prefix: &str,
-        token_hash: &str,
-        scopes: &[String],
-        expires_at: Option<DateTime<Utc>>,
-    ) -> Result<ApiTokenPublic> {
-        identity::sqlite_create_api_token(&self.pool, id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
-    }
-    pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
-        identity::sqlite_list_user_api_tokens(&self.pool, user_id).await
-    }
-    pub async fn resolve_api_token_by_hash(&self, token_hash: &str) -> Result<Option<(ApiTokenPublic, User)>> {
-        identity::sqlite_resolve_api_token_by_hash(&self.pool, token_hash).await
-    }
-    pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
-        identity::sqlite_revoke_api_token(&self.pool, token_id, owner_filter).await
-    }
-    pub async fn append_audit_event(&self, entry: NewControlPlaneAuditEvent) -> Result<ControlPlaneAuditEvent> {
-        identity::sqlite_append_audit_event(&self.pool, entry).await
-    }
-    pub async fn list_audit_events(
-        &self,
-        action: Option<&str>,
-        actor: Option<&str>,
-        limit: i64,
-    ) -> Result<Vec<ControlPlaneAuditEvent>> {
-        identity::sqlite_list_audit_events(&self.pool, action, actor, limit).await
-    }
-    pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
-        identity::sqlite_list_user_templates(&self.pool, user_id).await
-    }
-    pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
-        identity::sqlite_upsert_user_template(&self.pool, tpl).await
-    }
-    pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
-        identity::sqlite_delete_user_template(&self.pool, user_id, template_id).await
-    }
 }
 
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| BurlError::Store(format!("invalid timestamp '{raw}': {e}")))
+}
+
+pub(crate) fn parse_uuid(raw: &str, label: &str) -> Result<Uuid> {
+    Uuid::parse_str(raw).map_err(|e| BurlError::Store(format!("invalid {label} uuid '{raw}': {e}")))
 }
 
 fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
@@ -1715,7 +1560,7 @@ mod tests {
     #[tokio::test]
     async fn retention_selects_old_and_excess_terminal_jobs_only() {
         let path = test_db_path("retention");
-        let store = SqliteStore::connect(&path).await.unwrap();
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
         let now = Utc::now();
 
         let active_old = make_job(JobStatus::Running, now - ChronoDuration::days(30), None);
@@ -1797,7 +1642,7 @@ mod tests {
         use burl_core::{ApprovalOutcome, FileChangeKind, PolicyAction};
 
         let path = test_db_path("audit-chain");
-        let store = SqliteStore::connect(&path).await.unwrap();
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
         let now = Utc::now();
         let job = make_job(JobStatus::Succeeded, now, Some(now));
         let job_id = job.id;
@@ -1905,7 +1750,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_identity_sessions_pats_audit_and_templates_work() {
         let path = test_db_path("identity-rbac");
-        let store = SqliteStore::connect(&path).await.unwrap();
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
         let now = Utc::now();
 
         let alice = store

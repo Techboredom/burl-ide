@@ -1,6 +1,5 @@
 use crate::error::Result;
 use crate::event::OutputStream;
-use crate::pipeline::StepResources;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,10 +11,6 @@ pub struct RunSpec {
     pub job_id: Uuid,
     pub repo_path: PathBuf,
     pub base_branch: Option<String>,
-    /// Optional container image override (used by K8sPodRunner for per-step pipeline images).
-    pub container_image: Option<String>,
-    /// Optional CPU/memory resource overrides (used by K8sPodRunner for per-step pipeline sizing).
-    pub resources: Option<StepResources>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +75,6 @@ pub enum RecoveredJobState {
 #[derive(Debug, Clone)]
 pub struct RecoveredJob {
     pub job_id: Uuid,
-    pub still_running: bool,
     pub state: RecoveredJobState,
 }
 

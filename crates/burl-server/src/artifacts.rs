@@ -58,11 +58,6 @@ impl ArtifactStore {
         self.storage_kind
     }
 
-    #[allow(dead_code)]
-    pub fn base_dir(&self) -> &Path {
-        &self.base_dir
-    }
-
     pub fn run_dir(&self, run_id: Uuid) -> PathBuf {
         self.base_dir.join(run_id.to_string())
     }
@@ -312,6 +307,55 @@ impl ArtifactStore {
         Ok(std::fs::read(&file_canon)?)
     }
 
+    async fn s3_signed_request(
+        &self,
+        s3: &S3ArtifactConfig,
+        method: reqwest::Method,
+        key: &str,
+        body: Option<(&[u8], &str)>,
+    ) -> Result<reqwest::Response> {
+        let (url, host, canonical_uri) = s3_url_parts(s3, key);
+        let payload_hash = sha256_hex(body.map(|(b, _)| b).unwrap_or(b""));
+        let method_str = method.as_str();
+        let auth = sign_aws_sigv4(
+            method_str,
+            &host,
+            &canonical_uri,
+            &payload_hash,
+            &s3.region,
+            &s3.access_key,
+            &s3.secret_key,
+            Utc::now(),
+        );
+        let mut req = self
+            .http
+            .request(method.clone(), &url)
+            .header("Host", &host)
+            .header("x-amz-content-sha256", &payload_hash)
+            .header("x-amz-date", auth.amz_date)
+            .header("Authorization", auth.authorization);
+        if let Some((bytes, content_type)) = body {
+            req = req
+                .header("Content-Type", content_type)
+                .body(bytes.to_vec());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BurlError::Store(format!("S3 {method_str} artifact failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let detail: String = text.chars().take(240).collect();
+            return Err(BurlError::Store(if detail.is_empty() {
+                format!("S3 {method_str} artifact returned {status}")
+            } else {
+                format!("S3 {method_str} artifact returned {status}: {detail}")
+            }));
+        }
+        Ok(resp)
+    }
+
     async fn s3_put_object(
         &self,
         s3: &S3ArtifactConfig,
@@ -319,74 +363,15 @@ impl ArtifactStore {
         body: &[u8],
         content_type: &str,
     ) -> Result<()> {
-        let (url, host, canonical_uri) = s3_url_parts(s3, key);
-        let now = Utc::now();
-        let payload_hash = sha256_hex(body);
-        let auth = sign_aws_sigv4(
-            "PUT",
-            &host,
-            &canonical_uri,
-            &payload_hash,
-            &s3.region,
-            &s3.access_key,
-            &s3.secret_key,
-            now,
-        );
-        let resp = self
-            .http
-            .put(&url)
-            .header("Host", &host)
-            .header("Content-Type", content_type)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", auth.amz_date)
-            .header("Authorization", auth.authorization)
-            .body(body.to_vec())
-            .send()
-            .await
-            .map_err(|e| BurlError::Store(format!("S3 PUT artifact failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(BurlError::Store(format!(
-                "S3 PUT artifact returned {status}: {}",
-                text.chars().take(240).collect::<String>()
-            )));
-        }
+        self.s3_signed_request(s3, reqwest::Method::PUT, key, Some((body, content_type)))
+            .await?;
         Ok(())
     }
 
     async fn s3_get_object(&self, s3: &S3ArtifactConfig, key: &str) -> Result<Vec<u8>> {
-        let (url, host, canonical_uri) = s3_url_parts(s3, key);
-        let now = Utc::now();
-        let payload_hash = sha256_hex(b"");
-        let auth = sign_aws_sigv4(
-            "GET",
-            &host,
-            &canonical_uri,
-            &payload_hash,
-            &s3.region,
-            &s3.access_key,
-            &s3.secret_key,
-            now,
-        );
         let resp = self
-            .http
-            .get(&url)
-            .header("Host", &host)
-            .header("x-amz-content-sha256", &payload_hash)
-            .header("x-amz-date", auth.amz_date)
-            .header("Authorization", auth.authorization)
-            .send()
-            .await
-            .map_err(|e| BurlError::Store(format!("S3 GET artifact failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(BurlError::Store(format!(
-                "S3 GET artifact returned {}",
-                resp.status()
-            )));
-        }
+            .s3_signed_request(s3, reqwest::Method::GET, key, None)
+            .await?;
         let bytes = resp
             .bytes()
             .await
@@ -464,8 +449,8 @@ fn maybe_redact_text_bytes(name: &str, bytes: Vec<u8>, redactor: &Arc<SecretReda
         || lower.ends_with(".yml")
         || lower.ends_with(".log");
     if looks_text {
-        if let Ok(s) = String::from_utf8(bytes.clone()) {
-            return redactor.redact_str(&s).into_bytes();
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            return redactor.redact_str(s).into_bytes();
         }
     }
     bytes

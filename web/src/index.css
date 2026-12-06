@@ -1,12 +1,6 @@
 @import "tailwindcss";
 
 @theme {
-  /* Burl brand palette — "Log-end prompt" */
-  --color-burl-amber: #d9963f;
-  --color-burl-ink: #14130f;
-  --color-burl-bark: #1e1c18;
-  --color-burl-cream: #f2ead9;
-
   /* Warm Ink / Bark / Cream neutral scale tuned to the Burl brand kit */
   --color-zinc-50: #faf6ee;
   --color-zinc-100: #f2ead9;

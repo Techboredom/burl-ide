@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -149,6 +149,8 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
   const [prBody, setPrBody] = useState("");
   const [prBase, setPrBase] = useState("");
   const [prDraft, setPrDraft] = useState(false);
+  const selectedFileRef = useRef<string | null>(null);
+  selectedFileRef.current = selectedFile;
 
   const loadGit = useCallback(
     async (fileOverride?: string | null) => {
@@ -164,7 +166,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         if (br?.is_git_repo) setBranches(br.branches);
         if (logRes?.is_git_repo) setCommits(logRes.commits);
         if (st.is_git_repo) {
-          const target = fileOverride === undefined ? selectedFile : fileOverride;
+          const target = fileOverride === undefined ? selectedFileRef.current : fileOverride;
           const d = await api.gitDiff(jobId, target ?? undefined);
           setDiffText(d.diff);
         } else {
@@ -176,19 +178,12 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         setLoading(false);
       }
     },
-    [jobId, selectedFile]
+    [jobId]
   );
 
   useEffect(() => {
-    setSelectedFile(null);
-    setNotice(null);
-    setPrUrl(null);
-    setPrOpen(false);
-    setBranchMenuOpen(false);
-    setConfirmDiscardPath(null);
-    setPrTitle(jobTitle ?? "");
     void loadGit(null);
-  }, [jobId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loadGit]);
 
   const selectFile = (filePath: string | null) => {
     setSelectedFile(filePath);
@@ -224,20 +219,16 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
   const handleCommit = async (e: FormEvent) => {
     e.preventDefault();
     if (!commitMsg.trim()) return;
-    setBusyAction(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await api.gitCommit(jobId, commitMsg.trim(), stageAllOnCommit);
-      setCommitMsg("");
-      setNotice(res.output || "Committed changes");
-      setSelectedFile(null);
-      await loadGit(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Git commit failed");
-    } finally {
-      setBusyAction(false);
-    }
+    await runGitAction(
+      async () => {
+        const res = await api.gitCommit(jobId, commitMsg.trim(), stageAllOnCommit);
+        setCommitMsg("");
+        setSelectedFile(null);
+        selectedFileRef.current = null;
+        return res;
+      },
+      "Committed changes"
+    );
   };
 
   const handleCheckout = async (branch: string, create = false) => {
@@ -251,22 +242,14 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     );
   };
 
-  const handleStageToggle = async (filePath: string, isStaged: boolean) => {
-    setBusyAction(true);
-    setError(null);
-    try {
-      if (isStaged) {
-        await api.gitUnstage(jobId, filePath, false);
-      } else {
-        await api.gitStage(jobId, filePath, false);
-      }
-      await loadGit();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update staging");
-    } finally {
-      setBusyAction(false);
-    }
-  };
+  const handleStageToggle = (filePath: string, isStaged: boolean) =>
+    runGitAction(
+      () =>
+        isStaged
+          ? api.gitUnstage(jobId, filePath, false)
+          : api.gitStage(jobId, filePath, false),
+      isStaged ? `Unstaged ${filePath}` : `Staged ${filePath}`
+    );
 
   const handleDiscard = async (filePath: string) => {
     setConfirmDiscardPath(null);
@@ -775,7 +758,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         {(notice || prUrl) && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-900/60 bg-emerald-950/40 px-3 py-1.5 font-mono text-xs text-emerald-200">
             <span>{notice}</span>
-            {isSafeHttpUrl(prUrl) && (
+            {prUrl && (
               <a
                 href={prUrl}
                 target="_blank"

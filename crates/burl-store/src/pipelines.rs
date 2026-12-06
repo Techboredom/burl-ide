@@ -1,3 +1,4 @@
+use crate::{parse_dt, parse_uuid};
 use burl_core::{
     ArtifactStorageKind, BurlError, JobVisibility, Pipeline, PipelineArtifact, PipelineDefinition,
     PipelineRun, PipelineRunStatus, PipelineStepKind, PipelineStepRun, PipelineStepStatus,
@@ -8,18 +9,8 @@ use sqlx::{PgPool, Row, SqlitePool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| BurlError::Store(format!("invalid pipeline timestamp '{raw}': {e}")))
-}
-
 fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>> {
     raw.map(|s| parse_dt(&s)).transpose()
-}
-
-fn parse_uuid(raw: &str, label: &str) -> Result<Uuid> {
-    Uuid::parse_str(raw).map_err(|e| BurlError::Store(format!("invalid {label} uuid '{raw}': {e}")))
 }
 
 fn parse_opt_uuid(raw: Option<String>, label: &str) -> Result<Option<Uuid>> {
@@ -90,6 +81,7 @@ fn pg_row_to_pipeline(row: &sqlx::postgres::PgRow) -> Result<(Pipeline, Option<S
     Ok((pipeline, webhook_secret_enc))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_run_fields(
     id: String,
     pipeline_id: String,

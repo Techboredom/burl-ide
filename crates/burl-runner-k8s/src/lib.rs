@@ -73,20 +73,39 @@ impl K8sPodRunner {
         Ok(Self { client, config })
     }
 
-    pub fn from_client(client: Client, config: K8sRunnerConfig) -> Self {
-        Self { client, config }
-    }
-
-    pub fn config(&self) -> &K8sRunnerConfig {
-        &self.config
-    }
-
     fn pods_api(&self) -> Api<Pod> {
         Api::namespaced(self.client.clone(), &self.config.namespace)
     }
+
+    async fn ensure_running_pod(&self, pods: &Api<Pod>, pod_name: &str, hint: &str) -> Result<()> {
+        let pod = match pods.get(pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                return Err(BurlError::InvalidState(format!(
+                    "Kubernetes pod '{pod_name}' is not running or has already been cleaned up{hint}"
+                )));
+            }
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to inspect pod '{pod_name}': {e}"
+                )));
+            }
+        };
+        let phase = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .unwrap_or("Unknown");
+        if phase != "Running" {
+            return Err(BurlError::InvalidState(format!(
+                "Kubernetes pod '{pod_name}' is in phase '{phase}'; operation requires a Running pod{hint}"
+            )));
+        }
+        Ok(())
+    }
 }
 
-pub fn pod_name_for_job(job_id: Uuid) -> String {
+fn pod_name_for_job(job_id: Uuid) -> String {
     let short = &job_id.simple().to_string()[..12];
     format!("burl-job-{short}")
 }
@@ -98,12 +117,12 @@ pub fn workspace_subpath_for_job(job_id: Uuid) -> String {
 }
 
 /// Interactive TTY attach parameters for `pods/exec` into the agent container.
-pub fn exec_attach_params(container: &str) -> AttachParams {
+fn exec_attach_params(container: &str) -> AttachParams {
     AttachParams::interactive_tty().container(container)
 }
 
 /// Non-interactive attach parameters for one-shot `pods/exec` commands (file browsing, git).
-pub fn non_tty_exec_params(container: &str, with_stdin: bool) -> AttachParams {
+fn non_tty_exec_params(container: &str, with_stdin: bool) -> AttachParams {
     AttachParams::default()
         .container(container)
         .stdin(with_stdin)
@@ -113,7 +132,7 @@ pub fn non_tty_exec_params(container: &str, with_stdin: bool) -> AttachParams {
 }
 
 /// Interactive shell command executed inside remote agent Pods via `pods/exec`.
-pub fn exec_shell_command() -> Vec<String> {
+fn exec_shell_command() -> Vec<String> {
     vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
@@ -123,13 +142,12 @@ pub fn exec_shell_command() -> Vec<String> {
     ]
 }
 
-/// Maps a Kubernetes `Pod` resource to `(still_running, RecoveredJobState)` for startup reconciliation.
-pub fn classify_pod_state(pod: &Pod) -> (bool, RecoveredJobState) {
+/// Maps a Kubernetes `Pod` resource to its `RecoveredJobState`.
+fn classify_pod_state(pod: &Pod) -> RecoveredJobState {
     let Some(status) = &pod.status else {
-        return (true, RecoveredJobState::Running);
+        return RecoveredJobState::Running;
     };
 
-    // Inspect init containers for early failure.
     if let Some(inits) = &status.init_container_statuses {
         for init in inits {
             if let Some(term) = init.state.as_ref().and_then(|s| s.terminated.as_ref()) {
@@ -144,77 +162,57 @@ pub fn classify_pod_state(pod: &Pod) -> (bool, RecoveredJobState) {
                                 init.name, term.exit_code
                             )
                         });
-                    return (
-                        false,
-                        RecoveredJobState::Failed {
-                            exit_code: Some(term.exit_code),
-                            message: Some(msg),
-                        },
-                    );
+                    return RecoveredJobState::Failed {
+                        exit_code: Some(term.exit_code),
+                        message: Some(msg),
+                    };
                 }
             }
         }
     }
 
-    // Inspect the primary `agent` container status if terminated.
     if let Some(statuses) = &status.container_statuses {
         if let Some(agent_st) = statuses.iter().find(|s| s.name == "agent") {
             if let Some(term) = agent_st.state.as_ref().and_then(|s| s.terminated.as_ref()) {
-                if term.exit_code == 0 {
-                    return (
-                        false,
-                        RecoveredJobState::Succeeded {
-                            exit_code: Some(0),
-                        },
-                    );
+                return if term.exit_code == 0 {
+                    RecoveredJobState::Succeeded {
+                        exit_code: Some(0),
+                    }
                 } else {
-                    let msg = term
-                        .message
-                        .clone()
-                        .filter(|m| !m.trim().is_empty())
-                        .or_else(|| term.reason.clone());
-                    return (
-                        false,
-                        RecoveredJobState::Failed {
-                            exit_code: Some(term.exit_code),
-                            message: msg,
-                        },
-                    );
-                }
+                    RecoveredJobState::Failed {
+                        exit_code: Some(term.exit_code),
+                        message: term
+                            .message
+                            .clone()
+                            .filter(|m| !m.trim().is_empty())
+                            .or_else(|| term.reason.clone()),
+                    }
+                };
             }
         }
     }
 
     match status.phase.as_deref() {
-        Some("Pending") | Some("Running") => (true, RecoveredJobState::Running),
-        Some("Succeeded") => (
-            false,
-            RecoveredJobState::Succeeded {
-                exit_code: Some(0),
-            },
-        ),
-        Some("Failed") => (
-            false,
-            RecoveredJobState::Failed {
-                exit_code: Some(1),
-                message: status.message.clone().or_else(|| status.reason.clone()),
-            },
-        ),
-        other => (
-            false,
-            RecoveredJobState::Failed {
-                exit_code: None,
-                message: Some(format!(
-                    "pod in unexpected phase '{}'",
-                    other.unwrap_or("Unknown")
-                )),
-            },
-        ),
+        Some("Pending") | Some("Running") => RecoveredJobState::Running,
+        Some("Succeeded") => RecoveredJobState::Succeeded {
+            exit_code: Some(0),
+        },
+        Some("Failed") => RecoveredJobState::Failed {
+            exit_code: Some(1),
+            message: status.message.clone().or_else(|| status.reason.clone()),
+        },
+        other => RecoveredJobState::Failed {
+            exit_code: None,
+            message: Some(format!(
+                "pod in unexpected phase '{}'",
+                other.unwrap_or("Unknown")
+            )),
+        },
     }
 }
 
 /// Extracts a process exit code from a Kubernetes `pods/exec` status channel payload.
-pub fn parse_exec_status_exit_code(status: Option<&Status>) -> i32 {
+fn parse_exec_status_exit_code(status: Option<&Status>) -> i32 {
     let Some(st) = status else {
         return 0;
     };
@@ -260,8 +258,16 @@ fn hardened_container_security_context() -> SecurityContext {
     }
 }
 
+fn env_or(env: &std::collections::HashMap<String, String>, key: &str, default: &str) -> String {
+    env.get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_string()
+}
+
 /// Pure Pod builder so cluster Pod specs can be unit-tested deterministically offline.
-pub fn build_pod_spec(
+fn build_pod_spec(
     config: &K8sRunnerConfig,
     handle: &WorkspaceHandle,
     launch: &LaunchSpec,
@@ -283,41 +289,11 @@ pub fn build_pod_spec(
         "BURL_K8S_STEP_MEMORY_REQUEST",
         "BURL_K8S_STEP_MEMORY_LIMIT",
     ];
-    let step_image = launch
-        .env
-        .get("BURL_K8S_STEP_IMAGE")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| config.image.clone());
-    let cpu_req = launch
-        .env
-        .get("BURL_K8S_STEP_CPU_REQUEST")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| config.cpu_request.clone());
-    let cpu_lim = launch
-        .env
-        .get("BURL_K8S_STEP_CPU_LIMIT")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| config.cpu_limit.clone());
-    let mem_req = launch
-        .env
-        .get("BURL_K8S_STEP_MEMORY_REQUEST")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| config.memory_request.clone());
-    let mem_lim = launch
-        .env
-        .get("BURL_K8S_STEP_MEMORY_LIMIT")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| config.memory_limit.clone());
+    let step_image = env_or(&launch.env, "BURL_K8S_STEP_IMAGE", &config.image);
+    let cpu_req = env_or(&launch.env, "BURL_K8S_STEP_CPU_REQUEST", &config.cpu_request);
+    let cpu_lim = env_or(&launch.env, "BURL_K8S_STEP_CPU_LIMIT", &config.cpu_limit);
+    let mem_req = env_or(&launch.env, "BURL_K8S_STEP_MEMORY_REQUEST", &config.memory_request);
+    let mem_lim = env_or(&launch.env, "BURL_K8S_STEP_MEMORY_LIMIT", &config.memory_limit);
 
     let mut env_vars: Vec<EnvVar> = launch
         .env
@@ -606,15 +582,7 @@ impl JobRunner for K8sPodRunner {
             "created Kubernetes agent pod"
         );
 
-        let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(1024);
-        let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
-
-        tokio::spawn(async move {
-            let result = monitor_pod_lifecycle(pods, pod_name, output_tx).await;
-            let _ = exit_tx.send(result);
-        });
-
-        Ok(RunningProcess { output_rx, exit_rx })
+        Ok(spawn_pod_monitor(pods, pod_name))
     }
 
     async fn attach_running(&self, job_id: Uuid) -> Result<Option<RunningProcess>> {
@@ -630,8 +598,7 @@ impl JobRunner for K8sPodRunner {
             }
         };
 
-        let (still_running, _) = classify_pod_state(&pod);
-        if !still_running {
+        if !matches!(classify_pod_state(&pod), RecoveredJobState::Running) {
             return Ok(None);
         }
 
@@ -642,15 +609,7 @@ impl JobRunner for K8sPodRunner {
             "re-attaching lifecycle monitor to running Kubernetes pod"
         );
 
-        let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(1024);
-        let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
-
-        tokio::spawn(async move {
-            let result = monitor_pod_lifecycle(pods, pod_name, output_tx).await;
-            let _ = exit_tx.send(result);
-        });
-
-        Ok(Some(RunningProcess { output_rx, exit_rx }))
+        Ok(Some(spawn_pod_monitor(pods, pod_name)))
     }
 
     async fn cancel(&self, job_id: Uuid) -> Result<()> {
@@ -687,11 +646,9 @@ impl JobRunner for K8sPodRunner {
             let Some(job_id) = job_id_str.and_then(|s| Uuid::parse_str(&s).ok()) else {
                 continue;
             };
-            let (still_running, state) = classify_pod_state(&pod);
             recovered.push(RecoveredJob {
                 job_id,
-                still_running,
-                state,
+                state: classify_pod_state(&pod),
             });
         }
         Ok(recovered)
@@ -710,30 +667,7 @@ impl JobRunner for K8sPodRunner {
         let pods = self.pods_api();
         let pod_name = pod_name_for_job(job_id);
 
-        let pod = match pods.get(&pod_name).await {
-            Ok(p) => p,
-            Err(kube::Error::Api(err)) if err.code == 404 => {
-                return Err(BurlError::InvalidState(format!(
-                    "Kubernetes pod '{pod_name}' is not running or has already been cleaned up"
-                )));
-            }
-            Err(e) => {
-                return Err(BurlError::Runner(format!(
-                    "failed to inspect pod '{pod_name}' for terminal exec: {e}"
-                )));
-            }
-        };
-
-        let phase = pod
-            .status
-            .as_ref()
-            .and_then(|s| s.phase.as_deref())
-            .unwrap_or("Unknown");
-        if phase != "Running" {
-            return Err(BurlError::InvalidState(format!(
-                "Kubernetes pod '{pod_name}' is in phase '{phase}'; interactive terminal requires a Running pod"
-            )));
-        }
+        self.ensure_running_pod(&pods, &pod_name, "").await?;
 
         let attach_params = exec_attach_params("agent");
         let mut attached = pods
@@ -834,30 +768,12 @@ impl JobRunner for K8sPodRunner {
         let pods = self.pods_api();
         let pod_name = pod_name_for_job(job_id);
 
-        let pod = match pods.get(&pod_name).await {
-            Ok(p) => p,
-            Err(kube::Error::Api(err)) if err.code == 404 => {
-                return Err(BurlError::InvalidState(format!(
-                    "Kubernetes pod '{pod_name}' is not running or has already been cleaned up; configure a shared RWX PVC (--k8s-pvc-mount-path) to inspect completed job workspaces"
-                )));
-            }
-            Err(e) => {
-                return Err(BurlError::Runner(format!(
-                    "failed to inspect pod '{pod_name}' for exec: {e}"
-                )));
-            }
-        };
-
-        let phase = pod
-            .status
-            .as_ref()
-            .and_then(|s| s.phase.as_deref())
-            .unwrap_or("Unknown");
-        if phase != "Running" {
-            return Err(BurlError::InvalidState(format!(
-                "Kubernetes pod '{pod_name}' is in phase '{phase}'; pods/exec workspace access requires a Running pod or a shared RWX PVC (--k8s-pvc-mount-path)"
-            )));
-        }
+        self.ensure_running_pod(
+            &pods,
+            &pod_name,
+            "; configure a shared RWX PVC (--k8s-pvc-mount-path) to inspect completed job workspaces",
+        )
+        .await?;
 
         let params = non_tty_exec_params("agent", stdin.is_some());
         let mut attached = pods.exec(&pod_name, cmd, &params).await.map_err(|e| {
@@ -914,6 +830,16 @@ impl JobRunner for K8sPodRunner {
     }
 }
 
+fn spawn_pod_monitor(pods: Api<Pod>, pod_name: String) -> RunningProcess {
+    let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(1024);
+    let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
+    tokio::spawn(async move {
+        let result = monitor_pod_lifecycle(pods, pod_name, output_tx).await;
+        let _ = exit_tx.send(result);
+    });
+    RunningProcess { output_rx, exit_rx }
+}
+
 async fn monitor_pod_lifecycle(
     pods: Api<Pod>,
     pod_name: String,
@@ -926,27 +852,22 @@ async fn monitor_pod_lifecycle(
             .await
             .map_err(|e| BurlError::Runner(format!("failed to inspect pod '{pod_name}': {e}")))?;
 
-        if let Some(status) = &pod.status {
-            let phase = status.phase.as_deref().unwrap_or("Pending");
-
-            // Check init container failures early
-            if let Some(inits) = &status.init_container_statuses {
-                for init in inits {
-                    if let Some(state) = &init.state {
-                        if let Some(term) = &state.terminated {
-                            if term.exit_code != 0 {
-                                return Err(BurlError::Runner(format!(
-                                    "init container '{}' failed with exit code {}",
-                                    init.name, term.exit_code
-                                )));
-                            }
-                        }
-                    }
-                }
+        match classify_pod_state(&pod) {
+            RecoveredJobState::Failed {
+                message: Some(msg), ..
+            } if msg.starts_with("init container ") => {
+                return Err(BurlError::Runner(msg));
             }
-
-            if phase == "Running" || phase == "Succeeded" || phase == "Failed" {
-                break;
+            RecoveredJobState::Succeeded { .. } | RecoveredJobState::Failed { .. } => break,
+            RecoveredJobState::Running => {
+                let phase = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.phase.as_deref())
+                    .unwrap_or("Pending");
+                if phase == "Running" {
+                    break;
+                }
             }
         }
 
@@ -1000,23 +921,10 @@ async fn monitor_pod_lifecycle(
             }
         };
 
-        if let Some(status) = &pod.status {
-            if let Some(statuses) = &status.container_statuses {
-                if let Some(agent_st) = statuses.iter().find(|s| s.name == "agent") {
-                    if let Some(term) = agent_st
-                        .state
-                        .as_ref()
-                        .and_then(|st| st.terminated.as_ref())
-                    {
-                        return Ok(Some(term.exit_code));
-                    }
-                }
-            }
-            match status.phase.as_deref() {
-                Some("Succeeded") => return Ok(Some(0)),
-                Some("Failed") => return Ok(Some(1)),
-                _ => {}
-            }
+        match classify_pod_state(&pod) {
+            RecoveredJobState::Succeeded { exit_code }
+            | RecoveredJobState::Failed { exit_code, .. } => return Ok(exit_code),
+            RecoveredJobState::Running => {}
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1202,7 +1110,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(classify_pod_state(&running), (true, RecoveredJobState::Running));
+        assert_eq!(classify_pod_state(&running), RecoveredJobState::Running);
 
         let succeeded = Pod {
             status: Some(PodStatus {
@@ -1224,12 +1132,9 @@ mod tests {
         };
         assert_eq!(
             classify_pod_state(&succeeded),
-            (
-                false,
-                RecoveredJobState::Succeeded {
-                    exit_code: Some(0)
-                }
-            )
+            RecoveredJobState::Succeeded {
+                exit_code: Some(0)
+            }
         );
 
         let failed = Pod {
@@ -1253,13 +1158,10 @@ mod tests {
         };
         assert_eq!(
             classify_pod_state(&failed),
-            (
-                false,
-                RecoveredJobState::Failed {
-                    exit_code: Some(137),
-                    message: Some("OOMKilled".to_string())
-                }
-            )
+            RecoveredJobState::Failed {
+                exit_code: Some(137),
+                message: Some("OOMKilled".to_string())
+            }
         );
     }
 
@@ -1289,8 +1191,10 @@ mod tests {
 
     #[test]
     fn builds_pod_spec_with_pipeline_step_image_resources_and_artifacts_mount() {
-        let mut config = K8sRunnerConfig::default();
-        config.pvc_name = Some("burl-shared-rwx".to_string());
+        let config = K8sRunnerConfig {
+            pvc_name: Some("burl-shared-rwx".to_string()),
+            ..Default::default()
+        };
         let job_id = Uuid::new_v4();
         let handle = WorkspaceHandle {
             job_id,
