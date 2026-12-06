@@ -35,7 +35,7 @@ env:
 jobs:
   check:
     name: Test, Lint & Helm Check
-    runs-on: ubuntu-latest
+    runs-on: docker
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -78,7 +78,7 @@ jobs:
     if: >-
       (github.event_name == 'push') ||
       (github.event_name == 'workflow_dispatch' && inputs.push_images == true)
-    runs-on: ubuntu-latest
+    runs-on: docker
     strategy:
       fail-fast: false
       matrix:
