@@ -28,7 +28,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
   REGISTRY: ctr.int.techboredom.com:8443
   IMAGE_PREFIX: ctr.int.techboredom.com:8443/burl
 
@@ -38,39 +37,40 @@ jobs:
     runs-on: docker
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: https://data.forgejo.org/actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build & Typecheck Web UI
-        working-directory: web
+      - name: Run Web, Rust & Helm Checks in Docker
         run: |
-          npm ci
-          npx tsc --noEmit
-          npm run build
+          docker build --progress=plain -f - . <<'EOF'
+          # syntax=docker/dockerfile:1.7
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+          FROM node:22-alpine AS web-check
+          WORKDIR /src/web
+          COPY web/package.json web/package-lock.json ./
+          RUN npm ci
+          COPY web/ ./
+          RUN npx tsc --noEmit && npm run build
 
-      - name: Run Rust Tests & Clippy
-        run: |
-          cargo test --workspace --locked
-          cargo clippy --workspace --all-targets --locked -- -D warnings
+          FROM rust:1-bookworm AS rust-check
+          WORKDIR /src
+          RUN rustup component add clippy
+          COPY Cargo.toml Cargo.lock ./
+          COPY crates/ ./crates/
+          COPY --from=web-check /src/web/dist ./web/dist
+          RUN cargo test --workspace --locked && \
+              cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Setup Helm
-        uses: azure/setup-helm@v4
+          FROM alpine/helm:latest AS helm-check
+          WORKDIR /src
+          COPY deploy/helm/burl ./deploy/helm/burl
+          RUN helm lint deploy/helm/burl && \
+              helm template burl deploy/helm/burl > /dev/null
 
-      - name: Lint Helm Chart
-        run: |
-          helm lint deploy/helm/burl
-          helm template burl deploy/helm/burl > /dev/null
+          # Force all check stages to execute
+          FROM scratch AS all-checks
+          COPY --from=rust-check /src/Cargo.toml /rust-ok
+          COPY --from=helm-check /src/deploy/helm/burl/Chart.yaml /helm-ok
+          EOF
 
   containers:
     name: Build & Push (${{ matrix.name }})
@@ -89,7 +89,7 @@ jobs:
             dockerfile: deploy/Dockerfile.agent
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: https://data.forgejo.org/actions/checkout@v4
 
       - name: Configure Optional Registry CA
         id: ca
@@ -113,16 +113,16 @@ jobs:
           fi
 
       - name: Setup QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: https://github.com/docker/setup-qemu-action@v3
 
       - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: https://github.com/docker/setup-buildx-action@v3
         with:
           buildkitd-config-inline: ${{ steps.ca.outputs.buildkitd_config }}
 
       - name: Log in to Internal Registry
         if: ${{ secrets.REGISTRY_USERNAME != '' }}
-        uses: docker/login-action@v3
+        uses: https://github.com/docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.REGISTRY_USERNAME }}
@@ -130,7 +130,7 @@ jobs:
 
       - name: Compute Image Tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: https://github.com/docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_PREFIX }}/${{ matrix.name }}
           tags: |
@@ -142,7 +142,7 @@ jobs:
             type=raw,value=${{ inputs.extra_tag }},enable=${{ inputs.extra_tag != '' }}
 
       - name: Build and Push Multi-Arch Image
-        uses: docker/build-push-action@v6
+        uses: https://github.com/docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
