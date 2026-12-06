@@ -1,6 +1,10 @@
 use crate::control::AgentControl;
-use crate::tools::{execute_tool, tool_definitions};
-use burl_core::{BurlError, EventPayload, Job, NoticeLevel, Result};
+use crate::tools::{execute_tool, resolve_jailed_path, tool_definitions};
+use burl_core::{
+    sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job, NoticeLevel,
+    PolicyAction, PolicyDecision, Result,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -160,9 +164,46 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
     None
 }
 
+#[derive(Debug, Clone)]
+pub struct AuditCommandCapture {
+    pub turn: u32,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub command: String,
+    pub working_dir: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub duration_ms: i64,
+    pub exit_code: Option<i32>,
+    pub output_excerpt: Option<String>,
+    pub approval_outcome: ApprovalOutcome,
+    pub policy_action: Option<PolicyAction>,
+    pub policy_rule: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditFileChangeCapture {
+    pub turn: u32,
+    pub tool_call_id: String,
+    pub source: String,
+    pub change_kind: FileChangeKind,
+    pub path: String,
+    pub before_sha256: Option<String>,
+    pub after_sha256: Option<String>,
+    pub added_lines: i32,
+    pub removed_lines: i32,
+    pub diff_patch: Option<String>,
+    pub approval_outcome: ApprovalOutcome,
+    pub policy_action: Option<PolicyAction>,
+    pub policy_rule: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 pub enum NativeRuntimeUpdate {
     Event(EventPayload),
     Checkpoint(String),
+    AuditCommand(AuditCommandCapture),
+    AuditFileChange(AuditFileChangeCapture),
 }
 
 /// Runs (or resumes) the built-in Rust coding agent loop inside `workspace_dir`.
@@ -482,34 +523,124 @@ pub async fn run_native_job_with_config(
                 return Err(BurlError::Agent("Native agent cancelled".to_string()));
             }
 
-            let needs_approval = control.require_approval
-                && matches!(
-                    call.name.as_str(),
-                    "write_file" | "edit_file" | "run_command"
+            let is_cmd_tool = call.name == "run_command";
+            let is_file_tool = matches!(call.name.as_str(), "write_file" | "edit_file");
+
+            // Evaluate Phase 8C pre-execution command & path policy guardrails
+            let policy_decision: Option<PolicyDecision> = if is_cmd_tool {
+                let cmd_str = call
+                    .input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some(control.policy.evaluate_command(cmd_str))
+            } else if is_file_tool {
+                let path_str = call
+                    .input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some(control.policy.evaluate_path(path_str))
+            } else {
+                None
+            };
+
+            let policy_action = policy_decision.as_ref().map(|d| d.action);
+            let policy_rule = policy_decision.as_ref().and_then(|d| d.rule_name.clone());
+            let started_at = Utc::now();
+
+            // Snapshot file before mutation so we capture before_sha256 & unified diff
+            let file_before: Option<(String, Option<Vec<u8>>)> = if is_file_tool {
+                call.input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|rel| {
+                        let before_bytes = resolve_jailed_path(&workspace_dir, rel)
+                            .ok()
+                            .and_then(|p| std::fs::read(p).ok());
+                        (rel.to_string(), before_bytes)
+                    })
+            } else {
+                None
+            };
+
+            let (output, is_error, approval_outcome) = if policy_action == Some(PolicyAction::Deny)
+            {
+                let reason = policy_decision
+                    .as_ref()
+                    .map(|d| d.reason.as_str())
+                    .unwrap_or("Blocked by policy");
+                let rule_label = policy_rule.as_deref().unwrap_or("policy");
+                let msg = format!(
+                    "Tool call '{}' blocked by policy rule '{}': {}",
+                    call.name, rule_label, reason
                 );
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    }))
+                    .await;
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                        call_id: Some(call.id.clone()),
+                        tool: call.name.clone(),
+                        input: call.input.clone(),
+                    }))
+                    .await;
+                (msg, true, ApprovalOutcome::PolicyDenied)
+            } else {
+                let needs_approval = (control.require_approval && (is_file_tool || is_cmd_tool))
+                    || policy_action == Some(PolicyAction::RequireApproval);
 
-            let (output, is_error) = if needs_approval {
-                let title = format!("Approve `{}` tool call", call.name);
-                let decision = control
-                    .request_approval(
-                        call.id.clone(),
-                        call.name.clone(),
-                        title,
-                        call.input.clone(),
-                    )
-                    .await?;
+                if needs_approval {
+                    let title = if policy_action == Some(PolicyAction::RequireApproval) {
+                        format!(
+                            "Policy `{}` requires approval for `{}`",
+                            policy_rule.as_deref().unwrap_or("guardrail"),
+                            call.name
+                        )
+                    } else {
+                        format!("Approve `{}` tool call", call.name)
+                    };
+                    let decision = control
+                        .request_approval(
+                            call.id.clone(),
+                            call.name.clone(),
+                            title,
+                            call.input.clone(),
+                        )
+                        .await?;
 
-                if !decision.approved {
-                    let note = decision
-                        .note
-                        .as_deref()
-                        .filter(|n| !n.trim().is_empty())
-                        .map(|n| format!(" Reason: {n}"))
-                        .unwrap_or_default();
-                    (
-                        format!("Tool call '{}' was denied by user.{note}", call.name),
-                        true,
-                    )
+                    if !decision.approved {
+                        let note = decision
+                            .note
+                            .as_deref()
+                            .filter(|n| !n.trim().is_empty())
+                            .map(|n| format!(" Reason: {n}"))
+                            .unwrap_or_default();
+                        (
+                            format!("Tool call '{}' was denied by user.{note}", call.name),
+                            true,
+                            ApprovalOutcome::Denied,
+                        )
+                    } else {
+                        let _ = update_tx
+                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                                call_id: Some(call.id.clone()),
+                                tool: call.name.clone(),
+                                input: call.input.clone(),
+                            }))
+                            .await;
+                        let (out, err) = tokio::select! {
+                            _ = control.cancel.cancelled() => {
+                                save_checkpoint(&update_tx, &checkpoint).await;
+                                return Err(BurlError::Agent("Native agent cancelled".to_string()));
+                            }
+                            res = execute_tool(&workspace_dir, &call.name, &call.input) => res,
+                        };
+                        (out, err, ApprovalOutcome::Approved)
+                    }
                 } else {
                     let _ = update_tx
                         .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
@@ -518,30 +649,19 @@ pub async fn run_native_job_with_config(
                             input: call.input.clone(),
                         }))
                         .await;
-                    tokio::select! {
+                    let (out, err) = tokio::select! {
                         _ = control.cancel.cancelled() => {
                             save_checkpoint(&update_tx, &checkpoint).await;
                             return Err(BurlError::Agent("Native agent cancelled".to_string()));
                         }
                         res = execute_tool(&workspace_dir, &call.name, &call.input) => res,
-                    }
-                }
-            } else {
-                let _ = update_tx
-                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
-                        call_id: Some(call.id.clone()),
-                        tool: call.name.clone(),
-                        input: call.input.clone(),
-                    }))
-                    .await;
-                tokio::select! {
-                    _ = control.cancel.cancelled() => {
-                        save_checkpoint(&update_tx, &checkpoint).await;
-                        return Err(BurlError::Agent("Native agent cancelled".to_string()));
-                    }
-                    res = execute_tool(&workspace_dir, &call.name, &call.input) => res,
+                    };
+                    (out, err, ApprovalOutcome::Auto)
                 }
             };
+
+            let finished_at = Utc::now();
+            let duration_ms = (finished_at - started_at).num_milliseconds().max(0);
 
             let _ = update_tx
                 .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
@@ -551,6 +671,91 @@ pub async fn run_native_job_with_config(
                     is_error,
                 }))
                 .await;
+
+            // Emit structured audit trail captures
+            if is_cmd_tool {
+                let cmd_str = call
+                    .input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let exit_code = if matches!(
+                    approval_outcome,
+                    ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
+                ) {
+                    None
+                } else {
+                    parse_tool_exit_code(&output).or(Some(if is_error { 1 } else { 0 }))
+                };
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                        turn: checkpoint.turn,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        command: cmd_str,
+                        working_dir: workspace_dir.display().to_string(),
+                        started_at,
+                        finished_at,
+                        duration_ms,
+                        exit_code,
+                        output_excerpt: Some(truncate_excerpt(&output, 4096)),
+                        approval_outcome,
+                        policy_action,
+                        policy_rule: policy_rule.clone(),
+                    }))
+                    .await;
+            } else if let Some((rel_path, before_bytes)) = file_before {
+                let was_blocked = matches!(
+                    approval_outcome,
+                    ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
+                );
+                if was_blocked || !is_error {
+                    let after_bytes = if was_blocked {
+                        before_bytes.clone()
+                    } else {
+                        resolve_jailed_path(&workspace_dir, &rel_path)
+                            .ok()
+                            .and_then(|p| std::fs::read(p).ok())
+                    };
+                    let change_kind = match (&before_bytes, &after_bytes) {
+                        (None, Some(_)) => FileChangeKind::Created,
+                        (Some(_), None) => FileChangeKind::Deleted,
+                        _ => FileChangeKind::Modified,
+                    };
+                    let before_sha256 = before_bytes.as_deref().map(sha256_hex);
+                    let after_sha256 = after_bytes.as_deref().map(sha256_hex);
+                    let (added_lines, removed_lines, diff_patch) = if was_blocked {
+                        (0, 0, None)
+                    } else {
+                        compute_simple_file_diff(
+                            &rel_path,
+                            before_bytes.as_deref(),
+                            after_bytes.as_deref(),
+                        )
+                    };
+                    let _ = update_tx
+                        .send(NativeRuntimeUpdate::AuditFileChange(
+                            AuditFileChangeCapture {
+                                turn: checkpoint.turn,
+                                tool_call_id: call.id.clone(),
+                                source: format!("tool:{}", call.name),
+                                change_kind,
+                                path: rel_path,
+                                before_sha256,
+                                after_sha256,
+                                added_lines,
+                                removed_lines,
+                                diff_patch,
+                                approval_outcome,
+                                policy_action,
+                                policy_rule: policy_rule.clone(),
+                                created_at: finished_at,
+                            },
+                        ))
+                        .await;
+                }
+            }
 
             checkpoint.messages.push(NativeMessage {
                 role: "tool".to_string(),
@@ -929,4 +1134,94 @@ fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> Opti
         (input_tokens as f64 / 1_000_000.0) * in_per_m
             + (output_tokens as f64 / 1_000_000.0) * out_per_m,
     )
+}
+
+
+fn parse_tool_exit_code(output: &str) -> Option<i32> {
+    let first = output.lines().next()?;
+    first.strip_prefix("exit_code:")?.trim().parse::<i32>().ok()
+}
+
+fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn compute_simple_file_diff(
+    rel_path: &str,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> (i32, i32, Option<String>) {
+    let before_str = before.and_then(|b| std::str::from_utf8(b).ok());
+    let after_str = after.and_then(|b| std::str::from_utf8(b).ok());
+    let (Some(b_lines), Some(a_lines)) = (
+        before_str.map(|s| s.lines().collect::<Vec<_>>()).or_else(|| before.is_none().then(Vec::new)),
+        after_str.map(|s| s.lines().collect::<Vec<_>>()).or_else(|| after.is_none().then(Vec::new)),
+    ) else {
+        return (0, 0, Some(format!("Binary files a/{rel_path} and b/{rel_path} differ")));
+    };
+
+    // Trim common prefix and suffix for compact hunk representation
+    let mut prefix = 0;
+    let min_len = b_lines.len().min(a_lines.len());
+    while prefix < min_len && b_lines[prefix] == a_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (b_lines.len() - prefix)
+        && suffix < (a_lines.len() - prefix)
+        && b_lines[b_lines.len() - 1 - suffix] == a_lines[a_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let b_mid = &b_lines[prefix..b_lines.len() - suffix];
+    let a_mid = &a_lines[prefix..a_lines.len() - suffix];
+    let removed = b_mid.len() as i32;
+    let added = a_mid.len() as i32;
+    if removed == 0 && added == 0 {
+        return (0, 0, None);
+    }
+
+    let ctx_start = prefix.saturating_sub(3);
+    let ctx_end_b = (b_lines.len() - suffix + 3).min(b_lines.len());
+    let ctx_end_a = (a_lines.len() - suffix + 3).min(a_lines.len());
+
+    let mut patch = String::new();
+    patch.push_str(&format!("--- a/{rel_path}\n+++ b/{rel_path}\n"));
+    patch.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        ctx_start + 1,
+        ctx_end_b - ctx_start,
+        ctx_start + 1,
+        ctx_end_a - ctx_start
+    ));
+    for line in &b_lines[ctx_start..prefix] {
+        patch.push(' ');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    for line in b_mid {
+        patch.push('-');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    for line in a_mid {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    for line in &b_lines[b_lines.len() - suffix..ctx_end_b] {
+        patch.push(' ');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+
+    (added, removed, Some(truncate_excerpt(&patch, 16_384)))
 }

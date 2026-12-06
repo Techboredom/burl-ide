@@ -242,19 +242,19 @@ pub trait JobRunner: Send + Sync {
   - Virtualize `JobEventStream` (or add windowed event paging) so multi-hour runs with thousands of events stay smooth in desktop and mobile browsers.
   - Add opt-in browser **Desktop Notifications** and unread tab-title badges when background jobs complete or pause on an `ApprovalRequested` gate.
 
-### Phase 8 — Agent Change & Command Audit Trail
+### Phase 8 — Agent Change & Command Audit Trail (Completed)
 
 *Goal: Provide a durable, searchable, tamper-evident ledger of every file modified and every command executed by agents across local worktrees and Kubernetes Pods.*
 
-- **8A — Structured File-Change & Command Audit Store (`burl-store` & Capture Pipeline):**
+- **8A — Structured File-Change & Command Audit Store (`burl-store` & Capture Pipeline) (Completed):**
   - Add versioned `job_file_changes` and `job_command_runs` tables in `burl-store` (SQLite & PostgreSQL migrations) linked to `job_id`, triggering `event_seq`, turn number, and timestamps—with all command strings, outputs, and diff patches scrubbed by `SecretRedactor` before persistence.
   - Record every command executed by agents (Native Rust `run_command`, ACP tool invocations, and parsed CLI tool-use streams from Claude Code, OpenCode, Pi, and Antigravity): command/arguments, working directory, start/end timestamps, duration, exit code, stdout/stderr excerpt, and HITL approval outcome (`auto` / `approved` / `denied`).
   - Record every file mutation (`created`, `modified`, `deleted`, `renamed`) with unified diff hunks, before/after SHA-256 content hashes, added/removed line counts, and attribution to the originating tool call or shell command (combining direct tool hooks with post-command/final `git status`/`git diff` reconciliation so indirect edits made by shell scripts are never missed).
-- **8B — Audit Trail Explorer UI, Query APIs & Compliance Export:**
+- **8B — Audit Trail Explorer UI, Query APIs & Compliance Export (Completed):**
   - Add a dedicated **Audit Trail** tab (`AuditTrailPane`) in the Web IDE displaying filterable **Commands Executed** and **Files Changed** timelines per job, complete with expandable inline diffs, exit-code/duration badges, and jump-to-sequence links back into `JobEventStream`.
   - Expose per-job and cross-job audit endpoints (`GET /api/v1/jobs/{id}/audit`, `GET /api/v1/audit/commands`, `GET /api/v1/audit/changes`) supporting filters by repository, job, agent kind, file path glob, command substring, exit status, and time window.
   - Add tamper-evident SHA-256 hash chaining per job audit log, independent retention controls (so audit records survive worktree/Pod GC), one-click **JSON / JSONL / CSV** export, and optional webhook/SIEM streaming.
-- **8C — Command & Path Policy Guardrails:**
+- **8C — Command & Path Policy Guardrails (Completed):**
   - Add configurable pre-execution policy rules (`allow`, `require_approval`, `deny`) matching shell command patterns and sensitive file paths (e.g. `.env*`, `.github/workflows/**`, destructive commands), automatically gating flagged actions via HITL approvals and recording every policy evaluation and decision in the audit trail.
 
 ### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC

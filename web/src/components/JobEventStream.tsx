@@ -34,6 +34,7 @@ interface Props {
   streamStatus: StreamStatus;
   lastSeq: number;
   isActive?: boolean;
+  focusSeq?: { seq: number; nonce: number } | null;
   onResolveApproval?: (requestId: string, approved: boolean, note?: string) => Promise<void>;
 }
 
@@ -277,12 +278,14 @@ export function JobEventStream({
   streamStatus,
   lastSeq,
   isActive = false,
+  focusSeq = null,
   onResolveApproval,
 }: Props) {
   const [query, setQuery] = useState("");
   const [hideRaw, setHideRaw] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [visibleLimit, setVisibleLimit] = useState(DEFAULT_WINDOW_SIZE);
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -383,6 +386,33 @@ export function JobEventStream({
     const payload = JSON.stringify({ job: job ?? null, events }, null, 2);
     downloadFile(`${exportSlug}.json`, payload, "application/json;charset=utf-8");
   };
+
+  useEffect(() => {
+    if (!focusSeq) return;
+    const targetSeq = focusSeq.seq;
+    // Clear filters and expand window so the target event is guaranteed to be rendered
+    setQuery("");
+    setHideRaw(false);
+    setAutoScroll(false);
+    setVisibleLimit((prev) => Math.max(prev, timelineItems.length));
+    setHighlightedSeq(targetSeq);
+
+    const frame = window.requestAnimationFrame(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const target = container.querySelector<HTMLElement>(`[data-event-seq="${targetSeq}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedSeq((cur) => (cur === targetSeq ? null : cur));
+    }, 2400);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusSeq, timelineItems.length]);
 
   useEffect(() => {
     if (!autoScroll) return;
@@ -507,26 +537,42 @@ export function JobEventStream({
                   </div>
                 </div>
               )}
-              {visibleItems.map((item) =>
-              item.type === "streamed_message" ? (
-                <StreamedMessageCard
-                  key={item.key}
-                  role={item.role}
-                  text={item.text}
-                  time={formatTimeShort(item.ts)}
-                  firstSeq={item.firstSeq}
-                  lastSeq={item.lastSeq}
-                  isStreaming={item.isStreaming}
-                />
-              ) : (
-                <EventRow
-                  key={item.key}
-                  event={item.event}
-                  resolvedApprovals={resolvedApprovals}
-                  onResolveApproval={onResolveApproval}
-                />
-              )
-            )}
+              {visibleItems.map((item) => {
+                const itemSeq = item.type === "streamed_message" ? item.firstSeq : item.event.seq;
+                const isHighlighted =
+                  highlightedSeq !== null &&
+                  (item.type === "streamed_message"
+                    ? highlightedSeq >= item.firstSeq && highlightedSeq <= item.lastSeq
+                    : item.event.seq === highlightedSeq);
+                return (
+                  <div
+                    key={item.key}
+                    data-event-seq={itemSeq}
+                    className={
+                      isHighlighted
+                        ? "rounded-lg ring-2 ring-amber-400/80 ring-offset-2 ring-offset-zinc-950 transition"
+                        : undefined
+                    }
+                  >
+                    {item.type === "streamed_message" ? (
+                      <StreamedMessageCard
+                        role={item.role}
+                        text={item.text}
+                        time={formatTimeShort(item.ts)}
+                        firstSeq={item.firstSeq}
+                        lastSeq={item.lastSeq}
+                        isStreaming={item.isStreaming}
+                      />
+                    ) : (
+                      <EventRow
+                        event={item.event}
+                        resolvedApprovals={resolvedApprovals}
+                        onResolveApproval={onResolveApproval}
+                      />
+                    )}
+                  </div>
+                );
+              })}
             </>
           )}
         </div>

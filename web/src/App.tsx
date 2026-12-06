@@ -23,6 +23,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -31,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
+import { AuditTrailPane } from "./components/AuditTrailPane";
 import { BurlAppIcon, BurlLockup, BurlMark, BurlWordmark } from "./components/BurlBrand";
 import { CodeExplorerPane } from "./components/CodeExplorerPane";
 import {
@@ -70,8 +72,8 @@ import {
 } from "./utils/templates";
 
 type FilterTab = "all" | "active" | "done" | "failed";
-type IdeTab = "timeline" | "code" | "diff" | "terminal";
-type RightPaneTab = "code" | "diff" | "terminal";
+type IdeTab = "timeline" | "code" | "diff" | "audit" | "terminal";
+type RightPaneTab = "code" | "diff" | "audit" | "terminal";
 
 interface PendingApproval {
   requestId: string;
@@ -115,8 +117,8 @@ function loadLayout(): PersistedLayout {
       typeof p.splitRatio === "number" && p.splitRatio >= 0.25 && p.splitRatio <= 0.75
         ? p.splitRatio
         : 0.5;
-    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "terminal"];
-    const validRightTabs: RightPaneTab[] = ["code", "diff", "terminal"];
+    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "audit", "terminal"];
+    const validRightTabs: RightPaneTab[] = ["code", "diff", "audit", "terminal"];
     return {
       sidebarCollapsed: Boolean(p.sidebarCollapsed),
       splitView: Boolean(p.splitView),
@@ -155,6 +157,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>("commands");
   const [openFileReq, setOpenFileReq] = useState<{ path: string; nonce: number } | null>(null);
+  const [focusSeq, setFocusSeq] = useState<{ seq: number; nonce: number } | null>(null);
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
 
   // Phase 7C: Browser Desktop Notifications & unread tab badge
@@ -351,6 +354,7 @@ export function App() {
     setResumeError(null);
     setSteerError(null);
     setOpenFileReq(null);
+    setFocusSeq(null);
   }, [selectedJobId]);
 
   // Global Cmd/Ctrl+K (Command Palette) and Cmd/Ctrl+P (Quick File Finder)
@@ -571,6 +575,11 @@ export function App() {
     setOpenFileReq({ path, nonce: Date.now() });
   };
 
+  const handleJumpToEvent = (seq: number) => {
+    setActiveTab("timeline");
+    setFocusSeq({ seq, nonce: Date.now() });
+  };
+
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
       {
@@ -609,6 +618,12 @@ export function App() {
         category: "View",
         label: "Switch to Diff & Git",
         run: () => selectIdeTab("diff"),
+      },
+      {
+        id: "view-audit",
+        category: "View",
+        label: "Switch to Audit Trail",
+        run: () => selectIdeTab("audit"),
       },
       {
         id: "view-terminal",
@@ -745,6 +760,7 @@ export function App() {
           streamStatus={streamStatus}
           lastSeq={lastSeq || selectedJob.last_seq}
           isActive={isActiveStatus(selectedJob.status)}
+          focusSeq={focusSeq}
           onResolveApproval={handleResolveApproval}
         />
 
@@ -826,6 +842,18 @@ export function App() {
           key={`diff-${selectedJob.id}`}
           jobId={selectedJob.id}
           jobTitle={selectedJob.title}
+        />
+      );
+    }
+    if (tab === "audit") {
+      return (
+        <AuditTrailPane
+          key={`audit-${selectedJob.id}`}
+          jobId={selectedJob.id}
+          jobStatus={selectedJob.status}
+          lastSeq={lastSeq || selectedJob.last_seq}
+          onJumpToEvent={handleJumpToEvent}
+          onOpenFile={handleQuickOpenFile}
         />
       );
     }
@@ -1238,6 +1266,7 @@ export function App() {
                       ["code", "Code", Code2],
                       ["timeline", "Timeline", MessageSquareText],
                       ["diff", "Diff & Git", FileDiff],
+                      ["audit", "Audit Trail", ShieldCheck],
                       ["terminal", "Terminal", Terminal],
                     ] as const
                   ).map(([key, label, Icon]) => {

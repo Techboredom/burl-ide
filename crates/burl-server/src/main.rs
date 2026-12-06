@@ -1,5 +1,6 @@
 mod api;
 mod assets;
+mod audit;
 mod cli;
 mod manager;
 mod metrics;
@@ -12,6 +13,7 @@ mod settings;
 mod workspace;
 
 use crate::api::AppState;
+use crate::audit::{AuditService, AuditWebhookConfig};
 use crate::manager::{JobManager, JobManagerConfig};
 use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
@@ -154,6 +156,11 @@ struct ServeArgs {
     #[arg(long, env = "BURL_MAX_JOB_AGE")]
     max_job_age: Option<String>,
 
+    /// Optional independent retention window for audit ledger records (e.g. `90d`, `365d`).
+    /// Audit trails survive job/worktree/Pod deletion until this window expires.
+    #[arg(long, env = "BURL_MAX_AUDIT_AGE")]
+    max_audit_age: Option<String>,
+
     /// Optional maximum number of retained terminal jobs (oldest pruned first)
     #[arg(long, env = "BURL_MAX_JOBS")]
     max_jobs: Option<usize>,
@@ -240,6 +247,15 @@ struct ServeArgs {
     /// Public base URL of this Burl instance (used for links inside notifications)
     #[arg(long, env = "BURL_PUBLIC_URL")]
     public_url: Option<String>,
+
+    // --- Compliance Audit SIEM Webhook options ---
+    /// Optional SIEM / compliance webhook URL receiving real-time JSON audit records
+    #[arg(long, env = "BURL_AUDIT_WEBHOOK_URL")]
+    audit_webhook_url: Option<String>,
+
+    /// Optional shared secret sent in the `X-Burl-Audit-Secret` header for SIEM webhooks
+    #[arg(long, env = "BURL_AUDIT_WEBHOOK_SECRET")]
+    audit_webhook_secret: Option<String>,
 }
 
 /// Parses human-friendly retention durations such as `30d`, `12h`, `45m`, `3600s`, or plain seconds.
@@ -384,6 +400,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         None => None,
     };
 
+    let max_audit_age = match args
+        .max_audit_age
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_duration_spec(raw)?),
+        None => None,
+    };
+
     let database_url_clean = args
         .database_url
         .as_deref()
@@ -475,6 +501,15 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let audit_webhook_url = args
+        .audit_webhook_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let audit_webhook_secret = args
+        .audit_webhook_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let runtime_secrets: Vec<String> = [
         token.clone(),
         encryption_key.clone(),
@@ -482,6 +517,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         webhook_secret.clone(),
         database_url_clean.clone(),
         slack_webhook_url.clone(),
+        audit_webhook_url.clone(),
+        audit_webhook_secret.clone(),
     ]
     .into_iter()
     .flatten()
@@ -503,6 +540,15 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         },
         Arc::clone(&redactor),
     );
+
+    let audit = Arc::new(AuditService::new(
+        store.clone(),
+        Arc::clone(&redactor),
+        AuditWebhookConfig {
+            url: audit_webhook_url,
+            secret: audit_webhook_secret,
+        },
+    ));
 
     let allowed_repo_roots: Vec<PathBuf> = args
         .allowed_repo_roots
@@ -552,7 +598,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             max_concurrent_jobs: args.max_concurrent_jobs,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
+            audit: Arc::clone(&audit),
             max_job_age,
+            max_audit_age,
             max_jobs: args.max_jobs,
             metrics: Arc::clone(&metrics),
         },

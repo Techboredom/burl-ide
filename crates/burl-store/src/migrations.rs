@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -253,6 +253,99 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 4, name = "0004_settings_records", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&5) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 5 failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_command_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                job_id TEXT NOT NULL,
+                job_title TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                chain_seq INTEGER NOT NULL,
+                event_seq INTEGER,
+                turn INTEGER,
+                tool_call_id TEXT,
+                tool_name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                working_dir TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER,
+                exit_code INTEGER,
+                output_excerpt TEXT,
+                approval_outcome TEXT NOT NULL,
+                policy_action TEXT,
+                policy_rule TEXT,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 5 (job_command_runs) failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_file_changes (
+                id TEXT PRIMARY KEY NOT NULL,
+                job_id TEXT NOT NULL,
+                job_title TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                chain_seq INTEGER NOT NULL,
+                event_seq INTEGER,
+                turn INTEGER,
+                tool_call_id TEXT,
+                source TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                old_path TEXT,
+                before_sha256 TEXT,
+                after_sha256 TEXT,
+                added_lines INTEGER NOT NULL DEFAULT 0,
+                removed_lines INTEGER NOT NULL DEFAULT 0,
+                diff_patch TEXT,
+                approval_outcome TEXT NOT NULL,
+                policy_action TEXT,
+                policy_rule TEXT,
+                created_at TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 5 (job_file_changes) failed: {e}")))?;
+
+        for idx in [
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_job_chain ON job_command_runs(job_id, chain_seq);",
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_started ON job_command_runs(started_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_repo ON job_command_runs(repo_path);",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_job_chain ON job_file_changes(job_id, chain_seq);",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_created ON job_file_changes(created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_repo ON job_file_changes(repo_path);",
+        ] {
+            sqlx::query(idx)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| BurlError::Store(format!("sqlite migration 5 (index) failed: {e}")))?;
+        }
+
+        record_sqlite_migration(&mut tx, 5, "0005_audit_trail").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 5 failed: {e}")))?;
+        info!(version = 5, name = "0005_audit_trail", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -426,6 +519,91 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         .map_err(|e| BurlError::Store(format!("postgres migration 4 (settings_records) failed: {e}")))?;
         record_pg_migration(&mut tx, 4, "0004_settings_records").await?;
         info!(version = 4, name = "0004_settings_records", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&5) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_command_runs (
+                id TEXT PRIMARY KEY NOT NULL,
+                job_id TEXT NOT NULL,
+                job_title TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                chain_seq BIGINT NOT NULL,
+                event_seq BIGINT,
+                turn INTEGER,
+                tool_call_id TEXT,
+                tool_name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                working_dir TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms BIGINT,
+                exit_code INTEGER,
+                output_excerpt TEXT,
+                approval_outcome TEXT NOT NULL,
+                policy_action TEXT,
+                policy_rule TEXT,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres migration 5 (job_command_runs) failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_file_changes (
+                id TEXT PRIMARY KEY NOT NULL,
+                job_id TEXT NOT NULL,
+                job_title TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                chain_seq BIGINT NOT NULL,
+                event_seq BIGINT,
+                turn INTEGER,
+                tool_call_id TEXT,
+                source TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                old_path TEXT,
+                before_sha256 TEXT,
+                after_sha256 TEXT,
+                added_lines INTEGER NOT NULL DEFAULT 0,
+                removed_lines INTEGER NOT NULL DEFAULT 0,
+                diff_patch TEXT,
+                approval_outcome TEXT NOT NULL,
+                policy_action TEXT,
+                policy_rule TEXT,
+                created_at TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres migration 5 (job_file_changes) failed: {e}")))?;
+
+        for idx in [
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_job_chain ON job_command_runs(job_id, chain_seq)",
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_started ON job_command_runs(started_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_cmd_runs_repo ON job_command_runs(repo_path)",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_job_chain ON job_file_changes(job_id, chain_seq)",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_created ON job_file_changes(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_repo ON job_file_changes(repo_path)",
+        ] {
+            sqlx::query(idx)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| BurlError::Store(format!("postgres migration 5 (index) failed: {e}")))?;
+        }
+
+        record_pg_migration(&mut tx, 5, "0005_audit_trail").await?;
+        info!(version = 5, name = "0005_audit_trail", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

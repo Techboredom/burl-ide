@@ -1,8 +1,8 @@
 use crate::control::AgentControl;
 use crate::tools::resolve_jailed_path;
 use burl_core::{
-    BurlError, EventPayload, Job, NoticeLevel, OutputStream, PlanEntry, PlanEntryStatus, Result,
-    CONTROL_PLANE_SECRET_ENVS,
+    BurlError, EventPayload, Job, NoticeLevel, OutputStream, PlanEntry, PlanEntryStatus,
+    PolicyAction, Result, CONTROL_PLANE_SECRET_ENVS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -589,6 +589,58 @@ async fn handle_agent_request(
         "fs/write_text_file" => {
             let path_str = params.get("path").and_then(Value::as_str).unwrap_or("");
             let content = params.get("content").and_then(Value::as_str).unwrap_or("");
+            let policy = control.policy.evaluate_path(path_str);
+            if policy.action == PolicyAction::Deny {
+                let msg = format!(
+                    "Write to '{}' blocked by policy rule '{}': {}",
+                    path_str,
+                    policy.rule_name.as_deref().unwrap_or("policy"),
+                    policy.reason
+                );
+                let _ = event_tx
+                    .send(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    })
+                    .await;
+                send_rpc(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32001, "message": msg }
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+            if policy.action == PolicyAction::RequireApproval {
+                let approval_id = format!("acp-write-{req_id}");
+                let decision = control
+                    .request_approval(
+                        approval_id,
+                        "write_file".to_string(),
+                        format!(
+                            "Policy `{}` requires approval to write `{}`",
+                            policy.rule_name.as_deref().unwrap_or("guardrail"),
+                            path_str
+                        ),
+                        json!({ "path": path_str }),
+                    )
+                    .await?;
+                if !decision.approved {
+                    send_rpc(
+                        stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32001, "message": "Write denied by user" }
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
             let res = resolve_jailed_path(workspace_dir, path_str).and_then(|p| {
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -661,7 +713,37 @@ async fn handle_agent_request(
                 })
                 .map(ToString::to_string);
 
-            if control.require_approval {
+            let perm_cmd = params
+                .pointer("/toolCall/rawInput/command")
+                .and_then(Value::as_str)
+                .unwrap_or(&title);
+            let perm_policy = control.policy.evaluate_command(perm_cmd);
+            if perm_policy.action == PolicyAction::Deny {
+                let _ = event_tx
+                    .send(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: format!(
+                            "ACP action '{}' blocked by policy rule '{}'",
+                            title,
+                            perm_policy.rule_name.as_deref().unwrap_or("policy")
+                        ),
+                    })
+                    .await;
+                let outcome = if let Some(rej) = reject_option {
+                    json!({ "outcome": "selected", "optionId": rej })
+                } else {
+                    json!({ "outcome": "cancelled" })
+                };
+                send_rpc(
+                    stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "outcome": outcome }
+                    }),
+                )
+                .await?;
+            } else if control.require_approval || perm_policy.action == PolicyAction::RequireApproval {
                 let approval_id = format!("acp-{req_id}");
                 let input = params
                     .get("toolCall")

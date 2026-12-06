@@ -1,6 +1,7 @@
 import type {
   AgentKind,
   AgentPresetInfo,
+  AuditQueryParams,
   CliConfigFileResponse,
   CreateJobRequest,
   DiscoveredModel,
@@ -15,7 +16,11 @@ import type {
   GitStatusResponse,
   HealthInfo,
   Job,
+  JobAuditSummary,
+  JobCommandRun,
+  JobFileChange,
   ModelProviderPublic,
+  PolicyRule,
   ProviderTestResult,
   RepoSummary,
   RuntimeConfigPublic,
@@ -23,6 +28,7 @@ import type {
   ServerInfo,
   UpsertGitCredentialRequest,
   UpsertModelProviderRequest,
+  UpsertPolicyRuleRequest,
   UpsertRuntimeConfigRequest,
   WorkspaceSearchResponse,
 } from "./types";
@@ -69,6 +75,56 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     return undefined as T;
   }
   return (await res.json()) as T;
+}
+
+async function apiDownload(path: string, fallbackFilename: string): Promise<void> {
+  const token = getStoredToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(path, { headers });
+  if (res.status === 401) {
+    throw new UnauthorizedError();
+  }
+  if (!res.ok) {
+    let msg = `Export failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) msg = body.error;
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(msg);
+  }
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = disp.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : fallbackFilename;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function buildAuditQueryParams(params?: AuditQueryParams, format?: "json" | "jsonl" | "csv"): string {
+  const q = new URLSearchParams();
+  if (format) q.set("format", format);
+  if (params?.job_id?.trim()) q.set("job_id", params.job_id.trim());
+  if (params?.repo?.trim()) q.set("repo", params.repo.trim());
+  if (params?.agent) q.set("agent", params.agent);
+  if (params?.path_glob?.trim()) q.set("path_glob", params.path_glob.trim());
+  if (params?.command?.trim()) q.set("command", params.command.trim());
+  if (params?.exit_status) q.set("exit_status", params.exit_status);
+  if (params?.since?.trim()) q.set("since", params.since.trim());
+  if (params?.until?.trim()) q.set("until", params.until.trim());
+  if (params?.limit) q.set("limit", String(params.limit));
+  const s = q.toString();
+  return s ? `?${s}` : "";
 }
 
 export class UnauthorizedError extends Error {
@@ -389,5 +445,57 @@ export const api = {
       { method: "POST" }
     );
     return res.config;
+  },
+
+  // --- Phase 8: Audit Trail & Compliance Export ---
+  jobAudit: (id: string): Promise<JobAuditSummary> =>
+    apiFetch<JobAuditSummary>(`/api/v1/jobs/${id}/audit`),
+  downloadJobAuditExport: (id: string, format: "json" | "jsonl" | "csv"): Promise<void> =>
+    apiDownload(
+      `/api/v1/jobs/${id}/audit/export?format=${format}`,
+      `burl-audit-job-${id.slice(0, 8)}.${format}`
+    ),
+  listAuditCommands: async (params?: AuditQueryParams): Promise<JobCommandRun[]> => {
+    const res = await apiFetch<{ commands: JobCommandRun[] }>(
+      `/api/v1/audit/commands${buildAuditQueryParams(params)}`
+    );
+    return res.commands;
+  },
+  listAuditChanges: async (params?: AuditQueryParams): Promise<JobFileChange[]> => {
+    const res = await apiFetch<{ file_changes: JobFileChange[] }>(
+      `/api/v1/audit/changes${buildAuditQueryParams(params)}`
+    );
+    return res.file_changes;
+  },
+  downloadGlobalAuditExport: (
+    format: "json" | "jsonl" | "csv",
+    params?: AuditQueryParams
+  ): Promise<void> =>
+    apiDownload(
+      `/api/v1/audit/export${buildAuditQueryParams(params, format)}`,
+      `burl-audit-ledger.${format}`
+    ),
+
+  // --- Phase 8C: Command & Path Policy Guardrails ---
+  listPolicies: async (): Promise<PolicyRule[]> => {
+    const res = await apiFetch<{ rules: PolicyRule[] }>("/api/v1/settings/policies");
+    return res.rules;
+  },
+  upsertPolicy: async (req: UpsertPolicyRuleRequest): Promise<PolicyRule> => {
+    const res = await apiFetch<{ rule: PolicyRule }>("/api/v1/settings/policies", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.rule;
+  },
+  deletePolicy: (id: string) =>
+    apiFetch<void>(`/api/v1/settings/policies/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  resetPolicies: async (): Promise<PolicyRule[]> => {
+    const res = await apiFetch<{ rules: PolicyRule[] }>("/api/v1/settings/policies/reset", {
+      method: "POST",
+    });
+    return res.rules;
   },
 };

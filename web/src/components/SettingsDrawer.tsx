@@ -30,6 +30,9 @@ import type {
   GitCredentialPublic,
   ModelProviderKind,
   ModelProviderPublic,
+  PolicyAction,
+  PolicyRule,
+  PolicyTarget,
   ProviderTestResult,
   RuntimeConfigPublic,
   RuntimeTestResult,
@@ -38,7 +41,7 @@ import type {
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { BurlLockup } from "./BurlBrand";
 
-type SettingsTab = "general" | "providers" | "runtimes" | "git-auth";
+type SettingsTab = "general" | "providers" | "runtimes" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -237,6 +240,20 @@ export function SettingsDrawer({
   const [credMsg, setCredMsg] = useState<string | null>(null);
   const [credErr, setCredErr] = useState<string | null>(null);
 
+  // Policies tab state (Phase 8C)
+  const [policies, setPolicies] = useState<PolicyRule[]>([]);
+  const [policiesLoading, setPoliciesLoading] = useState(false);
+  const [policyErr, setPolicyErr] = useState<string | null>(null);
+  const [policyMsg, setPolicyMsg] = useState<string | null>(null);
+  const [editingPolicyId, setEditingPolicyId] = useState<string | null>(null);
+  const [polName, setPolName] = useState("");
+  const [polTarget, setPolTarget] = useState<PolicyTarget>("command");
+  const [polPattern, setPolPattern] = useState("");
+  const [polAction, setPolAction] = useState<PolicyAction>("require_approval");
+  const [polDesc, setPolDesc] = useState("");
+  const [polEnabled, setPolEnabled] = useState(true);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+
   const hydrateRuntimeForm = useCallback(
     (kind: AgentKind, list: RuntimeConfigPublic[]) => {
       const cfg = list.find((r) => r.kind === kind);
@@ -308,6 +325,19 @@ export function SettingsDrawer({
     }
   }, []);
 
+  const loadPolicies = useCallback(async () => {
+    setPoliciesLoading(true);
+    setPolicyErr(null);
+    try {
+      const list = await api.listPolicies();
+      setPolicies(list);
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : "Failed to load policy rules");
+    } finally {
+      setPoliciesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     if (typeof window !== "undefined" && "Notification" in window) {
@@ -320,6 +350,8 @@ export function SettingsDrawer({
       void loadCliConfig(cliTool);
     } else if (activeTab === "git-auth") {
       void loadCredentials();
+    } else if (activeTab === "policies") {
+      void loadPolicies();
     }
   }, [open, activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -575,6 +607,99 @@ export function SettingsDrawer({
     }
   };
 
+  const resetPolicyForm = () => {
+    setEditingPolicyId(null);
+    setPolName("");
+    setPolTarget("command");
+    setPolPattern("");
+    setPolAction("require_approval");
+    setPolDesc("");
+    setPolEnabled(true);
+  };
+
+  const startEditPolicy = (rule: PolicyRule) => {
+    setEditingPolicyId(rule.id);
+    setPolName(rule.name);
+    setPolTarget(rule.target);
+    setPolPattern(rule.pattern);
+    setPolAction(rule.action);
+    setPolDesc(rule.description ?? "");
+    setPolEnabled(rule.enabled);
+    setPolicyErr(null);
+    setPolicyMsg(null);
+  };
+
+  const handleSavePolicy = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingPolicy(true);
+    setPolicyErr(null);
+    setPolicyMsg(null);
+    try {
+      const saved = await api.upsertPolicy({
+        id: editingPolicyId ?? undefined,
+        name: polName.trim(),
+        target: polTarget,
+        pattern: polPattern.trim(),
+        action: polAction,
+        enabled: polEnabled,
+        description: polDesc.trim() || undefined,
+      });
+      setPolicyMsg(
+        editingPolicyId ? `Updated policy "${saved.name}"` : `Added policy "${saved.name}"`
+      );
+      resetPolicyForm();
+      await loadPolicies();
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : "Failed to save policy rule");
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleTogglePolicy = async (rule: PolicyRule) => {
+    setPolicyErr(null);
+    setPolicyMsg(null);
+    try {
+      await api.upsertPolicy({
+        id: rule.id,
+        name: rule.name,
+        target: rule.target,
+        pattern: rule.pattern,
+        action: rule.action,
+        enabled: !rule.enabled,
+        description: rule.description ?? undefined,
+      });
+      await loadPolicies();
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : "Failed to update policy");
+    }
+  };
+
+  const handleDeletePolicy = async (id: string) => {
+    setPolicyErr(null);
+    setPolicyMsg(null);
+    try {
+      await api.deletePolicy(id);
+      if (editingPolicyId === id) resetPolicyForm();
+      await loadPolicies();
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : "Failed to delete policy");
+    }
+  };
+
+  const handleResetPolicies = async () => {
+    setPolicyErr(null);
+    setPolicyMsg(null);
+    try {
+      const rules = await api.resetPolicies();
+      setPolicies(rules);
+      resetPolicyForm();
+      setPolicyMsg("Restored default starter guardrail policies");
+    } catch (err) {
+      setPolicyErr(err instanceof Error ? err.message : "Failed to reset policies");
+    }
+  };
+
   let cliJsonError: string | null = null;
   if (cliDraft.trim()) {
     try {
@@ -611,13 +736,14 @@ export function SettingsDrawer({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="grid grid-cols-4 gap-1 border-b border-zinc-800 bg-zinc-950/60 px-4 py-2 text-xs">
+        <div className="grid grid-cols-5 gap-1 border-b border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px]">
           {(
             [
               ["general", "General", Settings],
               ["providers", "Providers", Cpu],
-              ["runtimes", "CLI Runtimes", Terminal],
+              ["runtimes", "Runtimes", Terminal],
               ["git-auth", "Git Auth", KeyRound],
+              ["policies", "Policies", ShieldCheck],
             ] as const
           ).map(([id, label, Icon]) => (
             <button
@@ -699,6 +825,24 @@ export function SettingsDrawer({
                       <span className="text-zinc-500">Job Retention</span>
                       <span className="text-zinc-200">
                         {formatRetention(serverInfo.max_job_age_secs, serverInfo.max_jobs)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Audit Retention</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.max_audit_age_secs
+                          ? `≤ ${formatDurationShort(serverInfo.max_audit_age_secs)}`
+                          : "indefinite (survives job GC)"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">SIEM Audit Webhook</span>
+                      <span
+                        className={
+                          serverInfo.audit_webhook_enabled ? "text-emerald-400" : "text-zinc-500"
+                        }
+                      >
+                        {serverInfo.audit_webhook_enabled ? "streaming" : "not configured"}
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1735,6 +1879,244 @@ export function SettingsDrawer({
                 >
                   <KeyRound className="h-3.5 w-3.5" />
                   {savingCred ? "Encrypting & Saving…" : "Save Credential"}
+                </button>
+              </form>
+            </>
+          )}
+
+          {/* ================= POLICIES TAB (Phase 8C) ================= */}
+          {activeTab === "policies" && (
+            <>
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Command & Path Guardrail Policies
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Evaluated before agent tool execution. Precedence: Deny &gt; Require Approval
+                      &gt; Allow. Every decision is recorded in the Audit Trail.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleResetPolicies()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    title="Restore default starter policy rules"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Defaults
+                  </button>
+                </div>
+
+                {policiesLoading ? (
+                  <div className="flex items-center gap-2 py-4 text-xs text-zinc-500">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Loading policy rules…
+                  </div>
+                ) : policies.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 p-4 text-center text-xs text-zinc-500">
+                    No policy rules configured. Add a rule below or restore the defaults.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {policies.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className={`rounded-lg border p-3 transition ${
+                          rule.enabled
+                            ? "border-zinc-800 bg-zinc-950/70"
+                            : "border-zinc-800/50 bg-zinc-950/30 opacity-60"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-semibold text-zinc-100">
+                                {rule.name}
+                              </span>
+                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                                {rule.target}
+                              </span>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                  rule.action === "deny"
+                                    ? "border-rose-700/70 bg-rose-950/60 text-rose-300"
+                                    : rule.action === "require_approval"
+                                      ? "border-amber-700/70 bg-amber-950/60 text-amber-300"
+                                      : "border-emerald-800/70 bg-emerald-950/50 text-emerald-300"
+                                }`}
+                              >
+                                {rule.action === "require_approval" ? "require approval" : rule.action}
+                              </span>
+                            </div>
+                            <code className="block truncate font-mono text-[11px] text-amber-300/90">
+                              {rule.pattern}
+                            </code>
+                            {rule.description && (
+                              <p className="text-[11px] text-zinc-400">{rule.description}</p>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePolicy(rule)}
+                              className={`rounded border px-2 py-0.5 text-[10px] font-medium ${
+                                rule.enabled
+                                  ? "border-emerald-800/70 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-950/70"
+                                  : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {rule.enabled ? "On" : "Off"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => startEditPolicy(rule)}
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                              title="Edit policy rule"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePolicy(rule.id)}
+                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                              title="Delete policy rule"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <form
+                onSubmit={handleSavePolicy}
+                className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-zinc-200">
+                    {editingPolicyId ? "Edit Policy Rule" : "Add Policy Rule"}
+                  </h4>
+                  {editingPolicyId && (
+                    <button
+                      type="button"
+                      onClick={resetPolicyForm}
+                      className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      Cancel edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Rule Name</span>
+                    <input
+                      type="text"
+                      required
+                      value={polName}
+                      onChange={(e) => setPolName(e.target.value)}
+                      placeholder="Block Force Push"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Target</span>
+                    <select
+                      value={polTarget}
+                      onChange={(e) => setPolTarget(e.target.value as PolicyTarget)}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    >
+                      <option value="command">Shell Command</option>
+                      <option value="path">File Path Glob</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">
+                      {polTarget === "command"
+                        ? "Command Wildcard Pattern (*)"
+                        : "Path Glob (e.g. **/.env*, infra/**)"}
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={polPattern}
+                      onChange={(e) => setPolPattern(e.target.value)}
+                      placeholder={
+                        polTarget === "command" ? "*git push*--force*" : "**/.env*"
+                      }
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Enforcement Action</span>
+                    <select
+                      value={polAction}
+                      onChange={(e) => setPolAction(e.target.value as PolicyAction)}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    >
+                      <option value="require_approval">Require Approval (HITL)</option>
+                      <option value="deny">Deny (Block immediately)</option>
+                      <option value="allow">Allow (Explicit permit)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Description (optional)</span>
+                  <input
+                    type="text"
+                    value={polDesc}
+                    onChange={(e) => setPolDesc(e.target.value)}
+                    placeholder="Explain why this command or path is guarded"
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={polEnabled}
+                    onChange={(e) => setPolEnabled(e.target.checked)}
+                    className="rounded border-zinc-700 bg-zinc-900 accent-amber-500"
+                  />
+                  Rule enabled
+                </label>
+
+                {policyMsg && (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {policyMsg}
+                  </p>
+                )}
+                {policyErr && (
+                  <p className="flex items-center gap-1.5 text-xs text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {policyErr}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingPolicy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {savingPolicy
+                    ? "Saving…"
+                    : editingPolicyId
+                      ? "Update Policy Rule"
+                      : "Add Policy Rule"}
                 </button>
               </form>
             </>

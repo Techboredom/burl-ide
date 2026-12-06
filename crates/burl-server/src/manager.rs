@@ -1,3 +1,7 @@
+use crate::audit::{
+    reconcile_remote_git_changes, reconcile_workspace_git_changes, AuditService,
+    CliEventAuditTracker, TrackedAuditEntry,
+};
 use crate::metrics::Metrics;
 use crate::notify::Notifier;
 use crate::pty::PtyManager;
@@ -7,9 +11,10 @@ use crate::settings::SettingsService;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
-    validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest, BurlError,
-    CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus,
-    NoticeLevel, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest, RunSpec,
+    validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest,
+    ApprovalOutcome, BurlError, CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent,
+    JobRunner, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
+    PolicyEngine, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest, RunSpec,
     RunningProcess, SteerJobRequest, WorkspaceHandle,
 };
 use burl_runner_k8s::workspace_subpath_for_job;
@@ -48,9 +53,20 @@ pub struct JobManagerConfig {
     pub max_concurrent_jobs: usize,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
+    pub audit: Arc<AuditService>,
     pub max_job_age: Option<Duration>,
+    pub max_audit_age: Option<Duration>,
     pub max_jobs: Option<usize>,
     pub metrics: Arc<Metrics>,
+}
+
+struct CustomShellAuditCtx {
+    command: String,
+    working_dir: String,
+    started_at: chrono::DateTime<Utc>,
+    event_seq: Option<i64>,
+    approval_outcome: ApprovalOutcome,
+    decision: PolicyDecision,
 }
 
 struct ActiveControl {
@@ -68,6 +84,7 @@ pub struct JobManager {
     pty: Arc<PtyManager>,
     notifier: Notifier,
     redactor: Arc<SecretRedactor>,
+    audit: Arc<AuditService>,
     metrics: Arc<Metrics>,
     default_repo_path: PathBuf,
     repos_dir: PathBuf,
@@ -78,6 +95,7 @@ pub struct JobManager {
     default_max_turns: Option<u32>,
     default_max_cost_usd: Option<f64>,
     max_job_age: Option<Duration>,
+    max_audit_age: Option<Duration>,
     max_jobs: Option<usize>,
     job_channels: RwLock<HashMap<Uuid, broadcast::Sender<JobEvent>>>,
     dashboard_tx: broadcast::Sender<DashboardEvent>,
@@ -125,6 +143,7 @@ impl JobManager {
             pty,
             notifier,
             redactor,
+            audit: config.audit,
             metrics: config.metrics,
             default_repo_path: config.default_repo_path,
             repos_dir: config.repos_dir,
@@ -135,6 +154,7 @@ impl JobManager {
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
             default_max_cost_usd: config.default_max_cost_usd.filter(|&c| c > 0.0),
             max_job_age: config.max_job_age.filter(|d| !d.is_zero()),
+            max_audit_age: config.max_audit_age.filter(|d| !d.is_zero()),
             max_jobs: config.max_jobs.filter(|&n| n > 0),
             job_channels: RwLock::new(HashMap::new()),
             dashboard_tx,
@@ -178,7 +198,7 @@ impl JobManager {
                             let mgr = Arc::clone(self);
                             let job_clone = job.clone();
                             tokio::spawn(async move {
-                                mgr.consume_running_process(&job_clone, running).await;
+                                mgr.consume_running_process(&job_clone, running, None).await;
                                 mgr.active_controls.write().await.remove(&job_clone.id);
                                 mgr.cancelled_jobs.write().await.remove(&job_clone.id);
                             });
@@ -436,6 +456,26 @@ impl JobManager {
             }
         }
 
+        if let Some(audit_age) = self.max_audit_age {
+            if let Some(cutoff) = chrono::Duration::from_std(audit_age)
+                .ok()
+                .map(|d| Utc::now() - d)
+            {
+                match self.store.prune_audit_records_before(cutoff).await {
+                    Ok(pruned) if pruned > 0 => {
+                        info!(
+                            records_pruned = pruned,
+                            "audit retention GC pruned expired audit records"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(error = %e, "audit retention GC failed");
+                    }
+                }
+            }
+        }
+
         (jobs_pruned, worktrees_pruned)
     }
 
@@ -543,8 +583,16 @@ impl JobManager {
         self.default_max_cost_usd
     }
 
+    pub fn audit(&self) -> &Arc<AuditService> {
+        &self.audit
+    }
+
     pub fn max_job_age_secs(&self) -> Option<u64> {
         self.max_job_age.map(|d| d.as_secs())
+    }
+
+    pub fn max_audit_age_secs(&self) -> Option<u64> {
+        self.max_audit_age.map(|d| d.as_secs())
     }
 
     pub fn max_jobs(&self) -> Option<usize> {
@@ -1212,11 +1260,12 @@ impl JobManager {
         &self,
         job_id: Uuid,
         require_approval: bool,
-    ) -> (AgentControl, mpsc::Receiver<ApprovalRequest>) {
+    ) -> (AgentControl, mpsc::Receiver<ApprovalRequest>, Arc<PolicyEngine>) {
         let cancel = CancellationToken::new();
         let (pause_tx, pause_rx) = watch::channel(false);
         let (steer_tx, steer_rx) = mpsc::channel::<String>(32);
         let (approval_tx, approval_rx) = mpsc::channel::<ApprovalRequest>(16);
+        let policy = self.settings.policy_engine().await;
 
         self.active_controls.write().await.insert(
             job_id,
@@ -1234,8 +1283,10 @@ impl JobManager {
                 steer_rx,
                 approval_tx,
                 require_approval,
+                policy: Arc::clone(&policy),
             },
             approval_rx,
+            policy,
         )
     }
 
@@ -1481,7 +1532,8 @@ impl JobManager {
 
     async fn execute_acp_job(self: &Arc<Self>, job: &Job, handle: &WorkspaceHandle) {
         let job_id = job.id;
-        let (control, mut approval_rx) = self.register_control(job_id, job.require_approval).await;
+        let (control, mut approval_rx, policy) =
+            self.register_control(job_id, job.require_approval).await;
 
         let _ = self
             .transition_status(
@@ -1515,6 +1567,11 @@ impl JobManager {
             .await
         });
 
+        let mut tracker = CliEventAuditTracker::new(
+            job.clone(),
+            handle.path.display().to_string(),
+            Arc::clone(&policy),
+        );
         let mut events_open = true;
         let mut approvals_open = true;
         while events_open || approvals_open {
@@ -1522,8 +1579,26 @@ impl JobManager {
                 ev = rx.recv(), if events_open => {
                     match ev {
                         Some(payload) => {
-                            if let Err(e) = self.emit_event(job_id, payload).await {
-                                warn!(job_id = %job_id, error = %e, "failed to persist ACP event");
+                            match self.emit_event(job_id, payload).await {
+                                Ok(saved) => {
+                                    if let Some(entry) = tracker.observe(saved.seq, &saved.payload) {
+                                        match entry {
+                                            TrackedAuditEntry::Command(cmd) => {
+                                                if let Err(e) = self.audit.record_command(cmd).await {
+                                                    warn!(job_id = %job_id, error = %e, "failed to record ACP command audit");
+                                                }
+                                            }
+                                            TrackedAuditEntry::FileChange(fc) => {
+                                                if let Err(e) = self.audit.record_file_change(fc).await {
+                                                    warn!(job_id = %job_id, error = %e, "failed to record ACP file audit");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(job_id = %job_id, error = %e, "failed to persist ACP event");
+                                }
                             }
                         }
                         None => events_open = false,
@@ -1541,6 +1616,8 @@ impl JobManager {
         }
 
         let res = acp_task.await;
+        reconcile_workspace_git_changes(&self.audit, job, &handle.path, &policy, &HashSet::new())
+            .await;
         self.finalize_structured_run(job_id, res).await;
     }
 
@@ -1552,7 +1629,8 @@ impl JobManager {
         followup_prompt: Option<String>,
     ) {
         let job_id = job.id;
-        let (control, mut approval_rx) = self.register_control(job_id, job.require_approval).await;
+        let (control, mut approval_rx, policy) =
+            self.register_control(job_id, job.require_approval).await;
 
         let _ = self
             .transition_status(
@@ -1585,6 +1663,8 @@ impl JobManager {
             .await
         });
 
+        let mut tool_seq_by_call_id: HashMap<String, i64> = HashMap::new();
+        let mut recorded_files: HashSet<(String, Option<String>)> = HashSet::new();
         let mut updates_open = true;
         let mut approvals_open = true;
         while updates_open || approvals_open {
@@ -1592,8 +1672,19 @@ impl JobManager {
                 upd = rx.recv(), if updates_open => {
                     match upd {
                         Some(NativeRuntimeUpdate::Event(payload)) => {
-                            if let Err(e) = self.emit_event(job_id, payload).await {
-                                warn!(job_id = %job_id, error = %e, "failed to persist native agent event");
+                            match self.emit_event(job_id, payload).await {
+                                Ok(saved) => {
+                                    if let EventPayload::ToolCallStarted {
+                                        call_id: Some(ref cid),
+                                        ..
+                                    } = saved.payload
+                                    {
+                                        tool_seq_by_call_id.insert(cid.clone(), saved.seq as i64);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(job_id = %job_id, error = %e, "failed to persist native agent event");
+                                }
                             }
                         }
                         Some(NativeRuntimeUpdate::Checkpoint(cp_json)) => {
@@ -1602,6 +1693,67 @@ impl JobManager {
                                 .unwrap_or_else(|_| self.redactor.redact_str(&cp_json));
                             if let Err(e) = self.store.save_checkpoint(job_id, &safe_cp).await {
                                 warn!(job_id = %job_id, error = %e, "failed to save turn checkpoint");
+                            }
+                        }
+                        Some(NativeRuntimeUpdate::AuditCommand(cap)) => {
+                            let event_seq = tool_seq_by_call_id.get(&cap.tool_call_id).copied();
+                            if let Err(e) = self
+                                .audit
+                                .record_command(NewCommandRun {
+                                    job_id,
+                                    job_title: job.title.clone(),
+                                    repo_path: job.repo_path.clone(),
+                                    agent: job.agent,
+                                    event_seq,
+                                    turn: Some(cap.turn),
+                                    tool_call_id: Some(cap.tool_call_id),
+                                    tool_name: cap.tool_name,
+                                    command: cap.command,
+                                    working_dir: Some(cap.working_dir),
+                                    started_at: cap.started_at,
+                                    finished_at: Some(cap.finished_at),
+                                    duration_ms: Some(cap.duration_ms),
+                                    exit_code: cap.exit_code,
+                                    output_excerpt: cap.output_excerpt,
+                                    approval_outcome: cap.approval_outcome,
+                                    policy_action: cap.policy_action,
+                                    policy_rule: cap.policy_rule,
+                                })
+                                .await
+                            {
+                                warn!(job_id = %job_id, error = %e, "failed to persist native command audit");
+                            }
+                        }
+                        Some(NativeRuntimeUpdate::AuditFileChange(cap)) => {
+                            let event_seq = tool_seq_by_call_id.get(&cap.tool_call_id).copied();
+                            recorded_files.insert((cap.path.clone(), cap.after_sha256.clone()));
+                            if let Err(e) = self
+                                .audit
+                                .record_file_change(NewFileChange {
+                                    job_id,
+                                    job_title: job.title.clone(),
+                                    repo_path: job.repo_path.clone(),
+                                    agent: job.agent,
+                                    event_seq,
+                                    turn: Some(cap.turn),
+                                    tool_call_id: Some(cap.tool_call_id),
+                                    source: cap.source,
+                                    change_kind: cap.change_kind,
+                                    path: cap.path,
+                                    old_path: None,
+                                    before_sha256: cap.before_sha256,
+                                    after_sha256: cap.after_sha256,
+                                    added_lines: cap.added_lines,
+                                    removed_lines: cap.removed_lines,
+                                    diff_patch: cap.diff_patch,
+                                    approval_outcome: cap.approval_outcome,
+                                    policy_action: cap.policy_action,
+                                    policy_rule: cap.policy_rule,
+                                    created_at: cap.created_at,
+                                })
+                                .await
+                            {
+                                warn!(job_id = %job_id, error = %e, "failed to persist native file change audit");
                             }
                         }
                         None => updates_open = false,
@@ -1619,6 +1771,8 @@ impl JobManager {
         }
 
         let res = native_task.await;
+        reconcile_workspace_git_changes(&self.audit, job, &handle.path, &policy, &recorded_files)
+            .await;
         self.finalize_structured_run(job_id, res).await;
     }
 
@@ -1764,7 +1918,186 @@ impl JobManager {
             }
         }
 
-        let _ = self
+        let mut custom_shell_audit: Option<CustomShellAuditCtx> = None;
+        if job.agent == AgentKind::CustomShell {
+            let cmd_str = effective_job
+                .command_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(effective_job.prompt.as_str())
+                .trim()
+                .to_string();
+            let policy = self.settings.policy_engine().await;
+            let decision = policy.evaluate_command(&cmd_str);
+            let mut approval_outcome = ApprovalOutcome::Auto;
+
+            if decision.action == PolicyAction::Deny {
+                let rule_label = decision
+                    .rule_name
+                    .as_deref()
+                    .unwrap_or("command policy");
+                let reason_msg = format!("Blocked by policy '{rule_label}': {}", decision.reason);
+                let notice_seq = self
+                    .emit_event(
+                        job_id,
+                        EventPayload::SystemNotice {
+                            level: NoticeLevel::Warn,
+                            message: reason_msg.clone(),
+                        },
+                    )
+                    .await
+                    .ok()
+                    .map(|e| e.seq as i64);
+                let now = Utc::now();
+                let _ = self
+                    .audit
+                    .record_command(NewCommandRun {
+                        job_id,
+                        job_title: job.title.clone(),
+                        repo_path: job.repo_path.clone(),
+                        agent: job.agent,
+                        event_seq: notice_seq,
+                        turn: Some(1),
+                        tool_call_id: None,
+                        tool_name: "custom_shell".to_string(),
+                        command: cmd_str,
+                        working_dir: Some(handle.path.display().to_string()),
+                        started_at: now,
+                        finished_at: Some(now),
+                        duration_ms: Some(0),
+                        exit_code: Some(126),
+                        output_excerpt: Some(reason_msg.clone()),
+                        approval_outcome: ApprovalOutcome::PolicyDenied,
+                        policy_action: Some(PolicyAction::Deny),
+                        policy_rule: decision.rule_name,
+                    })
+                    .await;
+                let _ = self
+                    .transition_status(
+                        job_id,
+                        Some(JobStatus::Provisioning),
+                        JobStatus::Failed,
+                        Some(reason_msg.clone()),
+                        Some(126),
+                        Some(&reason_msg),
+                    )
+                    .await;
+                return;
+            } else if decision.action == PolicyAction::RequireApproval || job.require_approval {
+                let (control, _rx, _pol) = self.register_control(job_id, true).await;
+                let _ = self
+                    .transition_status(
+                        job_id,
+                        Some(JobStatus::Provisioning),
+                        JobStatus::Running,
+                        Some("Evaluating command policy approval".to_string()),
+                        None,
+                        None,
+                    )
+                    .await;
+                let req_id = format!("policy-shell-{}", Uuid::new_v4().simple());
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let title = match &decision.rule_name {
+                    Some(rn) => format!("Policy [{rn}] requires approval: {cmd_str}"),
+                    None => format!("Approve shell command: {cmd_str}"),
+                };
+                self.handle_approval_request(
+                    job_id,
+                    ApprovalRequest {
+                        request_id: req_id,
+                        tool: "custom_shell".to_string(),
+                        title,
+                        input: serde_json::json!({
+                            "command": cmd_str,
+                            "policy_rule": decision.rule_name,
+                            "policy_reason": decision.reason,
+                        }),
+                        reply_tx,
+                    },
+                )
+                .await;
+
+                let approved = tokio::select! {
+                    _ = control.cancel.cancelled() => {
+                        let _ = self
+                            .transition_status(
+                                job_id,
+                                Some(JobStatus::WaitingForInput),
+                                JobStatus::Cancelled,
+                                Some("Cancelled while waiting for policy approval".to_string()),
+                                None,
+                                None,
+                            )
+                            .await;
+                        return;
+                    }
+                    res = reply_rx => res.map(|d| d.approved).unwrap_or(false),
+                };
+
+                if !approved {
+                    let msg = "Shell command denied by human reviewer".to_string();
+                    let notice_seq = self
+                        .emit_event(
+                            job_id,
+                            EventPayload::SystemNotice {
+                                level: NoticeLevel::Warn,
+                                message: msg.clone(),
+                            },
+                        )
+                        .await
+                        .ok()
+                        .map(|e| e.seq as i64);
+                    let now = Utc::now();
+                    let _ = self
+                        .audit
+                        .record_command(NewCommandRun {
+                            job_id,
+                            job_title: job.title.clone(),
+                            repo_path: job.repo_path.clone(),
+                            agent: job.agent,
+                            event_seq: notice_seq,
+                            turn: Some(1),
+                            tool_call_id: None,
+                            tool_name: "custom_shell".to_string(),
+                            command: cmd_str,
+                            working_dir: Some(handle.path.display().to_string()),
+                            started_at: now,
+                            finished_at: Some(now),
+                            duration_ms: Some(0),
+                            exit_code: Some(126),
+                            output_excerpt: Some(msg.clone()),
+                            approval_outcome: ApprovalOutcome::Denied,
+                            policy_action: Some(decision.action),
+                            policy_rule: decision.rule_name,
+                        })
+                        .await;
+                    let _ = self
+                        .transition_status(
+                            job_id,
+                            Some(JobStatus::Running),
+                            JobStatus::Failed,
+                            Some(msg.clone()),
+                            Some(126),
+                            Some(&msg),
+                        )
+                        .await;
+                    return;
+                }
+                approval_outcome = ApprovalOutcome::Approved;
+            }
+
+            custom_shell_audit = Some(CustomShellAuditCtx {
+                command: cmd_str,
+                working_dir: handle.path.display().to_string(),
+                started_at: Utc::now(),
+                event_seq: None,
+                approval_outcome,
+                decision,
+            });
+        }
+
+        let launch_seq = self
             .emit_event(
                 job_id,
                 EventPayload::SystemNotice {
@@ -1776,7 +2109,14 @@ impl JobManager {
                     ),
                 },
             )
-            .await;
+            .await
+            .ok()
+            .map(|e| e.seq as i64);
+
+        if let Some(ref mut ctx) = custom_shell_audit {
+            ctx.event_seq = launch_seq;
+            ctx.started_at = Utc::now();
+        }
 
         let running = match self.runner.start(handle, launch_spec).await {
             Ok(proc_handle) => proc_handle,
@@ -1806,24 +2146,43 @@ impl JobManager {
             }
         };
 
-        let _ = self
-            .transition_status(
-                job_id,
-                Some(JobStatus::Provisioning),
-                JobStatus::Running,
-                Some("Agent process running".to_string()),
-                None,
-                None,
-            )
-            .await;
+        let prior = self
+            .current_status(job_id)
+            .await
+            .or(Some(JobStatus::Provisioning));
+        if prior != Some(JobStatus::Running) {
+            let _ = self
+                .transition_status(
+                    job_id,
+                    prior,
+                    JobStatus::Running,
+                    Some("Agent process running".to_string()),
+                    None,
+                    None,
+                )
+                .await;
+        }
 
-        self.consume_running_process(job, running).await;
+        self.consume_running_process(job, running, custom_shell_audit)
+            .await;
     }
 
     /// Streams output chunks from a running process (freshly started or re-attached on K8s startup
     /// reconciliation), coalescing token deltas and finalizing exit status cleanly.
-    async fn consume_running_process(&self, job: &Job, mut running: RunningProcess) {
+    async fn consume_running_process(
+        &self,
+        job: &Job,
+        mut running: RunningProcess,
+        custom_shell_audit: Option<CustomShellAuditCtx>,
+    ) {
         let job_id = job.id;
+        let policy = self.settings.policy_engine().await;
+        let ws_display = job
+            .workspace_path
+            .clone()
+            .unwrap_or_else(|| job.repo_path.clone());
+        let mut tracker = CliEventAuditTracker::new(job.clone(), ws_display, Arc::clone(&policy));
+        let mut shell_output_excerpt = String::new();
         let mut delta_buf = DeltaCoalescer::default();
         let mut flush_tick = tokio::time::interval(Duration::from_millis(60));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1834,6 +2193,12 @@ impl JobManager {
                     let Some(chunk) = chunk_opt else {
                         break;
                     };
+                    if custom_shell_audit.is_some() && shell_output_excerpt.len() < 4096 {
+                        if !shell_output_excerpt.is_empty() {
+                            shell_output_excerpt.push('\n');
+                        }
+                        shell_output_excerpt.push_str(&chunk.line);
+                    }
                     let events = burl_agent::parse_output_line(job.agent, chunk.stream, &chunk.line);
                     for payload in events {
                         match payload {
@@ -1850,8 +2215,26 @@ impl JobManager {
                                         warn!(job_id = %job_id, error = %e, "failed to persist coalesced delta");
                                     }
                                 }
-                                if let Err(e) = self.emit_event(job_id, other).await {
-                                    warn!(job_id = %job_id, error = %e, "failed to persist job event");
+                                match self.emit_event(job_id, other).await {
+                                    Ok(saved) => {
+                                        if let Some(entry) = tracker.observe(saved.seq, &saved.payload) {
+                                            match entry {
+                                                TrackedAuditEntry::Command(cmd) => {
+                                                    if let Err(e) = self.audit.record_command(cmd).await {
+                                                        warn!(job_id = %job_id, error = %e, "failed to record CLI command audit");
+                                                    }
+                                                }
+                                                TrackedAuditEntry::FileChange(fc) => {
+                                                    if let Err(e) = self.audit.record_file_change(fc).await {
+                                                        warn!(job_id = %job_id, error = %e, "failed to record CLI file audit");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(job_id = %job_id, error = %e, "failed to persist job event");
+                                    }
                                 }
                             }
                         }
@@ -1873,6 +2256,68 @@ impl JobManager {
         }
 
         let exit_res = running.exit_rx.await;
+        let finished_at = Utc::now();
+
+        if let Some(ctx) = custom_shell_audit {
+            let exit_code = match &exit_res {
+                Ok(Ok(code)) => *code,
+                _ => None,
+            };
+            let duration_ms = (finished_at - ctx.started_at).num_milliseconds().max(0);
+            let excerpt = (!shell_output_excerpt.is_empty()).then_some(shell_output_excerpt);
+            if let Err(e) = self
+                .audit
+                .record_command(NewCommandRun {
+                    job_id,
+                    job_title: job.title.clone(),
+                    repo_path: job.repo_path.clone(),
+                    agent: job.agent,
+                    event_seq: ctx.event_seq,
+                    turn: Some(1),
+                    tool_call_id: None,
+                    tool_name: "custom_shell".to_string(),
+                    command: ctx.command,
+                    working_dir: Some(ctx.working_dir),
+                    started_at: ctx.started_at,
+                    finished_at: Some(finished_at),
+                    duration_ms: Some(duration_ms),
+                    exit_code,
+                    output_excerpt: excerpt,
+                    approval_outcome: ctx.approval_outcome,
+                    policy_action: Some(ctx.decision.action),
+                    policy_rule: ctx.decision.rule_name,
+                })
+                .await
+            {
+                warn!(job_id = %job_id, error = %e, "failed to record custom-shell command audit");
+            }
+        }
+
+        if let Ok(target) = self.resolve_job_workspace_target(job_id).await {
+            match target {
+                WorkspaceTarget::Local(ws_dir) => {
+                    reconcile_workspace_git_changes(
+                        &self.audit,
+                        job,
+                        &ws_dir,
+                        &policy,
+                        &HashSet::new(),
+                    )
+                    .await;
+                }
+                WorkspaceTarget::RemoteExec(_) => {
+                    reconcile_remote_git_changes(
+                        &self.audit,
+                        self.runner.as_ref(),
+                        job,
+                        &policy,
+                        &HashSet::new(),
+                    )
+                    .await;
+                }
+            }
+        }
+
         let was_cancelled = self.is_cancelled(job_id).await;
         let prior = self.current_status(job_id).await.or(Some(JobStatus::Running));
 

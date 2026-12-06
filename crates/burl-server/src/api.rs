@@ -1,3 +1,4 @@
+use crate::audit;
 use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
 use crate::pty::{PtyManager, PtySession};
@@ -5,7 +6,7 @@ use crate::ratelimit::IpRateLimiter;
 use crate::repos::{self, CloneRepoRequest};
 use crate::settings::{
     SettingsService, UpsertGitCredentialRequest, UpsertModelProviderRequest,
-    UpsertRuntimeConfigRequest, WriteCliConfigRequest,
+    UpsertPolicyRuleRequest, UpsertRuntimeConfigRequest, WriteCliConfigRequest,
 };
 use crate::workspace::{
     self, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
@@ -20,8 +21,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use burl_core::{
-    constant_time_eq, AgentKind, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
-    RemoteTerminal, ResumeJobRequest, SteerJobRequest,
+    constant_time_eq, AgentKind, ApprovalDecisionRequest, AuditQueryFilter, BurlError,
+    CreateJobRequest, JobEvent, NoticeLevel, RemoteTerminal, ResumeJobRequest, SteerJobRequest,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
 use futures_util::{SinkExt, StreamExt};
@@ -84,6 +85,11 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/steer", post(steer_job))
         .route("/jobs/{id}/approvals/{request_id}", post(resolve_approval))
         .route("/jobs/{id}/events", get(list_job_events))
+        .route("/jobs/{id}/audit", get(get_job_audit))
+        .route("/jobs/{id}/audit/export", get(export_job_audit))
+        .route("/audit/commands", get(list_audit_commands))
+        .route("/audit/changes", get(list_audit_changes))
+        .route("/audit/export", get(export_global_audit))
         .route("/jobs/{id}/stream", get(job_stream_ws))
         .route("/jobs/{id}/files", get(list_files))
         .route("/jobs/{id}/files/index", get(list_file_index))
@@ -132,6 +138,12 @@ pub fn router(state: AppState) -> Router {
             get(read_cli_config).put(write_cli_config),
         )
         .route("/settings/cli-config/{tool}/sync", post(sync_cli_config))
+        .route(
+            "/settings/policies",
+            get(list_policies).post(upsert_policy),
+        )
+        .route("/settings/policies/reset", post(reset_policies))
+        .route("/settings/policies/{id}", delete(delete_policy))
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -523,6 +535,8 @@ struct ServerInfoResponse {
     default_max_cost_usd: Option<f64>,
     schema_version: i64,
     max_job_age_secs: Option<u64>,
+    max_audit_age_secs: Option<u64>,
+    audit_webhook_enabled: bool,
     max_jobs: Option<usize>,
     rate_limit_rps: f64,
     k8s_pvc_mounted: bool,
@@ -550,6 +564,8 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         default_max_cost_usd: state.manager.default_max_cost_usd(),
         schema_version,
         max_job_age_secs: state.manager.max_job_age_secs(),
+        max_audit_age_secs: state.manager.max_audit_age_secs(),
+        audit_webhook_enabled: state.manager.audit().webhook_enabled(),
         max_jobs: state.manager.max_jobs(),
         rate_limit_rps: state.rate_limiter.rps(),
         k8s_pvc_mounted: state.manager.k8s_pvc_mounted(),
@@ -1272,6 +1288,220 @@ async fn sync_cli_config(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.settings.sync_cli_config_from_providers(&tool).await?;
     Ok(Json(serde_json::json!({ "config": config })))
+}
+
+// --- Phase 8C: Command & Path Policy Guardrails ---
+
+async fn list_policies(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rules = state.settings.list_policy_rules().await?;
+    Ok(Json(serde_json::json!({ "rules": rules })))
+}
+
+async fn upsert_policy(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertPolicyRuleRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rule = state.settings.upsert_policy_rule(req).await?;
+    Ok(Json(serde_json::json!({ "rule": rule })))
+}
+
+async fn delete_policy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.settings.delete_policy_rule(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reset_policies(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rules = state.settings.reset_default_policy_rules().await?;
+    Ok(Json(serde_json::json!({ "rules": rules })))
+}
+
+// --- Phase 8A/8B: Audit Trail Query & Compliance Export Endpoints ---
+
+#[derive(Deserialize, Default)]
+struct AuditExportFormatQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GlobalAuditQuery {
+    job_id: Option<Uuid>,
+    repo: Option<String>,
+    agent: Option<String>,
+    path_glob: Option<String>,
+    command: Option<String>,
+    exit_status: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    limit: Option<i64>,
+    format: Option<String>,
+}
+
+fn build_audit_filter(q: &GlobalAuditQuery) -> Result<AuditQueryFilter, ApiError> {
+    let agent = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => Some(parse_agent_kind(a)?),
+        None => None,
+    };
+    let since = match q.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|_| {
+                    ApiError(BurlError::InvalidRequest(format!(
+                        "invalid 'since' RFC-3339 timestamp: {raw}"
+                    )))
+                })?,
+        ),
+        None => None,
+    };
+    let until = match q.until.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|_| {
+                    ApiError(BurlError::InvalidRequest(format!(
+                        "invalid 'until' RFC-3339 timestamp: {raw}"
+                    )))
+                })?,
+        ),
+        None => None,
+    };
+
+    Ok(AuditQueryFilter {
+        job_id: q.job_id,
+        repo: q
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        agent,
+        path_glob: q
+            .path_glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        command: q
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        exit_status: q
+            .exit_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        since,
+        until,
+        limit: q.limit.map(|l| l.clamp(1, 2000)),
+    })
+}
+
+async fn get_job_audit(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<burl_core::JobAuditSummary>, ApiError> {
+    let summary = state.manager.store().get_job_audit(id).await?;
+    if summary.commands.is_empty() && summary.file_changes.is_empty() {
+        let _ = state
+            .manager
+            .store()
+            .get_job(id)
+            .await?
+            .ok_or(BurlError::JobNotFound(id))?;
+    }
+    Ok(Json(summary))
+}
+
+async fn export_job_audit(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AuditExportFormatQuery>,
+) -> Result<Response, ApiError> {
+    let summary = state.manager.store().get_job_audit(id).await?;
+    if summary.commands.is_empty() && summary.file_changes.is_empty() {
+        let _ = state
+            .manager
+            .store()
+            .get_job(id)
+            .await?
+            .ok_or(BurlError::JobNotFound(id))?;
+    }
+    let fmt = query.format.as_deref().unwrap_or("json");
+    let (content_type, ext, body) = audit::export_job_summary(&summary, fmt);
+    let filename = format!("burl-audit-job-{}.{ext}", &id.to_string()[..8]);
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(resp)
+}
+
+async fn list_audit_commands(
+    State(state): State<AppState>,
+    Query(query): Query<GlobalAuditQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let filter = build_audit_filter(&query)?;
+    let commands = state.manager.store().list_command_runs(&filter).await?;
+    Ok(Json(serde_json::json!({ "commands": commands })))
+}
+
+async fn list_audit_changes(
+    State(state): State<AppState>,
+    Query(query): Query<GlobalAuditQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let filter = build_audit_filter(&query)?;
+    let file_changes = state.manager.store().list_file_changes(&filter).await?;
+    Ok(Json(serde_json::json!({ "file_changes": file_changes })))
+}
+
+async fn export_global_audit(
+    State(state): State<AppState>,
+    Query(query): Query<GlobalAuditQuery>,
+) -> Result<Response, ApiError> {
+    let filter = build_audit_filter(&query)?;
+    let commands = state.manager.store().list_command_runs(&filter).await?;
+    let file_changes = state.manager.store().list_file_changes(&filter).await?;
+    let fmt = query.format.as_deref().unwrap_or("json");
+    let (content_type, ext, body) = match fmt.to_ascii_lowercase().as_str() {
+        "jsonl" | "ndjson" => (
+            "application/x-ndjson; charset=utf-8",
+            "jsonl",
+            audit::export_audit_jsonl(&commands, &file_changes),
+        ),
+        "csv" => (
+            "text/csv; charset=utf-8",
+            "csv",
+            audit::export_audit_csv(&commands, &file_changes),
+        ),
+        _ => (
+            "application/json; charset=utf-8",
+            "json",
+            audit::export_audit_json(&commands, &file_changes, None),
+        ),
+    };
+    let filename = format!("burl-audit-ledger.{ext}");
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disp);
+    }
+    Ok(resp)
 }
 
 // --- Attachable Multi-Client PTY Terminal WebSocket ---

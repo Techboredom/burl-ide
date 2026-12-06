@@ -185,6 +185,8 @@ export interface ServerInfo {
   default_max_cost_usd: number | null;
   schema_version?: number;
   max_job_age_secs?: number | null;
+  max_audit_age_secs?: number | null;
+  audit_webhook_enabled?: boolean;
   max_jobs?: number | null;
   rate_limit_rps?: number;
   k8s_pvc_mounted?: boolean;
@@ -373,6 +375,115 @@ export interface CliConfigFileResponse {
   path: string;
   exists: boolean;
   content: string;
+}
+
+// --- Phase 8: Agent Change & Command Audit Trail + Policies ---
+
+export type ApprovalOutcome = "auto" | "approved" | "denied" | "policy_denied";
+
+export type FileChangeKind = "created" | "modified" | "deleted" | "renamed";
+
+export type PolicyAction = "allow" | "require_approval" | "deny";
+
+export type PolicyTarget = "command" | "path";
+
+export interface PolicyRule {
+  id: string;
+  name: string;
+  target: PolicyTarget;
+  pattern: string;
+  action: PolicyAction;
+  enabled: boolean;
+  description?: string | null;
+}
+
+export interface UpsertPolicyRuleRequest {
+  id?: string;
+  name: string;
+  target: PolicyTarget;
+  pattern: string;
+  action: PolicyAction;
+  enabled?: boolean;
+  description?: string;
+}
+
+export interface JobCommandRun {
+  id: string;
+  job_id: string;
+  job_title: string;
+  repo_path: string;
+  agent: AgentKind;
+  chain_seq: number;
+  event_seq?: number | null;
+  turn?: number | null;
+  tool_call_id?: string | null;
+  tool_name: string;
+  command: string;
+  working_dir?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  output_excerpt?: string | null;
+  approval_outcome: ApprovalOutcome;
+  policy_action?: PolicyAction | null;
+  policy_rule?: string | null;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface JobFileChange {
+  id: string;
+  job_id: string;
+  job_title: string;
+  repo_path: string;
+  agent: AgentKind;
+  chain_seq: number;
+  event_seq?: number | null;
+  turn?: number | null;
+  tool_call_id?: string | null;
+  source: string;
+  change_kind: FileChangeKind;
+  path: string;
+  old_path?: string | null;
+  before_sha256?: string | null;
+  after_sha256?: string | null;
+  added_lines: number;
+  removed_lines: number;
+  diff_patch?: string | null;
+  approval_outcome: ApprovalOutcome;
+  policy_action?: PolicyAction | null;
+  policy_rule?: string | null;
+  created_at: string;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  total_entries: number;
+  head_hash?: string | null;
+  broken_at_seq?: number | null;
+  error?: string | null;
+}
+
+export interface JobAuditSummary {
+  job_id: string;
+  commands: JobCommandRun[];
+  file_changes: JobFileChange[];
+  chain: AuditChainVerification;
+}
+
+export interface AuditQueryParams {
+  job_id?: string;
+  repo?: string;
+  agent?: AgentKind | "";
+  path_glob?: string;
+  command?: string;
+  exit_status?: "" | "ok" | "error" | "denied";
+  since?: string;
+  until?: string;
+  limit?: number;
 }
 
 export function isActiveStatus(status: JobStatus): boolean {

@@ -154,6 +154,7 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--default-max-turns` | `BURL_DEFAULT_MAX_TURNS` | *(none)* | Default turn budget applied to new jobs when unset |
 | `--default-max-cost-usd` | `BURL_DEFAULT_MAX_COST_USD` | *(none)* | Default estimated cost budget (USD) applied to new jobs when unset |
 | `--max-job-age` | `BURL_MAX_JOB_AGE` | *(none)* | Optional retention window for terminal jobs (e.g. `30d`, `7d`, `24h`, `90m`) |
+| `--max-audit-age` | `BURL_MAX_AUDIT_AGE` | *(none)* | Optional independent retention window for audit ledger records (survives job/worktree/Pod GC) |
 | `--max-jobs` | `BURL_MAX_JOBS` | *(none)* | Optional maximum number of retained terminal jobs (oldest pruned first) |
 | `--gc-interval-secs` | `BURL_GC_INTERVAL_SECS` | `300` | Interval in seconds between retention & orphaned worktree GC sweeps |
 | `--rate-limit-rps` | `BURL_RATE_LIMIT_RPS` | `0` | Per-IP API rate limit in requests/sec (`0` = disabled) |
@@ -172,6 +173,8 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--webhook-secret` | `BURL_WEBHOOK_SECRET` | *(none)* | Shared secret sent in `X-Burl-Webhook-Secret` |
 | `--slack-webhook-url` | `BURL_SLACK_WEBHOOK_URL` | *(none)* | Slack Incoming Webhook URL |
 | `--public-url` | `BURL_PUBLIC_URL` | *(none)* | Public URL used for `?job=<id>` notification links |
+| `--audit-webhook-url` | `BURL_AUDIT_WEBHOOK_URL` | *(none)* | Optional SIEM webhook URL receiving real-time secret-redacted JSON audit records |
+| `--audit-webhook-secret` | `BURL_AUDIT_WEBHOOK_SECRET` | *(none)* | Optional shared secret sent in `X-Burl-Audit-Secret` header for SIEM webhooks |
 
 ---
 
@@ -259,6 +262,9 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 | `GET/POST /api/v1/settings/providers`, `DELETE /{id}`, `POST /{id}/test` | Manage & test Model Providers (Ollama, LM Studio, vLLM, OpenAI-compatible, Anthropic) |
 | `GET /api/v1/settings/runtimes`, `PUT /{kind}`, `POST /{kind}/test` | Manage & health-check external CLI runtime overrides (binary, model, args, env & secret env vars) |
 | `GET/PUT /api/v1/settings/cli-config/{tool}`, `POST /{tool}/sync` | Read, validate/write, or sync Burl Model Providers into `opencode.json` & Pi `models.json` |
+| `GET /api/v1/jobs/{id}/audit`, `/audit/export?format=json\|jsonl\|csv` | Per-job tamper-evident SHA-256 hash-chained command & file-change audit trail + compliance export |
+| `GET /api/v1/audit/commands`, `/audit/changes`, `/audit/export` | Cross-job filterable audit ledger (`job_id`, `repo`, `agent`, `command`, `path_glob`, `exit_status`, `since`, `until`) + export |
+| `GET/POST /api/v1/settings/policies`, `DELETE /{id}`, `POST /reset` | Manage pre-execution command & file-path guardrail policies (`allow` / `require_approval` / `deny`) |
 | `POST /api/v1/notifications/test` | Send a test ping to configured Webhook / Slack channels |
 
 ---
@@ -275,10 +281,10 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 - **7B — Web IDE Power Tools & Full Git Repo Management (Completed):** Remote Git URL cloning & managed repo cache (`<data-dir>/repos/`) in local mode + discovered repo picker under `--allowed-repo-roots`, encrypted **Git HTTPS Token & SSH Key** credential management (injected ephemerally via `GIT_ASKPASS`/`GIT_SSH_COMMAND` & auto-redacted), **Model Providers & Agent Runtime Configuration** (Ollama / LM Studio / vLLM / OpenAI / Anthropic endpoints with live model discovery picker in `NewJobModal`, plus in-browser OpenCode / Pi / CLI runtime config, env vars, provider sync & health checks), expanded `GitDiffPane` controls (per-file stage/unstage, discard, branch switch, fetch/pull, commit log), workspace-wide search (`Cmd/Ctrl+Shift+F`), file create/rename/delete in `CodeExplorerPane`, and Markdown/JSON transcript export.
 - **7C — Long-Run Performance & Browser Alerts (Completed):** Windowed `JobEventStream` rendering for multi-hour jobs plus opt-in browser Desktop Notifications and unread `(N) Burl` tab badges on job completion or pending approvals.
 
-### Phase 8 — Agent Change & Command Audit Trail
-- **8A — Structured File-Change & Command Audit Store:** Versioned `job_file_changes` and `job_command_runs` tables in `burl-store` (SQLite & PostgreSQL) capturing every shell command executed by agents (args, cwd, duration, exit code, redacted output excerpt, HITL approval outcome) and every file mutation (`created`/`modified`/`deleted`/`renamed`, unified diff patch, before/after SHA-256 hashes, line stats, plus post-command `git diff` reconciliation for indirect shell edits).
-- **8B — Audit Trail Explorer UI, Search & Compliance Export:** Dedicated **Audit Trail** tab (`AuditTrailPane`) in the Web IDE with filterable Commands Executed & Files Changed timelines and jump-to-event links, global cross-job audit query APIs (`GET /api/v1/jobs/{id}/audit`, `/api/v1/audit/commands`, `/api/v1/audit/changes`), tamper-evident SHA-256 hash chaining, independent retention past worktree GC, and one-click JSON / JSONL / CSV / SIEM export.
-- **8C — Command & Path Policy Guardrails:** Configurable pre-execution `allow` / `require_approval` / `deny` rules for shell command patterns and sensitive file paths, automatically gating flagged actions via HITL approvals and logging every policy decision.
+### Phase 8 — Agent Change & Command Audit Trail (Completed)
+- **8A — Structured File-Change & Command Audit Store (Completed):** Versioned `job_file_changes` and `job_command_runs` tables in `burl-store` (SQLite & PostgreSQL) capturing every shell command executed by agents (args, cwd, duration, exit code, redacted output excerpt, HITL approval outcome) and every file mutation (`created`/`modified`/`deleted`/`renamed`, unified diff patch, before/after SHA-256 hashes, line stats, plus post-command `git diff` reconciliation for indirect shell edits).
+- **8B — Audit Trail Explorer UI, Search & Compliance Export (Completed):** Dedicated **Audit Trail** tab (`AuditTrailPane`) in the Web IDE with filterable Commands Executed & Files Changed timelines and jump-to-event links, global cross-job audit query APIs (`GET /api/v1/jobs/{id}/audit`, `/api/v1/audit/commands`, `/api/v1/audit/changes`), tamper-evident SHA-256 hash chaining, independent retention past worktree GC, and one-click JSON / JSONL / CSV / SIEM export.
+- **8C — Command & Path Policy Guardrails (Completed):** Configurable pre-execution `allow` / `require_approval` / `deny` rules for shell command patterns and sensitive file paths, automatically gating flagged actions via HITL approvals and logging every policy decision.
 
 ### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC
 - **9A — Multi-User Identity, Sessions & Ownership Attribution:**

@@ -1,7 +1,8 @@
 use crate::migrations::{self, AppliedMigration};
 use crate::StoreMetricsSnapshot;
 use burl_core::{
-    AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, Result,
+    AgentKind, AuditQueryFilter, BurlError, EventPayload, Job, JobAuditSummary, JobCommandRun,
+    JobEvent, JobFileChange, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, Result,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -835,6 +836,30 @@ impl PostgresStore {
         .map_err(|e| BurlError::Store(format!("pg delete_setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
+    pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
+        crate::audit::pg_append_command_run(&self.pool, entry).await
+    }
+
+    pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
+        crate::audit::pg_append_file_change(&self.pool, entry).await
+    }
+
+    pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
+        crate::audit::pg_list_command_runs(&self.pool, filter).await
+    }
+
+    pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
+        crate::audit::pg_list_file_changes(&self.pool, filter).await
+    }
+
+    pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
+        crate::audit::pg_get_job_audit(&self.pool, job_id).await
+    }
+
+    pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        crate::audit::pg_prune_audit_records_before(&self.pool, cutoff).await
+    }
+
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {

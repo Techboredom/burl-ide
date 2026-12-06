@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod migrations;
 pub mod postgres;
 
@@ -8,7 +9,8 @@ pub use postgres::{
 };
 
 use burl_core::{
-    AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, Result,
+    AgentKind, AuditQueryFilter, BurlError, EventPayload, Job, JobAuditSummary, JobCommandRun,
+    JobEvent, JobFileChange, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, Result,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -346,6 +348,48 @@ impl JobStore {
             Self::Postgres(p) => p.delete_setting(namespace, key).await,
         }
     }
+    pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
+        match self {
+            Self::Sqlite(s) => s.append_command_run(entry).await,
+            Self::Postgres(p) => p.append_command_run(entry).await,
+        }
+    }
+
+    pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
+        match self {
+            Self::Sqlite(s) => s.append_file_change(entry).await,
+            Self::Postgres(p) => p.append_file_change(entry).await,
+        }
+    }
+
+    pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
+        match self {
+            Self::Sqlite(s) => s.list_command_runs(filter).await,
+            Self::Postgres(p) => p.list_command_runs(filter).await,
+        }
+    }
+
+    pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
+        match self {
+            Self::Sqlite(s) => s.list_file_changes(filter).await,
+            Self::Postgres(p) => p.list_file_changes(filter).await,
+        }
+    }
+
+    pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
+        match self {
+            Self::Sqlite(s) => s.get_job_audit(job_id).await,
+            Self::Postgres(p) => p.get_job_audit(job_id).await,
+        }
+    }
+
+    pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.prune_audit_records_before(cutoff).await,
+            Self::Postgres(p) => p.prune_audit_records_before(cutoff).await,
+        }
+    }
+
 
     pub async fn mark_interrupted_jobs_with_options(
         &self,
@@ -934,6 +978,30 @@ impl SqliteStore {
         .map_err(|e| BurlError::Store(format!("sqlite delete_setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
+    pub async fn append_command_run(&self, entry: NewCommandRun) -> Result<JobCommandRun> {
+        audit::sqlite_append_command_run(&self.pool, entry).await
+    }
+
+    pub async fn append_file_change(&self, entry: NewFileChange) -> Result<JobFileChange> {
+        audit::sqlite_append_file_change(&self.pool, entry).await
+    }
+
+    pub async fn list_command_runs(&self, filter: &AuditQueryFilter) -> Result<Vec<JobCommandRun>> {
+        audit::sqlite_list_command_runs(&self.pool, filter).await
+    }
+
+    pub async fn list_file_changes(&self, filter: &AuditQueryFilter) -> Result<Vec<JobFileChange>> {
+        audit::sqlite_list_file_changes(&self.pool, filter).await
+    }
+
+    pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
+        audit::sqlite_get_job_audit(&self.pool, job_id).await
+    }
+
+    pub async fn prune_audit_records_before(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        audit::sqlite_prune_audit_records_before(&self.pool, cutoff).await
+    }
+
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
@@ -1213,6 +1281,112 @@ mod tests {
         assert!(store.delete_setting("git_credentials", "cred-1").await.unwrap());
         assert!(!store.delete_setting("git_credentials", "cred-1").await.unwrap());
         assert_eq!(store.list_settings("git_credentials").await.unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_audit_chain_survives_job_delete_and_supports_filters_and_retention() {
+        use burl_core::{ApprovalOutcome, FileChangeKind, PolicyAction};
+
+        let path = test_db_path("audit-chain");
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let now = Utc::now();
+        let job = make_job(JobStatus::Succeeded, now, Some(now));
+        let job_id = job.id;
+        store.create_job(&job).await.unwrap();
+
+        let cmd = store
+            .append_command_run(NewCommandRun {
+                job_id,
+                job_title: job.title.clone(),
+                repo_path: "/workspace/my-app".into(),
+                agent: AgentKind::Native,
+                event_seq: Some(3),
+                turn: Some(1),
+                tool_call_id: Some("tc-1".into()),
+                tool_name: "run_command".into(),
+                command: "cargo test --workspace".into(),
+                working_dir: Some("/workspace/my-app".into()),
+                started_at: now - ChronoDuration::days(10),
+                finished_at: Some(now - ChronoDuration::days(10)),
+                duration_ms: Some(420),
+                exit_code: Some(0),
+                output_excerpt: Some("test result: ok".into()),
+                approval_outcome: ApprovalOutcome::Auto,
+                policy_action: Some(PolicyAction::Allow),
+                policy_rule: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cmd.chain_seq, 1);
+
+        let fc = store
+            .append_file_change(NewFileChange {
+                job_id,
+                job_title: job.title.clone(),
+                repo_path: "/workspace/my-app".into(),
+                agent: AgentKind::Native,
+                event_seq: Some(5),
+                turn: Some(1),
+                tool_call_id: Some("tc-2".into()),
+                source: "tool:edit_file".into(),
+                change_kind: FileChangeKind::Modified,
+                path: "src/main.rs".into(),
+                old_path: None,
+                before_sha256: Some("aaa".into()),
+                after_sha256: Some("bbb".into()),
+                added_lines: 4,
+                removed_lines: 1,
+                diff_patch: Some("-old
++new
+".into()),
+                approval_outcome: ApprovalOutcome::Approved,
+                policy_action: Some(PolicyAction::RequireApproval),
+                policy_rule: Some("Protect main".into()),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fc.chain_seq, 2);
+        assert_eq!(fc.prev_hash, cmd.entry_hash);
+
+        // Deleting the job must NOT delete audit trail records (independent retention)
+        store.delete_job(job_id).await.unwrap();
+        assert!(store.get_job(job_id).await.unwrap().is_none());
+
+        let summary = store.get_job_audit(job_id).await.unwrap();
+        assert!(summary.chain.valid, "{:?}", summary.chain);
+        assert_eq!(summary.chain.total_entries, 2);
+        assert_eq!(summary.commands.len(), 1);
+        assert_eq!(summary.file_changes.len(), 1);
+
+        // Cross-job glob + substring filters
+        let filtered_files = store
+            .list_file_changes(&AuditQueryFilter {
+                path_glob: Some("src/*.rs".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(filtered_files.len(), 1);
+
+        let filtered_cmds = store
+            .list_command_runs(&AuditQueryFilter {
+                command: Some("cargo test".into()),
+                exit_status: Some("ok".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(filtered_cmds.len(), 1);
+
+        // Independent audit retention prunes only entries older than cutoff
+        let pruned = store
+            .prune_audit_records_before(now - ChronoDuration::days(5))
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
 
         let _ = std::fs::remove_file(&path);
     }

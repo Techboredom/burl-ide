@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 burl-core = { path = "../burl-core" }
+chrono.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -14,5 +15,4 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 uuid.workspace = true

@@ -1,5 +1,6 @@
-use burl_core::{BurlError, Result};
+use burl_core::{BurlError, PolicyEngine, Result};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +24,7 @@ pub struct AgentControl {
     pub steer_rx: mpsc::Receiver<String>,
     pub approval_tx: mpsc::Sender<ApprovalRequest>,
     pub require_approval: bool,
+    pub policy: Arc<PolicyEngine>,
 }
 
 impl AgentControl {

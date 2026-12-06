@@ -10,6 +10,8 @@ pub const CONTROL_PLANE_SECRET_ENVS: &[&str] = &[
     "BURL_WEBHOOK_URL",
     "POSTGRES_PASSWORD",
     "BURL_ENCRYPTION_KEY",
+    "BURL_AUDIT_WEBHOOK_URL",
+    "BURL_AUDIT_WEBHOOK_SECRET",
 ];
 
 /// Validates a Git branch/ref/commit-ish identifier to prevent CLI option injection

@@ -3,7 +3,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig};
 use burl_agent::resolve_binary;
-use burl_core::{AgentKind, BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::{
+    default_policy_rules, AgentKind, BurlError, PolicyAction, PolicyEngine, PolicyRule,
+    PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
+};
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
@@ -23,6 +26,8 @@ use uuid::Uuid;
 const NS_GIT_CREDENTIALS: &str = "git_credentials";
 const NS_MODEL_PROVIDERS: &str = "model_providers";
 const NS_RUNTIME_CONFIGS: &str = "runtime_configs";
+const NS_POLICY_RULES: &str = "policy_rules";
+const NS_POLICY_META: &str = "policy_meta";
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -1423,6 +1428,134 @@ impl SettingsService {
             .map_err(|e| BurlError::Store(format!("format JSON failed: {e}")))?;
         self.write_cli_config(tool, &pretty)
     }
+
+    // ---- Command & Path Policy Guardrails (Phase 8C) ----
+
+    async fn ensure_default_policies_seeded(&self) -> Result<()> {
+        if self
+            .store
+            .get_setting(NS_POLICY_META, "seeded")
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        for rule in default_policy_rules() {
+            let raw = serde_json::to_string(&rule)
+                .map_err(|e| BurlError::Store(format!("serialize default policy failed: {e}")))?;
+            self.store
+                .upsert_setting(NS_POLICY_RULES, &rule.id, &raw)
+                .await?;
+        }
+        self.store
+            .upsert_setting(NS_POLICY_META, "seeded", "true")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_policy_rules(&self) -> Result<Vec<PolicyRule>> {
+        self.ensure_default_policies_seeded().await?;
+        let rows = self.store.list_settings(NS_POLICY_RULES).await?;
+        let mut out: Vec<PolicyRule> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    pub async fn policy_engine(&self) -> Arc<PolicyEngine> {
+        let rules = self.list_policy_rules().await.unwrap_or_else(|e| {
+            warn!(error = %e, "failed to load policy rules; falling back to defaults");
+            default_policy_rules()
+        });
+        Arc::new(PolicyEngine::new(rules))
+    }
+
+    pub async fn upsert_policy_rule(&self, req: UpsertPolicyRuleRequest) -> Result<PolicyRule> {
+        self.ensure_default_policies_seeded().await?;
+        let name = req.name.trim().to_string();
+        let pattern = req.pattern.trim().to_string();
+        if name.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "policy rule name cannot be empty".to_string(),
+            ));
+        }
+        if pattern.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "policy rule pattern cannot be empty".to_string(),
+            ));
+        }
+        let id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("pol-{}", &Uuid::new_v4().simple().to_string()[..10]));
+
+        let rule = PolicyRule {
+            id: id.clone(),
+            name,
+            target: req.target,
+            pattern,
+            action: req.action,
+            enabled: req.enabled,
+            description: req
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        };
+        let raw = serde_json::to_string(&rule)
+            .map_err(|e| BurlError::Store(format!("serialize policy rule failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_POLICY_RULES, &id, &raw)
+            .await?;
+        Ok(rule)
+    }
+
+    pub async fn delete_policy_rule(&self, id: &str) -> Result<bool> {
+        self.ensure_default_policies_seeded().await?;
+        self.store.delete_setting(NS_POLICY_RULES, id).await
+    }
+
+    pub async fn reset_default_policy_rules(&self) -> Result<Vec<PolicyRule>> {
+        let existing = self.store.list_settings(NS_POLICY_RULES).await?;
+        for (k, _) in existing {
+            let _ = self.store.delete_setting(NS_POLICY_RULES, &k).await;
+        }
+        for rule in default_policy_rules() {
+            let raw = serde_json::to_string(&rule)
+                .map_err(|e| BurlError::Store(format!("serialize default policy failed: {e}")))?;
+            self.store
+                .upsert_setting(NS_POLICY_RULES, &rule.id, &raw)
+                .await?;
+        }
+        self.store
+            .upsert_setting(NS_POLICY_META, "seeded", "true")
+            .await?;
+        self.list_policy_rules().await
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertPolicyRuleRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub target: PolicyTarget,
+    pub pattern: String,
+    pub action: PolicyAction,
+    #[serde(default = "default_policy_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_policy_enabled() -> bool {
+    true
 }
 
 fn ensure_v1_url(base_url: &str, kind: ModelProviderKind) -> String {
