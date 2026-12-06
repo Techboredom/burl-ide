@@ -8,10 +8,11 @@
 
 - **Decoupled Long-Running Execution** — Jobs outlive closed browser tabs, sleeping laptops, and dropped mobile connections. Every event is persisted with a monotonic sequence number (`seq`), and WebSocket clients reconnect via `?after_seq=N` with zero missed events.
 - **Hybrid Agent Runtime & In-Browser Configuration** — Run external CLI agents (**Claude Code**, **OpenCode**, **Pi**, **Antigravity**) with live coalesced token-by-token streaming, **ACP JSON-RPC 2.0** servers, the built-in **Native Rust Agent** (Anthropic / OpenAI-compatible / Ollama / LM Studio / vLLM with jailed tools & turn checkpoints), or **Custom Shell** scripts. Configure Model Providers (with live `/api/tags` & `/v1/models` discovery), external CLI binary/env overrides, and **OpenCode (`opencode.json`) / Pi (`models.json`)** configs right in Settings.
-- **Built-in Browser IDE & Full Git Management** — Code-first workspace with a lazy file tree, workspace-wide text search (`Cmd/Ctrl+Shift+F`), inline file/folder create/rename/delete, Quick File Finder (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+K`), **CodeMirror 6** editor (`Cmd/Ctrl+S`), expanded **Git Diff / Stage / Unstage / Discard / Branch Switch / Fetch / Pull / Commit / Push / Commit Log / Create PR (`gh`)** viewer, managed **Remote Git Cloning** (`<data-dir>/repos/`) with AES-256-GCM encrypted HTTPS PAT & SSH Key credentials, persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), draggable **Split View**, Markdown/JSON transcript export, windowed timeline rendering, browser desktop notifications & unread tab badges, and saved **Job Templates**.
-- **Remote CLI Client** — Control a local or remote Burl server straight from your terminal via `burl run`, `burl ls`, `burl logs -f`, `burl cancel`, and interactive raw-TTY `burl attach` using `BURL_URL` and `BURL_TOKEN`.
-- **Human-in-the-Loop Controls** — Pause/unpause between turns, inject live mid-run steering instructions, and gate mutating file edits or shell commands behind interactive **Approve / Deny** prompts.
-- **Hardened Security & Guardrails** — Constant-time bearer auth, same-origin `Host`/`Origin`/`Sec-Fetch-Site` guards against DNS rebinding & CSWSH, AES-256-GCM encryption at rest (`BURL_ENCRYPTION_KEY`) for stored credentials/API keys, child-process control-plane secret stripping, automatic **secret redaction** across timelines/checkpoints/webhooks, `--allowed-repo-roots` workspace boundaries, **concurrency queue limits**, per-job **turn & USD cost budgets**, and configurable **per-IP HTTP rate limiting**.
+- **Built-in Browser IDE & Full Git Management** — Code-first workspace with a lazy file tree, workspace-wide text search (`Cmd/Ctrl+Shift+F`), inline file/folder create/rename/delete, Quick File Finder (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+K`), **CodeMirror 6** editor (`Cmd/Ctrl+S`), expanded **Git Diff / Stage / Unstage / Discard / Branch Switch / Fetch / Pull / Commit / Push / Commit Log / Create PR (`gh`)** viewer, managed **Remote Git Cloning** (`<data-dir>/repos/`) with AES-256-GCM encrypted HTTPS PAT & SSH Key credentials (team global or per-user personal scope), persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), draggable **Split View**, Markdown/JSON transcript export, windowed timeline rendering, browser desktop notifications & unread tab badges, and server-backed per-user **Job Templates**.
+- **Multi-User Identity, RBAC & Enterprise OIDC SSO** — Full multi-user collaboration with `Admin`, `Operator`, `Developer`, `Approver`, and `Viewer` roles enforced across REST & WebSockets, `HttpOnly; SameSite=Lax` session cookies, scoped Personal Access Tokens (`burl_pat_...`), standards-based **OIDC Authorization Code + PKCE** SSO (Discovery + JWKS RS/ES verification, JIT provisioning, group-to-role mapping), Private/Shared job visibility, per-user Git commit authorship, live multi-user presence indicators, and an append-only control-plane audit log (`audit_events`). Zero-config loopback single-user mode and `--trusted-auth-header` remain frictionless.
+- **Remote CLI Client** — Control a local or remote Burl server straight from your terminal via `burl run`, `burl ls`, `burl logs -f`, `burl cancel`, and interactive raw-TTY `burl attach` using `BURL_URL` and `BURL_TOKEN` (static token or Personal Access Token).
+- **Human-in-the-Loop Controls & Audit Trail** — Pause/unpause between turns, inject live mid-run steering instructions, gate mutating file edits or shell commands behind configurable policy rules and interactive **Approve / Deny** prompts (stamped with actor attribution), and inspect/export tamper-evident SHA-256 hash-chained command & file-change audit trails.
+- **Hardened Security & Guardrails** — Constant-time bearer/PAT/session auth, same-origin `Host`/`Origin`/`Sec-Fetch-Site` guards against DNS rebinding & CSWSH, AES-256-GCM encryption at rest (`BURL_ENCRYPTION_KEY`) for stored credentials/API keys, child-process control-plane secret stripping, automatic **secret redaction** across timelines/checkpoints/webhooks, `--allowed-repo-roots` workspace boundaries, **concurrency queue limits**, per-job **turn & USD cost budgets**, and configurable **per-IP HTTP rate limiting**.
 - **Single-Binary to Kubernetes Scale** — Defaults to embedded **SQLite WAL** + local **`git worktree`** isolation with numbered transactional schema migrations; scales cleanly to stateless HA replicas backed by **PostgreSQL** (`LISTEN/NOTIFY` cross-replica event fan-out and live `cancel`/`pause`/`steer`/`approve` control routing without sticky sessions) and **`K8sPodRunner`** (`kube-rs` Pod lifecycle, startup Pod re-attachment, log streaming, interactive `pods/exec` terminals, and full `Code`/`Diff & Git` workspace parity via shared RWX PVC mount or `pods/exec` fallback), complete with DB-backed liveness/readiness probes, graceful `SIGTERM` draining, job retention & orphaned worktree GC, Prometheus `/metrics`, Helm manifests, RBAC, NetworkPolicies, and Webhook / Slack alerts.
 
 ---
@@ -24,7 +25,7 @@ flowchart TB
     CLI["Burl CLI Client (run · ls · logs -f · cancel · attach)"]
 
     subgraph Server["burl-server (Single Rust Binary — Axum + Tokio)"]
-        API["REST + WebSocket Gateway (Auth · Rate Limit · Host/Origin Guards · Metrics · Embedded UI)"]
+        API["REST + WebSocket Gateway (OIDC · Sessions · PATs · RBAC · Presence · Rate Limit · Metrics · Embedded UI)"]
         MGR["JobManager (Queue · Control Bus · Settings/Secrets · Repo Cache · Redaction · Budgets · Retention GC · HITL · PTY · Webhooks)"]
         STORE["JobStore (Versioned Migrations · SQLite WAL default · PostgreSQL LISTEN/NOTIFY HA)"]
         AGENTS["burl-agent (Claude · OpenCode · Pi · Antigravity · ACP · Native Rust)"]
@@ -45,12 +46,12 @@ flowchart TB
 Burl/
 ├── Cargo.toml                  # Rust workspace root
 ├── crates/
-│   ├── burl-core/              # Domain types, Job state machine, JobEvent schema, JobRunner trait, security validators
-│   ├── burl-store/             # Unified JobStore with numbered migrations (SQLite WAL default + PostgreSQL HA & control bus)
+│   ├── burl-core/              # Domain types, Job state machine, RBAC/Identity models, JobEvent schema, JobRunner trait, security validators
+│   ├── burl-store/             # Unified JobStore with numbered migrations (SQLite WAL default + PostgreSQL HA, identity/sessions/PATs/audit/templates)
 │   ├── burl-runner-local/      # LocalWorktreeRunner (git worktree isolation, orphaned worktree GC, Unix process groups)
 │   ├── burl-runner-k8s/        # K8sPodRunner via kube-rs (hardened Pod specs, init git-clone, log stream, pods/exec, reconcile/attach)
 │   ├── burl-agent/             # CLI stream parsers, ACP JSON-RPC client, Native Rust agent & HITL controls
-│   └── burl-server/            # Axum HTTP/WS server, CLI client, AES-256-GCM Settings/Secrets, Repo Cache, Metrics, Rate Limiter, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded UI
+│   └── burl-server/            # Axum HTTP/WS server, OIDC/RBAC/Presence auth layer, CLI client, AES-256-GCM Settings/Secrets, Repo Cache, Metrics, Rate Limiter, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded UI
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS frontend
 └── deploy/
     ├── Dockerfile              # Multi-stage production Burl server image
@@ -82,20 +83,32 @@ cargo run -p burl-server -- serve
 
 Open **http://127.0.0.1:3080** in your browser.
 
-To expose Burl beyond `127.0.0.1`, provide a bearer token or trusted auth proxy header:
+To expose Burl beyond `127.0.0.1`, provide a bearer token, OIDC SSO configuration, or trusted auth proxy header:
 
 ```bash
 BURL_TOKEN="your-secret-token" \
   cargo run -p burl-server -- serve --host 0.0.0.0 --port 3080
 ```
 
+Or enable **Enterprise OIDC SSO** (Okta, Google Workspace, Keycloak, Microsoft Entra ID, GitLab, etc.):
+
+```bash
+BURL_OIDC_ISSUER_URL="https://idp.example.com" \
+BURL_OIDC_CLIENT_ID="burl-web" \
+BURL_OIDC_CLIENT_SECRET="replace-with-client-secret" \
+BURL_OIDC_REDIRECT_URL="https://burl.example.com/api/v1/auth/oidc/callback" \
+BURL_OIDC_ADMIN_GROUP="burl-admins" \
+BURL_OIDC_DEVELOPER_GROUP="burl-devs" \
+  cargo run -p burl-server -- serve --host 0.0.0.0 --port 3080
+```
+
 ### Remote CLI Usage
 
-Talk to a running local or remote Burl server from any terminal:
+Talk to a running local or remote Burl server from any terminal (supports static `--token` or user-minted Personal Access Tokens `burl_pat_...`):
 
 ```bash
 export BURL_URL="http://127.0.0.1:3080"
-export BURL_TOKEN="your-secret-token" # optional on loopback
+export BURL_TOKEN="burl_pat_..." # or static server token; optional on loopback
 
 # Launch a job and stream logs until completion
 burl run --agent native --repo /path/to/repo --follow "Add unit tests for parser"
@@ -112,6 +125,18 @@ burl attach <job-id-prefix>
 # Cancel an active or queued job
 burl cancel <job-id-prefix>
 ```
+
+---
+
+## Multi-User RBAC Roles
+
+| Role | Shared Jobs View & Audit | Private Jobs | Launch / Edit / Commit / Push / PTY | Resolve Approvals & Pause/Cancel | Global Settings, Team Users & Control Audit |
+| --- | --- | --- | --- | --- | --- |
+| **`Viewer`** | Read-only | Hidden | No | No | No |
+| **`Approver`** | Read-only | Hidden | No | Yes (shared jobs) | No |
+| **`Developer`** | Read-only | Own jobs only | Own jobs + personal Git creds & templates | Own jobs | No |
+| **`Operator`** | Full team access | All jobs | All jobs | All jobs | View users & audit logs; manage team jobs |
+| **`Admin`** | Full team access | All jobs | All jobs | All jobs | Full access (create users, change roles, global settings, policies, webhooks) |
 
 ---
 
@@ -145,9 +170,19 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` or `k8s` |
 | `--default-repo` | `BURL_DEFAULT_REPO` | *(cwd)* | Default repository path or git URL in UI |
 | `--allowed-repo-roots` | `BURL_ALLOWED_REPO_ROOTS` | *(unrestricted)* | Comma-separated parent directories permitted as local `repo_path` targets (managed `<data-dir>/repos/` is auto-allowed) |
-| `--token` | `BURL_TOKEN` | *(none)* | Constant-time bearer token (`Authorization: Bearer`, or `?token=` on WS upgrades) |
+| `--token` | `BURL_TOKEN` | *(none)* | Constant-time static Admin bearer token (`Authorization: Bearer`, cookie exchange via `/auth/token-login`, or `?token=` on WS upgrades) |
 | `--trusted-auth-header` | `BURL_TRUSTED_AUTH_HEADER` | *(none)* | Trusted identity header from Tailscale / Cloudflare Access / OAuth2 Proxy |
 | `--trusted-proxy-ips` | `BURL_TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | Comma-separated proxy IPs permitted to assert `--trusted-auth-header` and `X-Forwarded-For` |
+| `--oidc-issuer-url` | `BURL_OIDC_ISSUER_URL` | *(none)* | OIDC issuer URL (enables Discovery + PKCE SSO when paired with `--oidc-client-id`) |
+| `--oidc-client-id` | `BURL_OIDC_CLIENT_ID` | *(none)* | OIDC OAuth2 client ID |
+| `--oidc-client-secret` | `BURL_OIDC_CLIENT_SECRET` | *(none)* | Optional OIDC client secret (auto-redacted & stripped from child processes) |
+| `--oidc-redirect-url` | `BURL_OIDC_REDIRECT_URL` | *(inferred)* | Explicit OIDC callback URL (`.../api/v1/auth/oidc/callback`) |
+| `--oidc-provider-name` | `BURL_OIDC_PROVIDER_NAME` | `SSO` | Display label on the Web UI SSO sign-in button |
+| `--oidc-scopes` | `BURL_OIDC_SCOPES` | `openid profile email` | Space-separated OIDC scopes requested during authorization |
+| `--oidc-group-claim` | `BURL_OIDC_GROUP_CLAIM` | `groups` | ID-token / UserInfo claim containing group or role memberships |
+| `--oidc-admin-group` / `--oidc-operator-group` / `--oidc-developer-group` / `--oidc-approver-group` / `--oidc-viewer-group` | `BURL_OIDC_*_GROUP` | *(none)* | Map OIDC group claim values to Burl RBAC roles (highest matched role wins) |
+| `--oidc-default-role` | `BURL_OIDC_DEFAULT_ROLE` | `developer` | Fallback RBAC role assigned to JIT-provisioned OIDC users when no group rule matches |
+| `--session-ttl` | `BURL_SESSION_TTL` | `7d` | Lifetime of `HttpOnly` browser session cookies (e.g. `12h`, `7d`, `30d`) |
 | `--cors-allowed-origins` | `BURL_CORS_ALLOWED_ORIGINS` | *(same-origin)* | Optional comma-separated allowed browser `Origin`s |
 | `--allow-insecure-no-auth` | `BURL_ALLOW_INSECURE_NO_AUTH` | `false` | Permit non-loopback bind without auth |
 | `--max-concurrent-jobs` | `BURL_MAX_CONCURRENT_JOBS` | `4` | Max concurrently executing jobs (excess jobs wait in queue; `0` = unlimited) |
@@ -180,8 +215,9 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 
 ## Security Model
 
+- **Identity, Sessions & RBAC** — Supports OIDC Authorization Code + PKCE (`S256`) with JWKS RS/ES cryptographic verification, `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) session cookies (stored as SHA-256 hashes in DB), scoped Personal Access Tokens (`burl_pat_...`, stored as SHA-256 hashes and shown once on creation), constant-time static token auth, and `--trusted-auth-header`. Centralized Axum RBAC guards enforce role permissions and Private/Shared job isolation on every REST endpoint and WebSocket upgrade, while an append-only `audit_events` ledger records all control-plane security actions.
 - **Network & Browser Defenses** — Refuses non-loopback binds without auth; enforces `Host`, `Origin`, and `Sec-Fetch-Site` validation on API/WebSocket routes (blocking localhost drive-by CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding); serves strict `Content-Security-Policy` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY` headers; omits query strings from HTTP trace logs; restricts `--trusted-auth-header` and `X-Forwarded-For` to `--trusted-proxy-ips`; supports per-IP token-bucket HTTP rate limiting.
-- **Encryption at Rest & Secret Isolation** — Git credentials (HTTPS PATs & SSH private keys), Model Provider API keys, and CLI runtime secret env vars are encrypted at rest with **AES-256-GCM** (`BURL_ENCRYPTION_KEY`, or auto-generated `0600` `<data-dir>/.burl-master.key`), never returned in plaintext from Settings `GET` routes, and injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (cleaned up via RAII on drop). Control-plane secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_ENCRYPTION_KEY`, `BURL_WEBHOOK_URL`, `BURL_WEBHOOK_SECRET`, `BURL_SLACK_WEBHOOK_URL`, `POSTGRES_PASSWORD`) are stripped from spawned agent, Git, tool, and PTY child environments. `SecretRedactor` scrubs API keys, cloud/git/Slack tokens, PEM private keys, `Authorization` headers, URL passwords, and dynamically registered runtime/DB secrets across events, native checkpoints, and outbound webhooks.
+- **Encryption at Rest & Secret Isolation** — Git credentials (HTTPS PATs & SSH private keys, global or personal per-user scope), Model Provider API keys, and CLI runtime secret env vars are encrypted at rest with **AES-256-GCM** (`BURL_ENCRYPTION_KEY`, or auto-generated `0600` `<data-dir>/.burl-master.key`), never returned in plaintext from Settings `GET` routes, and injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (cleaned up via RAII on drop). Control-plane secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_ENCRYPTION_KEY`, `BURL_OIDC_CLIENT_SECRET`, `BURL_WEBHOOK_URL`, `BURL_WEBHOOK_SECRET`, `BURL_SLACK_WEBHOOK_URL`, `POSTGRES_PASSWORD`) are stripped from spawned agent, Git, tool, and PTY child environments. `SecretRedactor` scrubs API keys, cloud/git/Slack tokens, PEM private keys, `Authorization` headers, URL passwords, and dynamically registered runtime/DB secrets across events, native checkpoints, and outbound webhooks.
 - **Filesystem & Argument Jailing** — Workspace file/search/CRUD/diff endpoints enforce canonicalized worktree jails, ignore symlinks pointing outside the worktree, block protected system directories, optionally enforce `--allowed-repo-roots`, and validate git refs/models/prompts against CLI flag injection.
 - **Kubernetes Pod Hardening** — Agent Pods run non-root (`uid/gid 10001`), drop `ALL` Linux capabilities, set `allowPrivilegeEscalation: false` and `RuntimeDefault` seccomp, disable ServiceAccount token auto-mounting unless explicitly requested, block cloud metadata egress (`169.254.169.254/32`), and disable control-plane host execution when `--runner k8s` is active.
 
@@ -239,26 +275,33 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /api/v1/health` | Unauthenticated health check (`503` if DB ping fails or server is draining) |
+| `GET /api/v1/health` | Unauthenticated health check (`503` if DB ping fails or server is draining; reports `auth_required` & `oidc_enabled`) |
 | `GET /api/v1/health/live` | Unauthenticated lightweight process liveness probe (`200 OK`) |
 | `GET /api/v1/health/ready` | Unauthenticated DB-backed readiness probe (`503` when DB unreachable or draining) |
+| `GET /api/v1/auth/oidc/login`, `/callback` | OIDC Authorization Code + PKCE login redirect & callback (issues `HttpOnly` `burl_session` cookie) |
+| `POST /api/v1/auth/token-login`, `POST /api/v1/auth/logout` | Exchange static token or PAT for a `burl_session` cookie; revoke current session cookie |
+| `GET /api/v1/me` | Current authenticated actor identity, role, auth method, and effective RBAC permission flags |
+| `GET/POST /api/v1/me/tokens`, `DELETE /{id}` | Self-service Personal Access Token (`burl_pat_...`) listing, creation, and revocation |
+| `GET/POST /api/v1/me/templates`, `DELETE /{id}` | Server-persisted per-user Job Templates |
+| `GET/POST /api/v1/users`, `PATCH /api/v1/users/{id}/role` | Team user roster, Admin user provisioning (with optional initial PAT), role updates, and enable/disable |
+| `GET /api/v1/audit/events` | Append-only control-plane security audit log (Operator/Admin; filterable by `action`, `actor_id`, `resource_id`) |
 | `GET /metrics`, `GET /api/v1/metrics` | Prometheus text exposition metrics (auth-gated unless `--metrics-public`) |
-| `GET /api/v1/info` | Server version, active runner, store, schema version, encryption key source, retention/rate-limit/concurrency/budget config, PVC & notification status |
+| `GET /api/v1/info` | Server version, active runner, store, schema version, encryption key source, OIDC/auth/retention/rate-limit/concurrency/budget config, PVC & notification status |
 | `GET /api/v1/agents` | Available agent runtimes & detected binaries/providers |
 | `GET /api/v1/models` | Aggregated live-discovered models across all configured Model Providers (`/api/tags`, `/v1/models`) |
 | `GET /api/v1/repos`, `POST /api/v1/repos/clone` | Discover local/cached Git repositories or clone/fetch a remote HTTPS/SSH repo into `<data-dir>/repos/` |
-| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List jobs or launch a new job (accepts local paths or remote Git URLs, optional `max_turns` & `max_cost_usd` guardrails) |
-| `GET /api/v1/jobs/{id}`, `DELETE /api/v1/jobs/{id}` | Inspect job or delete job & clean up worktree/Pod/PVC subPath |
+| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List visible jobs or launch a new job (local path or remote Git URL, `shared` / `private` visibility, optional `max_turns` & `max_cost_usd` guardrails) |
+| `GET /api/v1/jobs/{id}`, `DELETE /api/v1/jobs/{id}`, `GET /jobs/{id}/presence` | Inspect job, delete job & clean up worktree/Pod/PVC subPath, or query live presence participants |
 | `POST /api/v1/jobs/{id}/cancel`, `/retry`, `/resume` | Cancel (including queued or cross-replica jobs), retry, or resume Native Rust job from checkpoint |
 | `POST /api/v1/jobs/{id}/pause`, `/unpause`, `/steer` | Live human-in-the-loop pause/unpause & mid-run steering (works across HA replicas) |
-| `POST /api/v1/jobs/{id}/approvals/{request_id}` | Approve or deny a pending tool call (works across HA replicas) |
+| `POST /api/v1/jobs/{id}/approvals/{request_id}` | Approve or deny a pending tool call (works across HA replicas, stamped with actor identity) |
 | `GET /api/v1/jobs/{id}/events` | Fetch persisted (secret-redacted) job events (`?after_seq=N&limit=M`) |
-| `WS /api/v1/jobs/{id}/stream?after_seq=N` | Zero-gap replay + live job event stream (with sequence-gap backfill on slow consumers) |
-| `WS /api/v1/stream` | Multiplexed live dashboard snapshot & job updates |
+| `WS /api/v1/jobs/{id}/stream?after_seq=N` | Zero-gap replay + live job event stream + live multi-user presence updates |
+| `WS /api/v1/stream` | Multiplexed live dashboard snapshot & visibility-filtered job updates |
 | `GET /api/v1/jobs/{id}/files`, `/files/index`, `/files/search`, `POST /files/mkdir`, `/files/rename`, `GET/PUT/DELETE /file` | Jailed workspace file tree, `Cmd+P` index, `Cmd+Shift+F` text search & file/folder CRUD (local, K8s RWX PVC, or K8s `pods/exec`) |
-| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `/branches`, `/log`, `POST /stage`, `/unstage`, `/discard`, `/checkout`, `/fetch`, `/pull`, `/commit`, `/push`, `/pr` | Full worktree Git workflow with ephemeral encrypted credential injection (local, K8s RWX PVC, or K8s `pods/exec`) |
-| `WS /api/v1/jobs/{id}/terminal` | Attachable persistent local PTY shell or Kubernetes `pods/exec` TTY (`input`, `output`, `resize`) |
-| `GET/POST /api/v1/settings/git-credentials`, `DELETE /{id}` | Manage AES-256-GCM encrypted Git HTTPS PATs & SSH private keys |
+| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `/branches`, `/log`, `POST /stage`, `/unstage`, `/discard`, `/checkout`, `/fetch`, `/pull`, `/commit`, `/push`, `/pr` | Full worktree Git workflow with per-user Git authorship & ephemeral encrypted credential injection (local, K8s RWX PVC, or K8s `pods/exec`) |
+| `WS /api/v1/jobs/{id}/terminal` | Attachable persistent local PTY shell or Kubernetes `pods/exec` TTY (`input`, `output`, `resize`) with live presence |
+| `GET/POST /api/v1/settings/git-credentials`, `DELETE /{id}` | Manage AES-256-GCM encrypted Git HTTPS PATs & SSH private keys (Team Global or Personal per-user scope) |
 | `GET/POST /api/v1/settings/providers`, `DELETE /{id}`, `POST /{id}/test` | Manage & test Model Providers (Ollama, LM Studio, vLLM, OpenAI-compatible, Anthropic) |
 | `GET /api/v1/settings/runtimes`, `PUT /{kind}`, `POST /{kind}/test` | Manage & health-check external CLI runtime overrides (binary, model, args, env & secret env vars) |
 | `GET/PUT /api/v1/settings/cli-config/{tool}`, `POST /{tool}/sync` | Read, validate/write, or sync Burl Model Providers into `opencode.json` & Pi `models.json` |
@@ -286,21 +329,10 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 - **8B — Audit Trail Explorer UI, Search & Compliance Export (Completed):** Dedicated **Audit Trail** tab (`AuditTrailPane`) in the Web IDE with filterable Commands Executed & Files Changed timelines and jump-to-event links, global cross-job audit query APIs (`GET /api/v1/jobs/{id}/audit`, `/api/v1/audit/commands`, `/api/v1/audit/changes`), tamper-evident SHA-256 hash chaining, independent retention past worktree GC, and one-click JSON / JSONL / CSV / SIEM export.
 - **8C — Command & Path Policy Guardrails (Completed):** Configurable pre-execution `allow` / `require_approval` / `deny` rules for shell command patterns and sensitive file paths, automatically gating flagged actions via HITL approvals and logging every policy decision.
 
-### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC
-- **9A — Multi-User Identity, Sessions & Ownership Attribution:**
-  - `users`, `sessions`, and `api_tokens` tables in `burl-store` (SQLite & PostgreSQL) with `GET /api/v1/me` and `HttpOnly; SameSite=Lax; Secure` session cookies (eliminating URL `?token=` params for browser WebSockets while supporting scoped Personal Access Tokens for CLI/CI).
-  - Job ownership (`created_by`) and `visibility` (`private` | `shared`), actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs) and Phase 8 audit records, per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection, server-persisted per-user **Job Templates**, "My Jobs / Team Jobs" filters, and live multi-user presence indicators.
-- **9B — Role-Based Access Control (RBAC) & Audit Logging:**
-  - Built-in roles enforced across REST & WebSocket handlers:
-    - **`Viewer`:** Read-only access to shared job timelines, code explorer, diffs, and audit trails.
-    - **`Approver`:** `Viewer` + permission to approve/deny `ApprovalRequested` gates and pause/cancel runaway jobs without host/PTY write access.
-    - **`Developer`:** Launch/manage own jobs, edit worktree files, commit/push/create PRs, steer/approve own runs, and attach to own job terminals within permitted repository roots.
-    - **`Operator` / `Admin`:** Manage all team jobs, global concurrency/cost budgets, allowed repository roots, notification webhooks, user role assignments, and audit logs.
-  - Append-only `audit_events` table recording logins, token lifecycle events, role changes, tool approvals, terminal attaches, and `git push` / `pr create` actions.
-- **9C — OIDC / OAuth2 Single Sign-On (SSO):**
-  - Standards-based OpenID Connect Authorization Code Flow with PKCE (`openidconnect`) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`).
-  - Automatic `/.well-known/openid-configuration` discovery + JWKS verification, Just-In-Time (JIT) user provisioning, and configurable `groups` / `roles` claim mapping onto Burl RBAC roles (`--oidc-admin-group`, `--oidc-developer-group`, `--oidc-viewer-group`).
-  - Built-in SSO login UI, profile/logout menu, and self-service Personal Access Token management while keeping zero-config single-user loopback mode frictionless.
+### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC (Completed)
+- **9A — Multi-User Identity, Sessions & Ownership Attribution (Completed):** `users`, `sessions`, `api_tokens`, `audit_events`, and `user_templates` tables in `burl-store` (SQLite & PostgreSQL migration v6) with `GET /api/v1/me`, `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) `burl_session` cookies, scoped Personal Access Tokens (`burl_pat_...`), job ownership (`created_by`/`created_by_name`) & `visibility` (`private` | `shared`), actor attribution (`actor_id`/`actor_name`) on HITL events and Phase 8 audit records, per-user Git author (`GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`) injection, per-user scoped Git credentials, server-persisted per-user **Job Templates**, **All / Mine / Team** sidebar filters, and live multi-user presence indicators.
+- **9B — Role-Based Access Control (RBAC) & Audit Logging (Completed):** Built-in `Admin`, `Operator`, `Developer`, `Approver`, and `Viewer` roles enforced centrally across Axum middleware, REST handlers, and WebSocket upgrades, plus an append-only `audit_events` control-plane log (`GET /api/v1/audit/events`) recording logins, logouts, token lifecycle events, user/role changes, tool approvals, steering, terminal attaches, and `git push` / `pr create` actions.
+- **9C — OIDC / OAuth2 Single Sign-On (SSO) (Completed):** Standards-based OpenID Connect Authorization Code Flow with PKCE (`S256`), automatic `/.well-known/openid-configuration` discovery + JWKS RS256/RS384/RS512/ES256/ES384 verification via `ring`, JIT user provisioning, configurable `groups`/`roles` claim mapping onto Burl RBAC roles, Web UI SSO + cookie-backed token login gate, User Profile menu, self-service PAT management, and Admin Team & Audit drawer tab.
 
 ### Phase 10 — Job Pipelines (DAGs), Artifacts & RAG / Knowledge Workflows
 - **10A — Multi-Stage Job Pipelines (DAG Engine):** Compose jobs into DAGs (`depends_on`, parallel fan-out/fan-in, conditional edges, per-stage retries, custom container images per step, and standalone HITL approval stages) defined via API/UI or `.burl/pipelines/*.yaml`, with a live **DAG Graph View** in the Web UI.

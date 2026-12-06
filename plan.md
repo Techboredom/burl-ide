@@ -144,9 +144,9 @@ pub trait JobRunner: Send + Sync {
 
 ### E. Security Baseline
 
-- Mandatory authentication (constant-time bearer token / session cookie, plus trusted-proxy header mode restricted by `--trusted-proxy-ips` for Tailscale / Cloudflare Access / OAuth2 Proxy) whenever binding beyond `127.0.0.1`.
+- Mandatory authentication (constant-time bearer token / Personal Access Tokens / `HttpOnly` session cookies / OIDC SSO, plus trusted-proxy header mode restricted by `--trusted-proxy-ips` for Tailscale / Cloudflare Access / OAuth2 Proxy) whenever binding beyond `127.0.0.1`.
 - Same-origin `Host` + `Origin` + `Sec-Fetch-Site` guards protecting local dev mode and WebSocket handshakes against DNS rebinding and Cross-Site WebSocket Hijacking (CSWSH), paired with strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
-- Control-plane runtime secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, webhook secrets) stripped from child agent/PTY environments and redacted before persisting events, checkpoints, or firing outbound notifications.
+- Control-plane runtime secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_OIDC_CLIENT_SECRET`, webhook secrets) stripped from child agent/PTY environments and redacted before persisting events, checkpoints, or firing outbound notifications.
 
 ---
 
@@ -257,25 +257,25 @@ pub trait JobRunner: Send + Sync {
 - **8C — Command & Path Policy Guardrails (Completed):**
   - Add configurable pre-execution policy rules (`allow`, `require_approval`, `deny`) matching shell command patterns and sensitive file paths (e.g. `.env*`, `.github/workflows/**`, destructive commands), automatically gating flagged actions via HITL approvals and recording every policy evaluation and decision in the audit trail.
 
-### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC
+### Phase 9 — Multi-User Identity, RBAC & Enterprise OIDC (Completed)
 
 *Goal: Evolve Burl from a single-tenant control plane into a collaborative, auditable multi-user engineering platform while keeping single-user local dev frictionless.*
 
-- **9A — Multi-User Identity, Sessions & Ownership Attribution:**
-  - Add `users`, `sessions`, and `api_tokens` tables in `burl-store` (SQLite & PostgreSQL migrations) plus `GET /api/v1/me` and `HttpOnly; SameSite=Lax; Secure` session cookies (replacing URL `?token=` query params for browser WebSockets while retaining personal API bearer tokens for CLI/automation).
-  - Stamp actor identity across the lifecycle: `created_by` and `visibility` (`private` | `shared`) on `jobs`, actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs) and Phase 8 audit records, and server-backed per-user saved **Job Templates**.
-  - Add user attribution badges, "My Jobs / Team Jobs" sidebar filters, live multi-user presence indicators on open job streams/terminals, per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection on worktree commits, and per-user scoped Git HTTPS/SSH credentials.
-- **9B — Role-Based Access Control (RBAC) & Scoped Permissions:**
-  - Introduce built-in roles (`Admin`, `Operator`, `Developer`, `Approver`, `Viewer`) enforced centrally in Axum middleware and WebSocket upgrade handlers:
+- **9A — Multi-User Identity, Sessions & Ownership Attribution (Completed):**
+  - Added migration v6 (`users`, `sessions`, `api_tokens`, `audit_events`, `user_templates`, plus `created_by`, `created_by_name`, `visibility` on `jobs` and `actor_id`/`actor_name` on `job_command_runs`/`job_file_changes`) in `burl-store` (SQLite & PostgreSQL), `GET /api/v1/me`, `POST /api/v1/auth/token-login`, `POST /api/v1/auth/logout`, and `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) `burl_session` cookies alongside scoped Personal Access Tokens (`burl_pat_...`) for CLI/CI.
+  - Stamped actor identity across the lifecycle: `created_by` / `created_by_name` and `visibility` (`private` | `shared`) on `jobs`, actor attribution (`actor_id` / `actor_name`) on HITL actions (`ApprovalResolved`, `SteeringInjected`, `Paused`, Git commits/PRs) and Phase 8 audit records, and server-backed per-user saved **Job Templates** (`/api/v1/me/templates`).
+  - Added user attribution badges, **All / Mine / Team** sidebar filters, live multi-user presence indicators (`PresenceTracker` WS frames + `/api/v1/jobs/{id}/presence`) on open job streams/terminals, per-user Git author (`GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`) injection on worktree commits, and per-user scoped Git HTTPS/SSH credentials (`personal: true` vs Team Global).
+- **9B — Role-Based Access Control (RBAC) & Scoped Permissions (Completed):**
+  - Introduced built-in roles (`Admin`, `Operator`, `Developer`, `Approver`, `Viewer`) enforced centrally across Axum middleware, REST handlers, and WebSocket upgrade handlers:
     - **`Viewer`:** Read-only access to shared job timelines, code explorer, diffs, and audit trails (no job creation, file edits, steering, approvals, or PTY shell access).
     - **`Approver`:** `Viewer` + permission to resolve `ApprovalRequested` gates and pause/cancel runaway jobs without full host/PTY write access.
     - **`Developer`:** Launch/manage own jobs, edit worktree files, commit/push/create PRs, steer/approve own runs, and attach to own job terminals within permitted repository roots.
     - **`Operator` / `Admin`:** Manage all team jobs, global concurrency/cost budgets, allowed repository roots, notification webhooks, user role assignments, and audit logs.
-  - Add an append-only `audit_events` log recording sensitive control-plane actions (logins, token creation/revocation, role changes, tool approvals, terminal attaches, and `git push`/`pr create`).
-- **9C — OIDC / OAuth2 Single Sign-On (SSO):**
-  - Implement standards-based OpenID Connect Authorization Code Flow with PKCE (`openidconnect` crate) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`).
-  - Automatic OIDC Discovery (`/.well-known/openid-configuration`) + JWKS signature verification, Just-In-Time (JIT) user provisioning on first login, and configurable OIDC `groups` / `roles` claim mapping onto Burl RBAC roles (e.g. `--oidc-admin-group`, `--oidc-developer-group`, `--oidc-viewer-group`).
-  - Seamless Web UI login flow ("Sign in with SSO" screen, user profile menu, session expiry/logout handling, and self-service Personal Access Token generation) while preserving zero-config loopback mode and `--trusted-auth-header` compatibility.
+  - Added append-only `audit_events` control-plane log (`GET /api/v1/audit/events`) recording logins, logouts, token creation/revocation, user creation & role changes, job launches/deletions, HITL approvals/steering/pauses, terminal attaches, and `git push`/`pr create` actions.
+- **9C — OIDC / OAuth2 Single Sign-On (SSO) (Completed):**
+  - Implemented standards-based OpenID Connect Authorization Code Flow with PKCE (`S256`) supporting Okta, Google Workspace, GitHub/GitLab Enterprise, Keycloak, and Microsoft Entra ID (`--oidc-issuer-url`, `--oidc-client-id`, `--oidc-client-secret`, `--oidc-redirect-url`, `--oidc-provider-name`, `--oidc-scopes`, `--session-ttl`).
+  - Automatic OIDC Discovery (`/.well-known/openid-configuration`) + JWKS RS256/RS384/RS512/ES256/ES384 signature verification via `ring`, Just-In-Time (JIT) user provisioning on first login, and configurable OIDC `groups` / `roles` claim mapping onto Burl RBAC roles (`--oidc-group-claim`, `--oidc-admin-group`, `--oidc-operator-group`, `--oidc-developer-group`, `--oidc-approver-group`, `--oidc-viewer-group`, `--oidc-default-role`).
+  - Built-in Web UI login gate ("Sign in with SSO" + cookie-backed token login), top-bar User Profile menu with Sign Out, self-service **API Tokens** PAT management tab, and Admin **Team & Audit** drawer tab while preserving zero-config loopback mode and `--trusted-auth-header` compatibility.
 
 ### Phase 10 — Job Pipelines (DAGs), Artifacts & RAG / Knowledge Workflows
 

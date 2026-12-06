@@ -270,6 +270,8 @@ impl CliEventAuditTracker {
                         approval_outcome,
                         policy_action: Some(decision.action),
                         policy_rule: decision.rule_name,
+                        actor_id: self.job.created_by,
+                        actor_name: self.job.created_by_name.clone(),
                     }));
                 }
 
@@ -296,6 +298,8 @@ impl CliEventAuditTracker {
                             approval_outcome,
                             policy_action: Some(decision.action),
                             policy_rule: decision.rule_name,
+                            actor_id: self.job.created_by,
+                            actor_name: self.job.created_by_name.clone(),
                             created_at: finished_at,
                         }));
                     }
@@ -460,6 +464,8 @@ pub async fn reconcile_workspace_git_changes(
                 approval_outcome: ApprovalOutcome::Auto,
                 policy_action: Some(decision.action),
                 policy_rule: decision.rule_name,
+                actor_id: job.created_by,
+                actor_name: job.created_by_name.clone(),
                 created_at: Utc::now(),
             })
             .await;
@@ -526,6 +532,8 @@ pub async fn reconcile_remote_git_changes(
                 approval_outcome: ApprovalOutcome::Auto,
                 policy_action: Some(decision.action),
                 policy_rule: decision.rule_name,
+                actor_id: job.created_by,
+                actor_name: job.created_by_name.clone(),
                 created_at: Utc::now(),
             })
             .await;
@@ -634,7 +642,7 @@ pub fn export_audit_jsonl(commands: &[JobCommandRun], file_changes: &[JobFileCha
 /// Formats audit records as RFC-4180 CSV for spreadsheets & compliance archival.
 pub fn export_audit_csv(commands: &[JobCommandRun], file_changes: &[JobFileChange]) -> String {
     let mut out = String::from(
-        "record_type,timestamp,job_id,job_title,repo_path,agent,chain_seq,event_seq,turn,tool_or_source,command_or_path,change_kind,exit_code,duration_ms,added_lines,removed_lines,before_sha256,after_sha256,approval_outcome,policy_action,policy_rule,entry_hash\n",
+        "record_type,timestamp,job_id,job_title,repo_path,agent,actor_name,chain_seq,event_seq,turn,tool_or_source,command_or_path,change_kind,exit_code,duration_ms,added_lines,removed_lines,before_sha256,after_sha256,approval_outcome,policy_action,policy_rule,entry_hash\n",
     );
 
     enum Item<'a> {
@@ -660,6 +668,7 @@ pub fn export_audit_csv(commands: &[JobCommandRun], file_changes: &[JobFileChang
                 c.job_title.clone(),
                 c.repo_path.clone(),
                 c.agent.as_str().into(),
+                c.actor_name.clone().unwrap_or_default(),
                 c.chain_seq.to_string(),
                 c.event_seq.map(|v| v.to_string()).unwrap_or_default(),
                 c.turn.map(|v| v.to_string()).unwrap_or_default(),
@@ -686,6 +695,7 @@ pub fn export_audit_csv(commands: &[JobCommandRun], file_changes: &[JobFileChang
                 f.job_title.clone(),
                 f.repo_path.clone(),
                 f.agent.as_str().into(),
+                f.actor_name.clone().unwrap_or_default(),
                 f.chain_seq.to_string(),
                 f.event_seq.map(|v| v.to_string()).unwrap_or_default(),
                 f.turn.map(|v| v.to_string()).unwrap_or_default(),
@@ -782,6 +792,9 @@ mod tests {
             require_approval: false,
             max_turns: None,
             max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: burl_core::JobVisibility::Shared,
         };
         let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
         let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);
@@ -844,6 +857,8 @@ mod tests {
             approval_outcome: ApprovalOutcome::Auto,
             policy_action: Some(PolicyAction::Allow),
             policy_rule: None,
+            actor_id: None,
+            actor_name: None,
             prev_hash: burl_core::AUDIT_GENESIS_HASH.into(),
             entry_hash: "abc".into(),
         };

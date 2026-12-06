@@ -1,14 +1,16 @@
-import type { AgentKind } from "../types";
+import type { AgentKind, JobVisibility } from "../types";
 
 export interface JobTemplate {
   id: string;
   name: string;
+  description?: string | null;
   agent: AgentKind;
   prompt: string;
-  model?: string;
-  max_turns?: number;
-  max_cost_usd?: number;
+  model?: string | null;
+  max_turns?: number | null;
+  max_cost_usd?: number | null;
   require_approval?: boolean;
+  visibility?: JobVisibility;
 }
 
 const TEMPLATES_KEY = "burl_job_templates_v1";
@@ -23,6 +25,7 @@ export const DEFAULT_TEMPLATES: JobTemplate[] = [
     max_turns: 12,
     max_cost_usd: 1.0,
     require_approval: false,
+    visibility: "shared",
   },
   {
     id: "tpl-fix-tests",
@@ -33,12 +36,14 @@ export const DEFAULT_TEMPLATES: JobTemplate[] = [
     max_turns: 20,
     max_cost_usd: 2.0,
     require_approval: true,
+    visibility: "shared",
   },
   {
     id: "tpl-shell-check",
     name: "Quick Repo Health Check (Shell)",
     agent: "custom-shell",
     prompt: "git status -sb && ls -la",
+    visibility: "shared",
   },
 ];
 

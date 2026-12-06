@@ -144,6 +144,35 @@ pub struct AgentPresetInfo {
     pub supports_model: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobVisibility {
+    #[default]
+    Shared,
+    Private,
+}
+
+impl JobVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Private => "private",
+        }
+    }
+}
+
+impl FromStr for JobVisibility {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shared" | "" => Ok(Self::Shared),
+            "private" => Ok(Self::Private),
+            other => Err(format!("unknown job visibility '{other}'")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
@@ -179,6 +208,12 @@ pub struct Job {
     pub max_turns: Option<u32>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    #[serde(default)]
+    pub visibility: JobVisibility,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +231,8 @@ pub struct CreateJobRequest {
     pub max_turns: Option<u32>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub visibility: JobVisibility,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

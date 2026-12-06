@@ -477,6 +477,7 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         require_approval: args.require_approval,
         max_turns: args.max_turns,
         max_cost_usd: args.max_cost_usd,
+        visibility: burl_core::JobVisibility::Shared,
     };
 
     let job = client.create_job(&req).await?;
@@ -770,7 +771,7 @@ pub fn format_event_line(ev: &JobEvent, raw_only: bool) -> Option<String> {
                 }
             }
         }
-        EventPayload::SteeringInjected { message } => {
+        EventPayload::SteeringInjected { message, .. } => {
             if raw_only {
                 None
             } else {
@@ -1180,6 +1181,9 @@ mod tests {
             require_approval: false,
             max_turns: None,
             max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: burl_core::JobVisibility::Shared,
         }
     }
 

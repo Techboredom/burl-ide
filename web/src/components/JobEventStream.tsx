@@ -773,6 +773,11 @@ function EventRow({
             <span className="font-medium">
               {payload.approved ? "Approved action" : "Denied action"}
             </span>
+            {payload.actor_name && (
+              <span className="rounded bg-black/25 px-1.5 py-0.5 text-[10px] font-medium opacity-90">
+                by {payload.actor_name}
+              </span>
+            )}
             {payload.note && <span className="opacity-85">— {payload.note}</span>}
           </span>
           <span className="shrink-0 font-mono text-[11px] opacity-60">{time}</span>
@@ -786,6 +791,11 @@ function EventRow({
             <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide">
               <Compass className="h-3.5 w-3.5" />
               Live Steering Injected
+              {payload.actor_name && (
+                <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium normal-case tracking-normal text-cyan-200">
+                  by {payload.actor_name}
+                </span>
+              )}
             </span>
             <span className="font-mono text-cyan-400/70">
               {time} · #{seq}

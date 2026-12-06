@@ -88,9 +88,17 @@ pub enum EventPayload {
         approved: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_name: Option<String>,
     },
     SteeringInjected {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_name: Option<String>,
     },
     UsageUpdated {
         turn: u32,

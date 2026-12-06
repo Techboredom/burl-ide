@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -346,6 +346,150 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 5, name = "0005_audit_trail", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&6) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 6 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        for (col, ddl) in [
+            ("created_by", "ALTER TABLE jobs ADD COLUMN created_by TEXT"),
+            ("created_by_name", "ALTER TABLE jobs ADD COLUMN created_by_name TEXT"),
+            (
+                "visibility",
+                "ALTER TABLE jobs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'shared'",
+            ),
+        ] {
+            if !job_cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 6 (jobs.{col}) failed: {e}"))
+                })?;
+            }
+        }
+
+        let cmd_cols = sqlite_table_columns(&mut tx, "job_command_runs").await?;
+        for (col, ddl) in [
+            ("actor_id", "ALTER TABLE job_command_runs ADD COLUMN actor_id TEXT"),
+            ("actor_name", "ALTER TABLE job_command_runs ADD COLUMN actor_name TEXT"),
+        ] {
+            if !cmd_cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 6 (job_command_runs.{col}) failed: {e}"))
+                })?;
+            }
+        }
+
+        let fc_cols = sqlite_table_columns(&mut tx, "job_file_changes").await?;
+        for (col, ddl) in [
+            ("actor_id", "ALTER TABLE job_file_changes ADD COLUMN actor_id TEXT"),
+            ("actor_name", "ALTER TABLE job_file_changes ADD COLUMN actor_name TEXT"),
+        ] {
+            if !fc_cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 6 (job_file_changes.{col}) failed: {e}"))
+                })?;
+            }
+        }
+
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                email TEXT,
+                avatar_url TEXT,
+                role TEXT NOT NULL,
+                oidc_subject TEXT,
+                oidc_issuer TEXT,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT,
+                UNIQUE(oidc_issuer, oidc_subject)
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                user_agent TEXT,
+                ip_address TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_used_at TEXT,
+                revoked_at TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY NOT NULL,
+                ts TEXT NOT NULL,
+                actor_id TEXT,
+                actor_name TEXT,
+                actor_role TEXT,
+                action TEXT NOT NULL,
+                target_type TEXT,
+                target_id TEXT,
+                summary TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                ip_address TEXT
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS user_templates (
+                id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                agent TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                model TEXT,
+                require_approval INTEGER NOT NULL DEFAULT 0,
+                max_turns INTEGER,
+                max_cost_usd REAL,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_jobs_created_by ON jobs(created_by, created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);",
+            "CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_events_action ON audit_events(action);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 6 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 6, "0006_multi_user_rbac").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 6 failed: {e}")))?;
+        info!(version = 6, name = "0006_multi_user_rbac", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -604,6 +748,106 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
 
         record_pg_migration(&mut tx, 5, "0005_audit_trail").await?;
         info!(version = 5, name = "0005_audit_trail", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&6) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_by TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_by_name TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'shared'",
+            "ALTER TABLE job_command_runs ADD COLUMN IF NOT EXISTS actor_id TEXT",
+            "ALTER TABLE job_command_runs ADD COLUMN IF NOT EXISTS actor_name TEXT",
+            "ALTER TABLE job_file_changes ADD COLUMN IF NOT EXISTS actor_id TEXT",
+            "ALTER TABLE job_file_changes ADD COLUMN IF NOT EXISTS actor_name TEXT",
+            r#"
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                email TEXT,
+                avatar_url TEXT,
+                role TEXT NOT NULL,
+                oidc_subject TEXT,
+                oidc_issuer TEXT,
+                disabled BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT,
+                UNIQUE(oidc_issuer, oidc_subject)
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                user_agent TEXT,
+                ip_address TEXT
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_used_at TEXT,
+                revoked_at TEXT
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id TEXT PRIMARY KEY NOT NULL,
+                ts TEXT NOT NULL,
+                actor_id TEXT,
+                actor_name TEXT,
+                actor_role TEXT,
+                action TEXT NOT NULL,
+                target_type TEXT,
+                target_id TEXT,
+                summary TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                ip_address TEXT
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS user_templates (
+                id TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                description TEXT,
+                agent TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                model TEXT,
+                require_approval BOOLEAN NOT NULL DEFAULT FALSE,
+                max_turns INTEGER,
+                max_cost_usd DOUBLE PRECISION,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, id)
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_jobs_created_by ON jobs(created_by, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_events_action ON audit_events(action)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 6 failed: {e}"))
+            })?;
+        }
+
+        record_pg_migration(&mut tx, 6, "0006_multi_user_rbac").await?;
+        info!(version = 6, name = "0006_multi_user_rbac", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

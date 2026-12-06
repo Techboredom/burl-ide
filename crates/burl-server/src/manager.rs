@@ -11,7 +11,7 @@ use crate::settings::SettingsService;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
-    validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest,
+    validate_git_ref_name, validate_model_name, ActorContext, AgentKind, ApprovalDecisionRequest,
     ApprovalOutcome, BurlError, CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent,
     JobRunner, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
     PolicyEngine, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest, RunSpec,
@@ -370,7 +370,7 @@ impl JobManager {
                     let _ = ctrl.pause_tx.send(false);
                 }
             }
-            ControlCommand::Steer { job_id, message } => {
+            ControlCommand::Steer { job_id, message, .. } => {
                 let tx = self
                     .active_controls
                     .read()
@@ -387,6 +387,7 @@ impl JobManager {
                 request_id,
                 approved,
                 note,
+                ..
             } => {
                 let sender = {
                     let mut map = self.pending_approvals.write().await;
@@ -474,6 +475,13 @@ impl JobManager {
                     }
                 }
             }
+        }
+
+        match self.store.prune_expired_sessions(Utc::now()).await {
+            Ok(pruned) if pruned > 0 => {
+                debug!(sessions_pruned = pruned, "GC pruned expired auth sessions");
+            }
+            _ => {}
         }
 
         (jobs_pruned, worktrees_pruned)
@@ -839,7 +847,11 @@ impl JobManager {
         }
     }
 
-    pub async fn create_and_start_job(self: &Arc<Self>, req: CreateJobRequest) -> Result<Job> {
+    pub async fn create_and_start_job(
+        self: &Arc<Self>,
+        req: CreateJobRequest,
+        actor: &ActorContext,
+    ) -> Result<Job> {
         if req.prompt.trim().is_empty()
             && req
                 .command_override
@@ -903,7 +915,7 @@ impl JobManager {
             if self.runner_name != "k8s-pod" {
                 let auth = self
                     .settings
-                    .resolve_git_auth(Some(&repo_path), None)
+                    .resolve_git_auth_for_user(Some(&repo_path), None, actor.user_id)
                     .await?;
                 let cloned = repos::clone_or_fetch_repo(
                     &self.repos_dir,
@@ -958,6 +970,9 @@ impl JobManager {
             require_approval: req.require_approval,
             max_turns,
             max_cost_usd,
+            created_by: actor.user_id,
+            created_by_name: Some(actor.display_name.clone()),
+            visibility: req.visibility,
         };
 
         self.store.create_job(&job).await?;
@@ -1134,7 +1149,12 @@ impl JobManager {
         .await
     }
 
-    pub async fn steer_job(&self, job_id: Uuid, req: SteerJobRequest) -> Result<Job> {
+    pub async fn steer_job(
+        &self,
+        job_id: Uuid,
+        req: SteerJobRequest,
+        actor: &ActorContext,
+    ) -> Result<Job> {
         let message = req.message.trim().to_string();
         if message.is_empty() {
             return Err(BurlError::InvalidRequest(
@@ -1170,6 +1190,8 @@ impl JobManager {
                 .publish_control_command(&ControlCommand::Steer {
                     job_id,
                     message: message.clone(),
+                    actor_id: actor.user_id,
+                    actor_name: Some(actor.display_name.clone()),
                 })
                 .await?;
         } else {
@@ -1179,7 +1201,14 @@ impl JobManager {
         }
 
         let _ = self
-            .emit_event(job_id, EventPayload::SteeringInjected { message })
+            .emit_event(
+                job_id,
+                EventPayload::SteeringInjected {
+                    message,
+                    actor_id: actor.user_id,
+                    actor_name: Some(actor.display_name.clone()),
+                },
+            )
             .await;
 
         self.store
@@ -1193,6 +1222,7 @@ impl JobManager {
         job_id: Uuid,
         request_id: String,
         req: ApprovalDecisionRequest,
+        actor: &ActorContext,
     ) -> Result<Job> {
         let local_sender = {
             let mut map = self.pending_approvals.write().await;
@@ -1217,6 +1247,8 @@ impl JobManager {
                     request_id: request_id.clone(),
                     approved: req.approved,
                     note: req.note.clone(),
+                    actor_id: actor.user_id,
+                    actor_name: Some(actor.display_name.clone()),
                 })
                 .await?;
         } else {
@@ -1232,6 +1264,8 @@ impl JobManager {
                     request_id,
                     approved: req.approved,
                     note: req.note,
+                    actor_id: actor.user_id,
+                    actor_name: Some(actor.display_name.clone()),
                 },
             )
             .await;
@@ -1718,6 +1752,8 @@ impl JobManager {
                                     approval_outcome: cap.approval_outcome,
                                     policy_action: cap.policy_action,
                                     policy_rule: cap.policy_rule,
+                                    actor_id: job.created_by,
+                                    actor_name: job.created_by_name.clone(),
                                 })
                                 .await
                             {
@@ -1749,6 +1785,8 @@ impl JobManager {
                                     approval_outcome: cap.approval_outcome,
                                     policy_action: cap.policy_action,
                                     policy_rule: cap.policy_rule,
+                                    actor_id: job.created_by,
+                                    actor_name: job.created_by_name.clone(),
                                     created_at: cap.created_at,
                                 })
                                 .await
@@ -1971,6 +2009,8 @@ impl JobManager {
                         approval_outcome: ApprovalOutcome::PolicyDenied,
                         policy_action: Some(PolicyAction::Deny),
                         policy_rule: decision.rule_name,
+                        actor_id: job.created_by,
+                        actor_name: job.created_by_name.clone(),
                     })
                     .await;
                 let _ = self
@@ -2070,6 +2110,8 @@ impl JobManager {
                             approval_outcome: ApprovalOutcome::Denied,
                             policy_action: Some(decision.action),
                             policy_rule: decision.rule_name,
+                            actor_id: job.created_by,
+                            actor_name: job.created_by_name.clone(),
                         })
                         .await;
                     let _ = self
@@ -2286,6 +2328,8 @@ impl JobManager {
                     approval_outcome: ctx.approval_outcome,
                     policy_action: Some(ctx.decision.action),
                     policy_rule: ctx.decision.rule_name,
+                    actor_id: job.created_by,
+                    actor_name: job.created_by_name.clone(),
                 })
                 .await
             {
@@ -2440,7 +2484,11 @@ impl JobManager {
             .ok_or(BurlError::JobNotFound(job_id))
     }
 
-    pub async fn retry_job(self: &Arc<Self>, job_id: Uuid) -> Result<Job> {
+    pub async fn retry_job(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        actor: &ActorContext,
+    ) -> Result<Job> {
         let existing = self
             .store
             .get_job(job_id)
@@ -2458,9 +2506,10 @@ impl JobManager {
             require_approval: existing.require_approval,
             max_turns: existing.max_turns,
             max_cost_usd: existing.max_cost_usd,
+            visibility: existing.visibility,
         };
 
-        self.create_and_start_job(req).await
+        self.create_and_start_job(req, actor).await
     }
 
     pub async fn delete_job(&self, job_id: Uuid) -> Result<()> {

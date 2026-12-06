@@ -899,6 +899,9 @@ mod tests {
             require_approval: false,
             max_turns: Some(12),
             max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: burl_core::JobVisibility::Shared,
         }
     }
 

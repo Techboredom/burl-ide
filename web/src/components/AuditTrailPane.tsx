@@ -228,6 +228,11 @@ function CommandRow({
               {formatDurationMs(cmd.duration_ms)}
             </span>
             {cmd.turn != null && <span className="font-mono">T{cmd.turn}</span>}
+            {cmd.actor_name && (
+              <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                by {cmd.actor_name}
+              </span>
+            )}
             <span className="font-mono">{formatTimeShort(cmd.started_at)}</span>
             <span className="font-mono text-zinc-600" title={`SHA-256 entry hash: ${cmd.entry_hash}`}>
               chain #{cmd.chain_seq} · {shortHash(cmd.entry_hash)}
@@ -352,6 +357,11 @@ function FileChangeRow({
               {change.source}
             </span>
             {change.turn != null && <span className="font-mono">T{change.turn}</span>}
+            {change.actor_name && (
+              <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                by {change.actor_name}
+              </span>
+            )}
             <span className="font-mono">{formatTimeShort(change.created_at)}</span>
             {(change.before_sha256 || change.after_sha256) && (
               <span

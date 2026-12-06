@@ -236,13 +236,23 @@ impl SecretRedactor {
                 request_id,
                 approved,
                 note,
+                actor_id,
+                actor_name,
             } => EventPayload::ApprovalResolved {
                 request_id,
                 approved,
                 note: note.map(|n| self.redact_str(&n)),
+                actor_id,
+                actor_name,
             },
-            EventPayload::SteeringInjected { message } => EventPayload::SteeringInjected {
+            EventPayload::SteeringInjected {
+                message,
+                actor_id,
+                actor_name,
+            } => EventPayload::SteeringInjected {
                 message: self.redact_str(&message),
+                actor_id,
+                actor_name,
             },
             EventPayload::UsageUpdated { .. } => payload,
             EventPayload::SystemNotice { level, message } => EventPayload::SystemNotice {

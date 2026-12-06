@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod error;
 pub mod event;
+pub mod identity;
 pub mod job;
 pub mod runner;
 pub mod security;
@@ -16,9 +17,13 @@ pub use error::{BurlError, Result};
 pub use event::{
     DashboardEvent, EventPayload, JobEvent, NoticeLevel, OutputStream, PlanEntry, PlanEntryStatus,
 };
+pub use identity::{
+    ActorContext, ApiTokenPublic, AuthMethod, ControlPlaneAuditEvent, NewControlPlaneAuditEvent,
+    PresenceParticipant, Role, SessionRecord, User, UserJobTemplate,
+};
 pub use job::{
     AgentKind, AgentPresetInfo, ApprovalDecisionRequest, CreateJobRequest, Job, JobStatus,
-    ResumeJobRequest, SteerJobRequest,
+    JobVisibility, ResumeJobRequest, SteerJobRequest,
 };
 pub use runner::{
     ExecOutput, JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RecoveredJobState,

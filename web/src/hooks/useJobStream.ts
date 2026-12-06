@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../api";
-import type { JobEvent, JobStreamFrame } from "../types";
+import type { JobEvent, JobStreamFrame, PresenceParticipant } from "../types";
 
 export type StreamStatus = "idle" | "replaying" | "live" | "reconnecting";
 
@@ -8,6 +8,7 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [status, setStatus] = useState<StreamStatus>("idle");
   const [lastSeq, setLastSeq] = useState<number>(0);
+  const [participants, setParticipants] = useState<PresenceParticipant[]>([]);
 
   const lastSeqRef = useRef<number>(0);
   const retryRef = useRef<number>(0);
@@ -15,6 +16,7 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
   useEffect(() => {
     setEvents([]);
     setLastSeq(0);
+    setParticipants([]);
     lastSeqRef.current = 0;
     retryRef.current = 0;
 
@@ -65,6 +67,8 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
               setLastSeq(frame.last_seq);
             }
             setStatus("live");
+          } else if (frame.type === "presence") {
+            setParticipants(frame.participants);
           }
         } catch {
           // ignore malformed frames
@@ -93,5 +97,5 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
     };
   }, [jobId, enabled]);
 
-  return { events, status, lastSeq };
+  return { events, status, lastSeq, participants };
 }

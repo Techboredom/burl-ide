@@ -4,8 +4,8 @@ use base64::Engine;
 use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig};
 use burl_agent::resolve_binary;
 use burl_core::{
-    default_policy_rules, AgentKind, BurlError, PolicyAction, PolicyEngine, PolicyRule,
-    PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
+    default_policy_rules, ActorContext, AgentKind, BurlError, PolicyAction, PolicyEngine,
+    PolicyRule, PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -167,6 +167,10 @@ struct GitCredentialStored {
     username: Option<String>,
     secret_enc: String,
     created_at: DateTime<Utc>,
+    #[serde(default)]
+    owner_user_id: Option<Uuid>,
+    #[serde(default)]
+    owner_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +182,11 @@ pub struct GitCredentialPublic {
     pub username: Option<String>,
     pub has_secret: bool,
     pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    pub scope: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +197,8 @@ pub struct UpsertGitCredentialRequest {
     pub kind: GitCredentialKind,
     pub username: Option<String>,
     pub secret: Option<String>,
+    #[serde(default)]
+    pub personal: bool,
 }
 
 /// RAII temporary credential files (`GIT_ASKPASS` script or `0600` SSH key) automatically cleaned up on drop.
@@ -463,11 +474,40 @@ impl SettingsService {
 
     // ---- Git Credentials ----
 
+    #[allow(dead_code)]
     pub async fn list_git_credentials(&self) -> Result<Vec<GitCredentialPublic>> {
+        self.list_git_credentials_filtered(None, true).await
+    }
+
+    pub async fn list_git_credentials_for_actor(
+        &self,
+        actor: &ActorContext,
+    ) -> Result<Vec<GitCredentialPublic>> {
+        self.list_git_credentials_filtered(actor.user_id, actor.role.can_manage_system())
+            .await
+    }
+
+    async fn list_git_credentials_filtered(
+        &self,
+        user_id: Option<Uuid>,
+        include_all_personal: bool,
+    ) -> Result<Vec<GitCredentialPublic>> {
         let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
         let mut out = Vec::new();
         for (_, raw) in rows {
             if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&raw) {
+                let visible = match rec.owner_user_id {
+                    None => true,
+                    Some(owner) => include_all_personal || user_id == Some(owner),
+                };
+                if !visible {
+                    continue;
+                }
+                let scope = if rec.owner_user_id.is_some() {
+                    "personal".to_string()
+                } else {
+                    "global".to_string()
+                };
                 out.push(GitCredentialPublic {
                     id: rec.id,
                     name: rec.name,
@@ -476,6 +516,9 @@ impl SettingsService {
                     username: rec.username,
                     has_secret: !rec.secret_enc.is_empty(),
                     created_at: rec.created_at,
+                    owner_user_id: rec.owner_user_id,
+                    owner_name: rec.owner_name,
+                    scope,
                 });
             }
         }
@@ -483,9 +526,19 @@ impl SettingsService {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub async fn upsert_git_credential(
         &self,
         req: UpsertGitCredentialRequest,
+    ) -> Result<GitCredentialPublic> {
+        self.upsert_git_credential_for_actor(req, None, true).await
+    }
+
+    pub async fn upsert_git_credential_for_actor(
+        &self,
+        req: UpsertGitCredentialRequest,
+        owner: Option<(Uuid, String)>,
+        can_manage_global: bool,
     ) -> Result<GitCredentialPublic> {
         let name = req.name.trim().to_string();
         let host = req.host.trim().to_ascii_lowercase();
@@ -511,6 +564,42 @@ impl SettingsService {
         let existing = match self.store.get_setting(NS_GIT_CREDENTIALS, &id).await? {
             Some(raw) => serde_json::from_str::<GitCredentialStored>(&raw).ok(),
             None => None,
+        };
+
+        if let Some(ex) = &existing {
+            match ex.owner_user_id {
+                None => {
+                    if !can_manage_global {
+                        return Err(BurlError::Forbidden(
+                            "only Admin/Operator roles can edit global Git credentials".to_string(),
+                        ));
+                    }
+                }
+                Some(ex_owner) => {
+                    let caller_is_owner = owner.as_ref().is_some_and(|(u, _)| *u == ex_owner);
+                    if !caller_is_owner && !can_manage_global {
+                        return Err(BurlError::Forbidden(
+                            "cannot modify another user's Git credential".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (owner_user_id, owner_name) = if req.personal || !can_manage_global {
+            match owner {
+                Some((uid, uname)) => (Some(uid), Some(uname)),
+                None => {
+                    if !can_manage_global {
+                        return Err(BurlError::Forbidden(
+                            "personal Git credentials require a persisted user account".to_string(),
+                        ));
+                    }
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
         };
 
         let secret_enc = match req
@@ -544,6 +633,8 @@ impl SettingsService {
                 .map(ToString::to_string),
             secret_enc,
             created_at: existing.map(|e| e.created_at).unwrap_or_else(Utc::now),
+            owner_user_id,
+            owner_name,
         };
 
         let json_str = serde_json::to_string(&rec)
@@ -552,6 +643,11 @@ impl SettingsService {
             .upsert_setting(NS_GIT_CREDENTIALS, &id, &json_str)
             .await?;
 
+        let scope = if rec.owner_user_id.is_some() {
+            "personal".to_string()
+        } else {
+            "global".to_string()
+        };
         Ok(GitCredentialPublic {
             id: rec.id,
             name: rec.name,
@@ -560,24 +656,61 @@ impl SettingsService {
             username: rec.username,
             has_secret: true,
             created_at: rec.created_at,
+            owner_user_id: rec.owner_user_id,
+            owner_name: rec.owner_name,
+            scope,
         })
     }
 
+    #[allow(dead_code)]
     pub async fn delete_git_credential(&self, id: &str) -> Result<bool> {
         self.store.delete_setting(NS_GIT_CREDENTIALS, id).await
     }
 
-    /// Resolves a matching Git credential for `remote_url` (or explicit `credential_id`)
-    /// and prepares ephemeral `GIT_ASKPASS` or `GIT_SSH_COMMAND` environment variables.
+    pub async fn delete_git_credential_for_actor(
+        &self,
+        id: &str,
+        actor: &ActorContext,
+    ) -> Result<bool> {
+        if let Some(raw) = self.store.get_setting(NS_GIT_CREDENTIALS, id).await? {
+            if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&raw) {
+                let allowed = match rec.owner_user_id {
+                    None => actor.role.can_manage_system(),
+                    Some(owner) => actor.role.can_manage_system() || actor.user_id == Some(owner),
+                };
+                if !allowed {
+                    return Err(BurlError::Forbidden(
+                        "you do not have permission to delete this Git credential".to_string(),
+                    ));
+                }
+            }
+        }
+        self.store.delete_setting(NS_GIT_CREDENTIALS, id).await
+    }
+
+    /// Resolves a matching Git credential for `remote_url` (or explicit `credential_id`),
+    /// preferring `user_id`'s personal credentials before falling back to global team credentials.
+    #[allow(dead_code)]
     pub async fn resolve_git_auth(
         &self,
         remote_url: Option<&str>,
         credential_id: Option<&str>,
     ) -> Result<Option<GitAuthEnv>> {
+        self.resolve_git_auth_for_user(remote_url, credential_id, None)
+            .await
+    }
+
+    pub async fn resolve_git_auth_for_user(
+        &self,
+        remote_url: Option<&str>,
+        credential_id: Option<&str>,
+        user_id: Option<Uuid>,
+    ) -> Result<Option<GitAuthEnv>> {
         let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
         let creds: Vec<GitCredentialStored> = rows
             .into_iter()
-            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .filter_map(|(_, raw)| serde_json::from_str::<GitCredentialStored>(&raw).ok())
+            .filter(|c| c.owner_user_id.is_none() || (user_id.is_some() && c.owner_user_id == user_id))
             .collect();
         if creds.is_empty() {
             return Ok(None);
@@ -592,12 +725,19 @@ impl SettingsService {
             } else {
                 GitCredentialKind::HttpsToken
             };
-            // Prefer exact host match + matching kind, then wildcard `*` + matching kind
-            creds
+            let personal: Vec<&GitCredentialStored> = creds
                 .iter()
-                .find(|c| c.kind == want_kind && host.as_deref().is_some_and(|h| c.host == h))
-                .or_else(|| creds.iter().find(|c| c.kind == want_kind && c.host == "*"))
-                .cloned()
+                .filter(|c| user_id.is_some() && c.owner_user_id == user_id)
+                .collect();
+            let global: Vec<&GitCredentialStored> =
+                creds.iter().filter(|c| c.owner_user_id.is_none()).collect();
+            let find_match = |list: &[&GitCredentialStored]| -> Option<GitCredentialStored> {
+                list.iter()
+                    .find(|c| c.kind == want_kind && host.as_deref().is_some_and(|h| c.host == h))
+                    .or_else(|| list.iter().find(|c| c.kind == want_kind && c.host == "*"))
+                    .map(|c| (*c).clone())
+            };
+            find_match(&personal).or_else(|| find_match(&global))
         } else {
             None
         };
@@ -1645,6 +1785,7 @@ mod tests {
                 kind: GitCredentialKind::HttpsToken,
                 username: Some("octocat".to_string()),
                 secret: Some("ghp_my_private_pat_token_1234567890".to_string()),
+                personal: false,
             })
             .await
             .unwrap();

@@ -12,6 +12,9 @@ import {
   FolderGit2,
   GitBranch,
   KeyRound,
+  Lock,
+  LogIn,
+  LogOut,
   Menu,
   MessageSquareText,
   PanelLeftClose,
@@ -27,6 +30,8 @@ import {
   Square,
   Terminal,
   Trash2,
+  User as UserIcon,
+  Users,
   Wifi,
   WifiOff,
   X,
@@ -43,7 +48,8 @@ import {
 import { GitDiffPane } from "./components/GitDiffPane";
 import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
-import { SettingsDrawer } from "./components/SettingsDrawer";
+import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
+import { roleBadgeClass } from "./components/TeamAndAuditTab";
 import { StatusBadge } from "./components/StatusBadge";
 import { TerminalPane } from "./components/TerminalPane";
 import { useDashboardStream } from "./hooks/useDashboardStream";
@@ -52,9 +58,12 @@ import {
   isActiveStatus,
   type AgentPresetInfo,
   type CreateJobRequest,
+  type HealthInfo,
   type Job,
   type JobStatus,
+  type MeResponse,
   type ServerInfo,
+  type UserJobTemplate,
 } from "./types";
 import {
   agentDisplayName,
@@ -72,6 +81,7 @@ import {
 } from "./utils/templates";
 
 type FilterTab = "all" | "active" | "done" | "failed";
+type OwnerFilter = "all" | "mine" | "team";
 type IdeTab = "timeline" | "code" | "diff" | "audit" | "terminal";
 type RightPaneTab = "code" | "diff" | "audit" | "terminal";
 
@@ -132,13 +142,46 @@ function loadLayout(): PersistedLayout {
   }
 }
 
+function userInitials(name?: string | null): string {
+  const cleaned = (name ?? "U").trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase() || "U";
+}
+
+function serverTemplateToLocal(t: UserJobTemplate): JobTemplate {
+  return {
+    id: t.id,
+    name: t.name,
+    description: t.description,
+    agent: t.agent,
+    prompt: t.prompt,
+    model: t.model,
+    max_turns: t.max_turns,
+    max_cost_usd: t.max_cost_usd,
+    require_approval: t.require_approval,
+    visibility: t.visibility,
+  };
+}
+
 export function App() {
   const initialLayout = useMemo(loadLayout, []);
 
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [tokenInput, setTokenInput] = useState(getStoredToken);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get("auth_error");
+    return err ? `SSO sign-in failed (${err}). Please try again.` : null;
+  });
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [healthInfo, setHealthInfo] = useState<HealthInfo | null>(null);
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
@@ -147,10 +190,12 @@ export function App() {
     return params.get("job");
   });
   const [filterTab, setFilterTab] = useState<FilterTab>("all");
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [newJobOpen, setNewJobOpen] = useState(false);
   const [initialTemplate, setInitialTemplate] = useState<JobTemplate | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
   const [templates, setTemplates] = useState<JobTemplate[]>(loadJobTemplates);
 
   // Command Palette & Quick File Finder
@@ -229,16 +274,41 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [profileMenuOpen]);
+
   const bootstrap = async () => {
     setAuthError(null);
     try {
-      const [info, presetList] = await Promise.all([api.info(), api.agents()]);
+      const h = await api.health().catch(() => null);
+      if (h) setHealthInfo(h);
+      const [meRes, info, presetList, serverTemplates] = await Promise.all([
+        api.me(),
+        api.info(),
+        api.agents(),
+        api.listMyTemplates().catch(() => [] as UserJobTemplate[]),
+      ]);
+      setMe(meRes);
       setServerInfo(info);
       setAgents(presetList);
+      if (serverTemplates.length > 0) {
+        const mapped = serverTemplates.map(serverTemplateToLocal);
+        setTemplates(mapped);
+        saveJobTemplates(mapped);
+      }
       setNeedsAuth(false);
       setAuthReady(true);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
+        setMe(null);
         setNeedsAuth(true);
         setAuthReady(false);
       } else {
@@ -386,7 +456,7 @@ export function App() {
     [jobs, selectedJobId]
   );
 
-  const { events, status: streamStatus, lastSeq } = useJobStream(selectedJobId, authReady);
+  const { events, status: streamStatus, lastSeq, participants } = useJobStream(selectedJobId, authReady);
 
   const pendingApprovals = useMemo<PendingApproval[]>(() => {
     const resolved = new Set<string>();
@@ -423,6 +493,8 @@ export function App() {
     return { all: jobs.length, active, done, failed };
   }, [jobs]);
 
+  const currentUserId = me?.user.user_id ?? null;
+
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return jobs.filter((job) => {
@@ -431,19 +503,85 @@ export function App() {
       if (filterTab === "failed" && job.status !== "failed" && job.status !== "cancelled") {
         return false;
       }
+      if (ownerFilter === "mine" && currentUserId && job.created_by !== currentUserId) {
+        return false;
+      }
+      if (ownerFilter === "team" && currentUserId && job.created_by === currentUserId) {
+        return false;
+      }
       if (!q) return true;
       return (
         job.title.toLowerCase().includes(q) ||
         job.prompt.toLowerCase().includes(q) ||
         job.repo_path.toLowerCase().includes(q) ||
-        job.agent.toLowerCase().includes(q)
+        job.agent.toLowerCase().includes(q) ||
+        (job.created_by_name ?? "").toLowerCase().includes(q)
       );
     });
-  }, [jobs, filterTab, searchQuery]);
+  }, [jobs, filterTab, ownerFilter, currentUserId, searchQuery]);
+
+  // Deduplicate presence per user+surface for crisp header chips
+  const uniqueParticipants = useMemo(() => {
+    const seen = new Map<string, (typeof participants)[number]>();
+    for (const part of participants) {
+      const key = `${part.user_id}:${part.surface}`;
+      if (!seen.has(key)) seen.set(key, part);
+    }
+    return Array.from(seen.values());
+  }, [participants]);
+
+  // RBAC UI capabilities (always enforced authoritatively by the backend too)
+  const userRole = me?.user.role ?? "admin";
+  const canCreateJobs = me ? me.permissions.can_create_jobs : true;
+  const isSelectedJobOwner =
+    !selectedJob ||
+    !selectedJob.created_by ||
+    (currentUserId !== null && selectedJob.created_by === currentUserId);
+  const canWriteSelectedJob =
+    userRole === "admin" ||
+    userRole === "operator" ||
+    (userRole === "developer" && isSelectedJobOwner);
+  const canApproveOrHaltSelectedJob =
+    userRole === "admin" ||
+    userRole === "operator" ||
+    userRole === "approver" ||
+    (userRole === "developer" && isSelectedJobOwner);
+
+  const openSettingsTab = (tab: SettingsTab) => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+    setProfileMenuOpen(false);
+  };
 
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setStoredToken(tokenInput);
+    const raw = tokenInput.trim();
+    if (!raw) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      // Exchange token/PAT for an HttpOnly SameSite=Lax browser session cookie
+      await api.tokenLogin(raw);
+      setStoredToken("");
+      setTokenInput("");
+      await bootstrap();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Invalid or revoked token");
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setProfileMenuOpen(false);
+    try {
+      await api.logout();
+    } catch {
+      // ignore logout errors
+    }
+    setStoredToken("");
+    setMe(null);
+    setAuthReady(false);
     await bootstrap();
   };
 
@@ -455,18 +593,31 @@ export function App() {
   };
 
   const handleSaveTemplate = (tpl: Omit<JobTemplate, "id">) => {
-    const next: JobTemplate[] = [
-      { ...tpl, id: `tpl-${Date.now()}` },
-      ...templates,
-    ];
+    const localId = `tpl-${Date.now()}`;
+    const next: JobTemplate[] = [{ ...tpl, id: localId }, ...templates];
     setTemplates(next);
     saveJobTemplates(next);
+    void api
+      .upsertMyTemplate({
+        id: localId,
+        name: tpl.name,
+        description: tpl.description,
+        agent: tpl.agent,
+        prompt: tpl.prompt,
+        model: tpl.model,
+        max_turns: tpl.max_turns,
+        max_cost_usd: tpl.max_cost_usd,
+        require_approval: tpl.require_approval,
+        visibility: tpl.visibility ?? "shared",
+      })
+      .catch(() => {});
   };
 
   const handleDeleteTemplate = (id: string) => {
     const next = templates.filter((t) => t.id !== id);
     setTemplates(next);
     saveJobTemplates(next);
+    void api.deleteMyTemplate(id).catch(() => {});
   };
 
   const handleResetTemplates = () => {
@@ -692,12 +843,11 @@ export function App() {
   }, [splitView, sidebarCollapsed, selectedJob, jobs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (needsAuth) {
+    const oidcEnabled = Boolean(healthInfo?.oidc_enabled);
+    const oidcProvider = healthInfo?.oidc_provider_name || "SSO";
     return (
       <div className="flex h-full items-center justify-center bg-zinc-950 p-4">
-        <form
-          onSubmit={handleAuthSubmit}
-          className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5"
-        >
+        <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
           <div className="flex flex-col items-center text-center space-y-3">
             <BurlAppIcon
               size={64}
@@ -706,32 +856,64 @@ export function App() {
             <div className="flex flex-col items-center space-y-1">
               <BurlWordmark height={24} />
               <p className="text-xs text-zinc-400">
-                Enter your server bearer token to connect.
+                {oidcEnabled
+                  ? `Sign in with ${oidcProvider} or a Personal Access Token.`
+                  : "Sign in with your server token or Personal Access Token."}
               </p>
             </div>
           </div>
 
-          <div className="relative">
-            <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-            <input
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="BURL_TOKEN"
-              autoFocus
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 font-mono text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
-            />
-          </div>
+          {oidcEnabled && (
+            <>
+              <a
+                href="/api/v1/auth/oidc/login"
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 transition"
+              >
+                <LogIn className="h-4 w-4" />
+                Sign in with {oidcProvider}
+              </a>
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-zinc-800" />
+                <span className="mx-3 shrink text-[11px] uppercase tracking-wider text-zinc-500">
+                  or token
+                </span>
+                <div className="flex-grow border-t border-zinc-800" />
+              </div>
+            </>
+          )}
 
-          {authError && <p className="text-xs text-rose-400">{authError}</p>}
+          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+            <div className="relative">
+              <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder="burl_pat_… or BURL_TOKEN"
+                autoFocus={!oidcEnabled}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 font-mono text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
 
-          <button
-            type="submit"
-            className="w-full rounded-lg bg-amber-500 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
-          >
-            Connect
-          </button>
-        </form>
+            {authError && <p className="text-xs text-rose-400">{authError}</p>}
+
+            <button
+              type="submit"
+              disabled={authSubmitting || !tokenInput.trim()}
+              className={`w-full rounded-lg py-2 text-sm font-semibold transition disabled:opacity-50 ${
+                oidcEnabled
+                  ? "border border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
+                  : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+              }`}
+            >
+              {authSubmitting ? "Signing in…" : "Sign in with Token"}
+            </button>
+            <p className="text-center text-[11px] text-zinc-500">
+              Establishes an <code className="font-mono">HttpOnly</code> session cookie for REST &
+              WebSockets.
+            </p>
+          </form>
+        </div>
       </div>
     );
   }
@@ -761,11 +943,11 @@ export function App() {
           lastSeq={lastSeq || selectedJob.last_seq}
           isActive={isActiveStatus(selectedJob.status)}
           focusSeq={focusSeq}
-          onResolveApproval={handleResolveApproval}
+          onResolveApproval={canApproveOrHaltSelectedJob ? handleResolveApproval : undefined}
         />
 
         {/* Live Steering Composer for active Native/ACP jobs */}
-        {canControlActive && (
+        {canControlActive && canWriteSelectedJob && (
           <form
             onSubmit={handleSteer}
             className="border-t border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5"
@@ -795,7 +977,7 @@ export function App() {
         )}
 
         {/* Checkpoint Resume Bar for finished Native Rust Agent jobs */}
-        {canResumeCheckpoint && (
+        {canResumeCheckpoint && canWriteSelectedJob && (
           <form
             onSubmit={handleResume}
             className="border-t border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5"
@@ -941,24 +1123,111 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => openSettingsTab("general")}
             className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
-            title="Settings, Notification Test & Saved Templates"
+            title="Settings, API Tokens, Team & Policies"
           >
             <Settings className="h-4 w-4" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setInitialTemplate(null);
-              setNewJobOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
-          >
-            <Plus className="h-4 w-4" />
-            <span>New Job</span>
-          </button>
+          {canCreateJobs && (
+            <button
+              type="button"
+              onClick={() => {
+                setInitialTemplate(null);
+                setNewJobOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+            >
+              <Plus className="h-4 w-4" />
+              <span>New Job</span>
+            </button>
+          )}
+
+          {me && (
+            <div ref={profileMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setProfileMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/80 px-2 py-1 text-xs text-zinc-200 hover:border-zinc-700"
+                title={`${me.user.display_name} (@${me.user.username}) · ${me.user.role}`}
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-500/20 font-mono text-[10px] font-bold text-amber-300 ring-1 ring-amber-500/40">
+                  {userInitials(me.user.display_name)}
+                </span>
+                <span className="hidden max-w-24 truncate font-medium md:inline">
+                  {me.user.display_name}
+                </span>
+                <span
+                  className={`hidden rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase sm:inline ${roleBadgeClass(me.user.role)}`}
+                >
+                  {me.user.role}
+                </span>
+              </button>
+
+              {profileMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-60 rounded-xl border border-zinc-800 bg-zinc-900 p-2 shadow-2xl z-50">
+                  <div className="border-b border-zinc-800 px-2.5 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-zinc-100">
+                        {me.user.display_name}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase ${roleBadgeClass(me.user.role)}`}
+                      >
+                        {me.user.role}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
+                      @{me.user.username}
+                      {me.user.email ? ` · ${me.user.email}` : ""}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-zinc-500">
+                      auth: {me.user.auth_method.replace("_", " ")}
+                    </div>
+                  </div>
+                  <div className="mt-1 space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openSettingsTab("tokens")}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+                      API Tokens (PATs)
+                    </button>
+                    {me.permissions.can_manage_system && (
+                      <button
+                        type="button"
+                        onClick={() => openSettingsTab("team")}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                      >
+                        <Users className="h-3.5 w-3.5 text-emerald-400" />
+                        Team Roster & Audit Log
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openSettingsTab("git-auth")}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-zinc-400" />
+                      Personal Git Credentials
+                    </button>
+                    {(me.auth_required || me.user.auth_method === "session_cookie") && (
+                      <button
+                        type="button"
+                        onClick={() => void handleLogout()}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-300 hover:bg-rose-950/60"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        Sign Out
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -1001,6 +1270,28 @@ export function App() {
                   }`}
                 >
                   {label} <span className="text-[10px] opacity-70">{count}</span>
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-950/60 p-0.5 text-[10px]">
+              {(
+                [
+                  ["all", "All Jobs"],
+                  ["mine", "Mine"],
+                  ["team", "Team"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setOwnerFilter(key)}
+                  className={`rounded-md py-1 font-medium transition ${
+                    ownerFilter === key
+                      ? "bg-zinc-800/90 text-amber-300"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {label}
                 </button>
               ))}
             </div>
@@ -1051,6 +1342,21 @@ export function App() {
                         <FolderGit2 className="h-3 w-3 shrink-0 text-zinc-500" />
                         {repoBasename(job.repo_path)}
                       </span>
+                      {job.visibility === "private" && (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded bg-violet-950/70 px-1 py-0.2 text-[10px] text-violet-300"
+                          title="Private job"
+                        >
+                          <Lock className="h-2.5 w-2.5" />
+                          Private
+                        </span>
+                      )}
+                      {job.created_by_name && (
+                        <span className="inline-flex items-center gap-0.5 truncate text-[10px] text-zinc-500">
+                          <UserIcon className="h-2.5 w-2.5 shrink-0" />
+                          {job.created_by_name}
+                        </span>
+                      )}
                     </div>
 
                     <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-500">
@@ -1120,6 +1426,44 @@ export function App() {
                         {selectedJob.title}
                       </h1>
                       <StatusBadge status={selectedJob.status} />
+                      {selectedJob.visibility === "private" && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-300"
+                          title="Private job: visible only to owner and Admin/Operator roles"
+                        >
+                          <Lock className="h-3 w-3" />
+                          Private
+                        </span>
+                      )}
+                      {selectedJob.created_by_name && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 text-[10px] text-zinc-300"
+                          title={`Created by ${selectedJob.created_by_name}`}
+                        >
+                          <UserIcon className="h-2.5 w-2.5 text-zinc-400" />
+                          {selectedJob.created_by_name}
+                        </span>
+                      )}
+                      {uniqueParticipants.length > 0 && (
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full border border-emerald-800/50 bg-emerald-950/30 px-2 py-0.5 text-[10px] text-emerald-300"
+                          title={uniqueParticipants
+                            .map((part) => `${part.display_name} (${part.role} · ${part.surface})`)
+                            .join("\n")}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          <span>
+                            {uniqueParticipants.length === 1
+                              ? `${uniqueParticipants[0].display_name} live`
+                              : `${uniqueParticipants.length} active`}
+                          </span>
+                          {uniqueParticipants.some((part) => part.surface === "terminal") && (
+                            <span className="rounded bg-cyan-500/20 px-1 text-[9px] text-cyan-200">
+                              TTY
+                            </span>
+                          )}
+                        </span>
+                      )}
                       {selectedJob.require_approval && (
                         <span
                           className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300"
@@ -1187,6 +1531,7 @@ export function App() {
                   {/* Action Buttons */}
                   <div className="flex items-center gap-2">
                     {canControlActive &&
+                      canApproveOrHaltSelectedJob &&
                       (selectedJob.status === "running" || selectedJob.status === "paused") && (
                       <button
                         type="button"
@@ -1213,35 +1558,41 @@ export function App() {
                     )}
 
                     {isActiveStatus(selectedJob.status) ? (
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleCancel(selectedJob)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-800/80 bg-rose-950/60 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/70 disabled:opacity-50"
-                      >
-                        <Square className="h-3.5 w-3.5 fill-current" />
-                        Cancel
-                      </button>
+                      canApproveOrHaltSelectedJob && (
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleCancel(selectedJob)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-800/80 bg-rose-950/60 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/70 disabled:opacity-50"
+                        >
+                          <Square className="h-3.5 w-3.5 fill-current" />
+                          Cancel
+                        </button>
+                      )
                     ) : (
                       <>
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleRetry(selectedJob)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Retry
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleDelete(selectedJob)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-400 hover:border-rose-900 hover:text-rose-300 disabled:opacity-50"
-                          title="Delete job & cleanup worktree"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        {canCreateJobs && (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleRetry(selectedJob)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Retry
+                          </button>
+                        )}
+                        {canWriteSelectedJob && (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleDelete(selectedJob)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-400 hover:border-rose-900 hover:text-rose-300 disabled:opacity-50"
+                            title="Delete job & cleanup worktree"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
@@ -1339,26 +1690,34 @@ export function App() {
                           Inspect
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleResolveApproval(pendingApprovals[0].requestId, true)
-                        }
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleResolveApproval(pendingApprovals[0].requestId, false)
-                        }
-                        className="inline-flex items-center gap-1 rounded-md border border-rose-700/80 bg-rose-950/70 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-900/70"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        Deny
-                      </button>
+                      {canApproveOrHaltSelectedJob ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleResolveApproval(pendingApprovals[0].requestId, true)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleResolveApproval(pendingApprovals[0].requestId, false)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-700/80 bg-rose-950/70 px-2.5 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-900/70"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            Deny
+                          </button>
+                        </>
+                      ) : (
+                        <span className="rounded border border-amber-500/30 bg-amber-950/60 px-2 py-0.5 text-[11px] text-amber-300">
+                          Awaiting Approver
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1430,6 +1789,8 @@ export function App() {
       {/* Settings & Templates Drawer */}
       <SettingsDrawer
         open={settingsOpen}
+        me={me}
+        initialTab={settingsInitialTab}
         serverInfo={serverInfo}
         templates={templates}
         desktopAlertsEnabled={desktopAlertsEnabled}

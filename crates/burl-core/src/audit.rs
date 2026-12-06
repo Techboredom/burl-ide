@@ -400,6 +400,10 @@ pub struct JobCommandRun {
     pub policy_action: Option<PolicyAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
     pub prev_hash: String,
     pub entry_hash: String,
 }
@@ -437,6 +441,10 @@ pub struct JobFileChange {
     pub policy_action: Option<PolicyAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
     pub created_at: DateTime<Utc>,
     pub prev_hash: String,
     pub entry_hash: String,
@@ -463,6 +471,8 @@ pub struct NewCommandRun {
     pub approval_outcome: ApprovalOutcome,
     pub policy_action: Option<PolicyAction>,
     pub policy_rule: Option<String>,
+    pub actor_id: Option<Uuid>,
+    pub actor_name: Option<String>,
 }
 
 /// Input payload used to append a file mutation to the hash-chained audit ledger.
@@ -487,6 +497,8 @@ pub struct NewFileChange {
     pub approval_outcome: ApprovalOutcome,
     pub policy_action: Option<PolicyAction>,
     pub policy_rule: Option<String>,
+    pub actor_id: Option<Uuid>,
+    pub actor_name: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -848,6 +860,8 @@ mod tests {
             approval_outcome: ApprovalOutcome::Auto,
             policy_action: Some(PolicyAction::Allow),
             policy_rule: None,
+            actor_id: None,
+            actor_name: None,
             prev_hash: AUDIT_GENESIS_HASH.to_string(),
             entry_hash: String::new(),
         };
@@ -875,6 +889,8 @@ mod tests {
             approval_outcome: ApprovalOutcome::Approved,
             policy_action: Some(PolicyAction::RequireApproval),
             policy_rule: Some("Protect src".into()),
+            actor_id: None,
+            actor_name: None,
             created_at: now,
             prev_hash: cmd.entry_hash.clone(),
             entry_hash: String::new(),

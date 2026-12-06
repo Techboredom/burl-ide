@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod identity;
 pub mod migrations;
 pub mod postgres;
 
@@ -9,8 +10,10 @@ pub use postgres::{
 };
 
 use burl_core::{
-    AgentKind, AuditQueryFilter, BurlError, EventPayload, Job, JobAuditSummary, JobCommandRun,
-    JobEvent, JobFileChange, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, Result,
+    AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError, ControlPlaneAuditEvent, EventPayload,
+    Job, JobAuditSummary, JobCommandRun, JobEvent, JobFileChange, JobStatus, JobVisibility,
+    NewCommandRun, NewControlPlaneAuditEvent, NewFileChange, NoticeLevel, Result, Role,
+    SessionRecord, User, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -390,6 +393,201 @@ impl JobStore {
         }
     }
 
+    pub async fn create_user(&self, user: &User) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => s.create_user(user).await,
+            Self::Postgres(p) => p.create_user(user).await,
+        }
+    }
+    pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
+        match self {
+            Self::Sqlite(s) => s.get_user(id).await,
+            Self::Postgres(p) => p.get_user(id).await,
+        }
+    }
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
+        match self {
+            Self::Sqlite(s) => s.get_user_by_username(username).await,
+            Self::Postgres(p) => p.get_user_by_username(username).await,
+        }
+    }
+    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
+        match self {
+            Self::Sqlite(s) => s.get_user_by_oidc(issuer, subject).await,
+            Self::Postgres(p) => p.get_user_by_oidc(issuer, subject).await,
+        }
+    }
+    pub async fn list_users(&self) -> Result<Vec<User>> {
+        match self {
+            Self::Sqlite(s) => s.list_users().await,
+            Self::Postgres(p) => p.list_users().await,
+        }
+    }
+    pub async fn update_user_role_and_status(
+        &self,
+        id: Uuid,
+        role: Option<Role>,
+        disabled: Option<bool>,
+    ) -> Result<User> {
+        match self {
+            Self::Sqlite(s) => s.update_user_role_and_status(id, role, disabled).await,
+            Self::Postgres(p) => p.update_user_role_and_status(id, role, disabled).await,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        preferred_username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        avatar_url: Option<&str>,
+        mapped_role: Option<Role>,
+        default_role: Role,
+    ) -> Result<User> {
+        match self {
+            Self::Sqlite(s) => {
+                s.upsert_oidc_user(
+                    issuer, subject, preferred_username, display_name, email, avatar_url,
+                    mapped_role, default_role,
+                )
+                .await
+            }
+            Self::Postgres(p) => {
+                p.upsert_oidc_user(
+                    issuer, subject, preferred_username, display_name, email, avatar_url,
+                    mapped_role, default_role,
+                )
+                .await
+            }
+        }
+    }
+    pub async fn ensure_local_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        default_role: Role,
+    ) -> Result<User> {
+        match self {
+            Self::Sqlite(s) => s.ensure_local_user(username, display_name, email, default_role).await,
+            Self::Postgres(p) => p.ensure_local_user(username, display_name, email, default_role).await,
+        }
+    }
+    pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => s.create_session(session).await,
+            Self::Postgres(p) => p.create_session(session).await,
+        }
+    }
+    pub async fn resolve_session_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(SessionRecord, User)>> {
+        match self {
+            Self::Sqlite(s) => s.resolve_session_by_hash(token_hash).await,
+            Self::Postgres(p) => p.resolve_session_by_hash(token_hash).await,
+        }
+    }
+    pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => s.delete_session_by_hash(token_hash).await,
+            Self::Postgres(p) => p.delete_session_by_hash(token_hash).await,
+        }
+    }
+    pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.delete_user_sessions(user_id).await,
+            Self::Postgres(p) => p.delete_user_sessions(user_id).await,
+        }
+    }
+    pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.prune_expired_sessions(now).await,
+            Self::Postgres(p) => p.prune_expired_sessions(now).await,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_api_token(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        name: &str,
+        token_prefix: &str,
+        token_hash: &str,
+        scopes: &[String],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ApiTokenPublic> {
+        match self {
+            Self::Sqlite(s) => {
+                s.create_api_token(id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+            }
+            Self::Postgres(p) => {
+                p.create_api_token(id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+            }
+        }
+    }
+    pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
+        match self {
+            Self::Sqlite(s) => s.list_user_api_tokens(user_id).await,
+            Self::Postgres(p) => p.list_user_api_tokens(user_id).await,
+        }
+    }
+    pub async fn resolve_api_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(ApiTokenPublic, User)>> {
+        match self {
+            Self::Sqlite(s) => s.resolve_api_token_by_hash(token_hash).await,
+            Self::Postgres(p) => p.resolve_api_token_by_hash(token_hash).await,
+        }
+    }
+    pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => s.revoke_api_token(token_id, owner_filter).await,
+            Self::Postgres(p) => p.revoke_api_token(token_id, owner_filter).await,
+        }
+    }
+    pub async fn append_audit_event(
+        &self,
+        entry: NewControlPlaneAuditEvent,
+    ) -> Result<ControlPlaneAuditEvent> {
+        match self {
+            Self::Sqlite(s) => s.append_audit_event(entry).await,
+            Self::Postgres(p) => p.append_audit_event(entry).await,
+        }
+    }
+    pub async fn list_audit_events(
+        &self,
+        action: Option<&str>,
+        actor: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ControlPlaneAuditEvent>> {
+        match self {
+            Self::Sqlite(s) => s.list_audit_events(action, actor, limit).await,
+            Self::Postgres(p) => p.list_audit_events(action, actor, limit).await,
+        }
+    }
+    pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
+        match self {
+            Self::Sqlite(s) => s.list_user_templates(user_id).await,
+            Self::Postgres(p) => p.list_user_templates(user_id).await,
+        }
+    }
+    pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
+        match self {
+            Self::Sqlite(s) => s.upsert_user_template(tpl).await,
+            Self::Postgres(p) => p.upsert_user_template(tpl).await,
+        }
+    }
+    pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => s.delete_user_template(user_id, template_id).await,
+            Self::Postgres(p) => p.delete_user_template(user_id, template_id).await,
+        }
+    }
+
 
     pub async fn mark_interrupted_jobs_with_options(
         &self,
@@ -460,13 +658,15 @@ impl SqliteStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval, max_turns, max_cost_usd
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24
+                ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27
             )
             "#,
         )
@@ -494,6 +694,9 @@ impl SqliteStore {
         .bind(if job.require_approval { 1_i64 } else { 0_i64 })
         .bind(job.max_turns.map(|v| v as i64))
         .bind(job.max_cost_usd)
+        .bind(job.created_by.map(|u| u.to_string()))
+        .bind(&job.created_by_name)
+        .bind(job.visibility.as_str())
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -510,7 +713,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             FROM jobs
             WHERE id = ?1
             "#,
@@ -532,7 +736,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1002,6 +1207,113 @@ impl SqliteStore {
         audit::sqlite_prune_audit_records_before(&self.pool, cutoff).await
     }
 
+    pub async fn create_user(&self, user: &User) -> Result<()> {
+        identity::sqlite_create_user(&self.pool, user).await
+    }
+    pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
+        identity::sqlite_get_user(&self.pool, id).await
+    }
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
+        identity::sqlite_get_user_by_username(&self.pool, username).await
+    }
+    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
+        identity::sqlite_get_user_by_oidc(&self.pool, issuer, subject).await
+    }
+    pub async fn list_users(&self) -> Result<Vec<User>> {
+        identity::sqlite_list_users(&self.pool).await
+    }
+    pub async fn update_user_role_and_status(
+        &self,
+        id: Uuid,
+        role: Option<Role>,
+        disabled: Option<bool>,
+    ) -> Result<User> {
+        identity::sqlite_update_user_role_and_status(&self.pool, id, role, disabled).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        preferred_username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        avatar_url: Option<&str>,
+        mapped_role: Option<Role>,
+        default_role: Role,
+    ) -> Result<User> {
+        identity::sqlite_upsert_oidc_user(
+            &self.pool, issuer, subject, preferred_username, display_name, email, avatar_url,
+            mapped_role, default_role,
+        )
+        .await
+    }
+    pub async fn ensure_local_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        default_role: Role,
+    ) -> Result<User> {
+        identity::sqlite_ensure_local_user(&self.pool, username, display_name, email, default_role).await
+    }
+    pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
+        identity::sqlite_create_session(&self.pool, session).await
+    }
+    pub async fn resolve_session_by_hash(&self, token_hash: &str) -> Result<Option<(SessionRecord, User)>> {
+        identity::sqlite_resolve_session_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
+        identity::sqlite_delete_session_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
+        identity::sqlite_delete_user_sessions(&self.pool, user_id).await
+    }
+    pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
+        identity::sqlite_prune_expired_sessions(&self.pool, now).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_api_token(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        name: &str,
+        token_prefix: &str,
+        token_hash: &str,
+        scopes: &[String],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ApiTokenPublic> {
+        identity::sqlite_create_api_token(&self.pool, id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+    }
+    pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
+        identity::sqlite_list_user_api_tokens(&self.pool, user_id).await
+    }
+    pub async fn resolve_api_token_by_hash(&self, token_hash: &str) -> Result<Option<(ApiTokenPublic, User)>> {
+        identity::sqlite_resolve_api_token_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
+        identity::sqlite_revoke_api_token(&self.pool, token_id, owner_filter).await
+    }
+    pub async fn append_audit_event(&self, entry: NewControlPlaneAuditEvent) -> Result<ControlPlaneAuditEvent> {
+        identity::sqlite_append_audit_event(&self.pool, entry).await
+    }
+    pub async fn list_audit_events(
+        &self,
+        action: Option<&str>,
+        actor: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ControlPlaneAuditEvent>> {
+        identity::sqlite_list_audit_events(&self.pool, action, actor, limit).await
+    }
+    pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
+        identity::sqlite_list_user_templates(&self.pool, user_id).await
+    }
+    pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
+        identity::sqlite_upsert_user_template(&self.pool, tpl).await
+    }
+    pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
+        identity::sqlite_delete_user_template(&self.pool, user_id, template_id).await
+    }
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
@@ -1052,6 +1364,20 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         require_approval: require_approval != 0,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        created_by: row
+            .try_get::<Option<String>, _>("created_by")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(&s).ok()),
+        created_by_name: row
+            .try_get::<Option<String>, _>("created_by_name")
+            .ok()
+            .flatten(),
+        visibility: row
+            .try_get::<String, _>("visibility")
+            .ok()
+            .and_then(|s| JobVisibility::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -1109,6 +1435,9 @@ mod tests {
             require_approval: false,
             max_turns: None,
             max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: JobVisibility::Shared,
         }
     }
 
@@ -1316,6 +1645,8 @@ mod tests {
                 approval_outcome: ApprovalOutcome::Auto,
                 policy_action: Some(PolicyAction::Allow),
                 policy_rule: None,
+                actor_id: None,
+                actor_name: None,
             })
             .await
             .unwrap();
@@ -1344,6 +1675,8 @@ mod tests {
                 approval_outcome: ApprovalOutcome::Approved,
                 policy_action: Some(PolicyAction::RequireApproval),
                 policy_rule: Some("Protect main".into()),
+                actor_id: None,
+                actor_name: None,
                 created_at: now,
             })
             .await
@@ -1387,6 +1720,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pruned, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_identity_sessions_pats_audit_and_templates_work() {
+        let path = test_db_path("identity-rbac");
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let now = Utc::now();
+
+        let alice = store
+            .upsert_oidc_user(
+                "https://idp.example.com",
+                "sub-alice",
+                "alice",
+                "Alice Admin",
+                Some("alice@example.com"),
+                None,
+                Some(Role::Admin),
+                Role::Viewer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice.role, Role::Admin);
+
+        let updated = store
+            .update_user_role_and_status(alice.id, Some(Role::Developer), None)
+            .await
+            .unwrap();
+        assert_eq!(updated.role, Role::Developer);
+
+        // Session create, resolve, delete
+        let sess = SessionRecord {
+            id: Uuid::new_v4(),
+            user_id: alice.id,
+            token_hash: "sess-hash-1".into(),
+            created_at: now,
+            expires_at: now + ChronoDuration::hours(2),
+            last_seen_at: now,
+            user_agent: Some("test-ua".into()),
+            ip_address: Some("127.0.0.1".into()),
+        };
+        store.create_session(&sess).await.unwrap();
+        let (resolved_sess, resolved_user) = store
+            .resolve_session_by_hash("sess-hash-1")
+            .await
+            .unwrap()
+            .expect("session should resolve");
+        assert_eq!(resolved_sess.id, sess.id);
+        assert_eq!(resolved_user.id, alice.id);
+        assert!(store.delete_session_by_hash("sess-hash-1").await.unwrap());
+        assert!(store.resolve_session_by_hash("sess-hash-1").await.unwrap().is_none());
+
+        // PAT create, resolve, revoke
+        let pat = store
+            .create_api_token(
+                Uuid::new_v4(),
+                alice.id,
+                "CI runner",
+                "burl_pat_abcd",
+                "pat-hash-1",
+                &["jobs:write".into()],
+                Some(now + ChronoDuration::days(30)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.list_user_api_tokens(alice.id).await.unwrap().len(), 1);
+        let (resolved_pat, pat_user) = store
+            .resolve_api_token_by_hash("pat-hash-1")
+            .await
+            .unwrap()
+            .expect("pat should resolve");
+        assert_eq!(resolved_pat.id, pat.id);
+        assert_eq!(pat_user.id, alice.id);
+        assert!(store.revoke_api_token(pat.id, Some(alice.id)).await.unwrap());
+        assert!(store.resolve_api_token_by_hash("pat-hash-1").await.unwrap().is_none());
+
+        // Control-plane audit log
+        let ev = store
+            .append_audit_event(NewControlPlaneAuditEvent {
+                actor_id: Some(alice.id),
+                actor_name: Some("Alice Admin".into()),
+                actor_role: Some(Role::Developer),
+                action: "token.create".into(),
+                target_type: Some("api_token".into()),
+                target_id: Some(pat.id.to_string()),
+                summary: "Created PAT CI runner".into(),
+                metadata: serde_json::json!({"name": "CI runner"}),
+                ip_address: Some("127.0.0.1".into()),
+            })
+            .await
+            .unwrap();
+        let events = store.list_audit_events(Some("token"), None, 50).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, ev.id);
+
+        // User job templates
+        let tpl = UserJobTemplate {
+            id: "tpl-1".into(),
+            user_id: alice.id,
+            name: "Security Audit".into(),
+            description: Some("Check auth".into()),
+            agent: AgentKind::Native,
+            prompt: "Audit auth middleware".into(),
+            model: None,
+            require_approval: true,
+            max_turns: Some(15),
+            max_cost_usd: Some(2.0),
+            visibility: JobVisibility::Private,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_user_template(&tpl).await.unwrap();
+        let tpls = store.list_user_templates(alice.id).await.unwrap();
+        assert_eq!(tpls.len(), 1);
+        assert_eq!(tpls[0].visibility, JobVisibility::Private);
+        assert!(store.delete_user_template(alice.id, "tpl-1").await.unwrap());
+        assert!(store.list_user_templates(alice.id).await.unwrap().is_empty());
 
         let _ = std::fs::remove_file(&path);
     }

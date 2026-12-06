@@ -1,10 +1,12 @@
 mod api;
 mod assets;
 mod audit;
+mod auth;
 mod cli;
 mod manager;
 mod metrics;
 mod notify;
+mod oidc;
 mod pty;
 mod ratelimit;
 mod redact;
@@ -14,9 +16,11 @@ mod workspace;
 
 use crate::api::AppState;
 use crate::audit::{AuditService, AuditWebhookConfig};
+use crate::auth::PresenceTracker;
 use crate::manager::{JobManager, JobManagerConfig};
 use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
+use crate::oidc::{OidcConfig, OidcService};
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
@@ -27,7 +31,7 @@ use axum::http::{header, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
-use burl_core::JobRunner;
+use burl_core::{JobRunner, Role};
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
 use burl_runner_local::LocalWorktreeRunner;
 use burl_store::JobStore;
@@ -256,6 +260,67 @@ struct ServeArgs {
     /// Optional shared secret sent in the `X-Burl-Audit-Secret` header for SIEM webhooks
     #[arg(long, env = "BURL_AUDIT_WEBHOOK_SECRET")]
     audit_webhook_secret: Option<String>,
+
+    // --- Phase 9: Multi-User Identity, Sessions & Enterprise OIDC SSO ---
+    /// OIDC Issuer URL (e.g. https://accounts.google.com, https://corp.okta.com/oauth2/default)
+    #[arg(long, env = "BURL_OIDC_ISSUER_URL")]
+    oidc_issuer_url: Option<String>,
+
+    /// OIDC Client ID
+    #[arg(long, env = "BURL_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
+
+    /// Optional OIDC Client Secret (confidential clients; public PKCE clients may omit)
+    #[arg(long, env = "BURL_OIDC_CLIENT_SECRET")]
+    oidc_client_secret: Option<String>,
+
+    /// Optional explicit OIDC Redirect URI (defaults to `<public-url or request origin>/api/v1/auth/oidc/callback`)
+    #[arg(long, env = "BURL_OIDC_REDIRECT_URL")]
+    oidc_redirect_url: Option<String>,
+
+    /// Display label for the SSO sign-in button in the Web UI (e.g. Okta, GitHub, Google)
+    #[arg(long, env = "BURL_OIDC_PROVIDER_NAME", default_value = "SSO")]
+    oidc_provider_name: String,
+
+    /// Space-separated OIDC scopes requested during SSO sign-in
+    #[arg(
+        long,
+        env = "BURL_OIDC_SCOPES",
+        default_value = "openid profile email groups"
+    )]
+    oidc_scopes: String,
+
+    /// JWT / userinfo claim name carrying group memberships for RBAC role mapping
+    #[arg(long, env = "BURL_OIDC_GROUP_CLAIM", default_value = "groups")]
+    oidc_group_claim: String,
+
+    /// Comma-separated IdP group names mapped to the `admin` role
+    #[arg(long, env = "BURL_OIDC_ADMIN_GROUPS", value_delimiter = ',')]
+    oidc_admin_group: Vec<String>,
+
+    /// Comma-separated IdP group names mapped to the `operator` role
+    #[arg(long, env = "BURL_OIDC_OPERATOR_GROUPS", value_delimiter = ',')]
+    oidc_operator_group: Vec<String>,
+
+    /// Comma-separated IdP group names mapped to the `developer` role
+    #[arg(long, env = "BURL_OIDC_DEVELOPER_GROUPS", value_delimiter = ',')]
+    oidc_developer_group: Vec<String>,
+
+    /// Comma-separated IdP group names mapped to the `approver` role
+    #[arg(long, env = "BURL_OIDC_APPROVER_GROUPS", value_delimiter = ',')]
+    oidc_approver_group: Vec<String>,
+
+    /// Comma-separated IdP group names mapped to the `viewer` role
+    #[arg(long, env = "BURL_OIDC_VIEWER_GROUPS", value_delimiter = ',')]
+    oidc_viewer_group: Vec<String>,
+
+    /// Default RBAC role for newly JIT-provisioned OIDC or trusted-proxy users when no group rule matches
+    #[arg(long, env = "BURL_OIDC_DEFAULT_ROLE", default_value = "developer")]
+    oidc_default_role: String,
+
+    /// Lifetime of browser `HttpOnly` session cookies (e.g. `7d`, `24h`, `12h`)
+    #[arg(long, env = "BURL_SESSION_TTL", default_value = "7d")]
+    session_ttl: String,
 }
 
 /// Parses human-friendly retention durations such as `30d`, `12h`, `45m`, `3600s`, or plain seconds.
@@ -375,10 +440,58 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty());
 
-    let has_auth = token.is_some() || trusted_auth_header.is_some();
+    let default_user_role: Role = args
+        .oidc_default_role
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("invalid --oidc-default-role: {e}"))?;
+    let session_ttl_secs = parse_duration_spec(&args.session_ttl)?.as_secs().max(60) as i64;
+
+    let oidc_issuer_url = args
+        .oidc_issuer_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let oidc_client_id = args
+        .oidc_client_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let oidc_client_secret = args
+        .oidc_client_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let oidc_redirect_url = args
+        .oidc_redirect_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let oidc_service = match (oidc_issuer_url, oidc_client_id) {
+        (Some(issuer_url), Some(client_id)) => Some(Arc::new(OidcService::new(OidcConfig {
+            issuer_url,
+            client_id,
+            client_secret: oidc_client_secret.clone(),
+            redirect_url: oidc_redirect_url,
+            provider_name: if args.oidc_provider_name.trim().is_empty() {
+                "SSO".to_string()
+            } else {
+                args.oidc_provider_name.trim().to_string()
+            },
+            scopes: args.oidc_scopes.trim().to_string(),
+            group_claim: args.oidc_group_claim.trim().to_string(),
+            admin_groups: args.oidc_admin_group.clone(),
+            operator_groups: args.oidc_operator_group.clone(),
+            developer_groups: args.oidc_developer_group.clone(),
+            approver_groups: args.oidc_approver_group.clone(),
+            viewer_groups: args.oidc_viewer_group.clone(),
+            default_role: default_user_role,
+        }))),
+        (Some(_), None) => bail!("--oidc-issuer-url requires --oidc-client-id (BURL_OIDC_CLIENT_ID)"),
+        (None, Some(_)) => bail!("--oidc-client-id requires --oidc-issuer-url (BURL_OIDC_ISSUER_URL)"),
+        (None, None) => None,
+    };
+
+    let has_auth = token.is_some() || trusted_auth_header.is_some() || oidc_service.is_some();
     if !args.host.is_loopback() && !has_auth && !args.allow_insecure_no_auth {
         bail!(
-            "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN) or --trusted-auth-header (BURL_TRUSTED_AUTH_HEADER). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
+            "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN), --trusted-auth-header (BURL_TRUSTED_AUTH_HEADER), or --oidc-issuer-url (BURL_OIDC_ISSUER_URL). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
             args.host
         );
     }
@@ -519,6 +632,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         slack_webhook_url.clone(),
         audit_webhook_url.clone(),
         audit_webhook_secret.clone(),
+        oidc_client_secret.clone(),
     ]
     .into_iter()
     .flatten()
@@ -635,6 +749,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         });
     }
 
+    let presence = PresenceTracker::new();
     let state = AppState {
         manager: Arc::clone(&manager),
         settings: Arc::clone(&settings),
@@ -649,6 +764,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         trusted_proxy_ips: Arc::new(args.trusted_proxy_ips.clone()),
         allowed_origins: Arc::new(allowed_origins.clone()),
         is_loopback_bind: args.host.is_loopback(),
+        oidc: oidc_service.clone(),
+        presence,
+        public_url: public_url.clone(),
+        session_ttl_secs,
+        default_user_role,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).
@@ -679,10 +799,12 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 Method::GET,
                 Method::POST,
                 Method::PUT,
+                Method::PATCH,
                 Method::DELETE,
                 Method::OPTIONS,
             ])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+            .allow_credentials(true);
         app = app.layer(cors);
     }
 
@@ -712,9 +834,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             "Per-IP API rate limiting enabled"
         );
     }
-    if token.is_some() || trusted_auth_header.is_some() {
+    if token.is_some() || trusted_auth_header.is_some() || oidc_service.is_some() {
         info!(
             bearer = token.is_some(),
+            oidc = oidc_service.is_some(),
+            oidc_provider = oidc_service.as_ref().map(|o| o.config().provider_name.as_str()),
             trusted_header = ?trusted_auth_header,
             trusted_proxies = ?args.trusted_proxy_ips,
             "Authentication enabled"

@@ -111,6 +111,8 @@ pub async fn sqlite_append_command_run(
         approval_outcome: entry.approval_outcome,
         policy_action: entry.policy_action,
         policy_rule: entry.policy_rule,
+        actor_id: entry.actor_id,
+        actor_name: entry.actor_name,
         prev_hash,
         entry_hash: String::new(),
     };
@@ -122,12 +124,12 @@ pub async fn sqlite_append_command_run(
             id, job_id, job_title, repo_path, agent, chain_seq, event_seq, turn,
             tool_call_id, tool_name, command, working_dir, started_at, finished_at,
             duration_ms, exit_code, output_excerpt, approval_outcome,
-            policy_action, policy_rule, prev_hash, entry_hash
+            policy_action, policy_rule, actor_id, actor_name, prev_hash, entry_hash
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22
+            ?19, ?20, ?21, ?22, ?23, ?24
         )
         "#,
     )
@@ -151,6 +153,8 @@ pub async fn sqlite_append_command_run(
     .bind(rec.approval_outcome.as_str())
     .bind(rec.policy_action.map(|a| a.as_str()))
     .bind(&rec.policy_rule)
+    .bind(rec.actor_id.map(|u| u.to_string()))
+    .bind(&rec.actor_name)
     .bind(&rec.prev_hash)
     .bind(&rec.entry_hash)
     .execute(&mut *tx)
@@ -197,6 +201,8 @@ pub async fn sqlite_append_file_change(
         approval_outcome: entry.approval_outcome,
         policy_action: entry.policy_action,
         policy_rule: entry.policy_rule,
+        actor_id: entry.actor_id,
+        actor_name: entry.actor_name,
         created_at: entry.created_at,
         prev_hash,
         entry_hash: String::new(),
@@ -209,12 +215,14 @@ pub async fn sqlite_append_file_change(
             id, job_id, job_title, repo_path, agent, chain_seq, event_seq, turn,
             tool_call_id, source, change_kind, path, old_path,
             before_sha256, after_sha256, added_lines, removed_lines, diff_patch,
-            approval_outcome, policy_action, policy_rule, created_at, prev_hash, entry_hash
+            approval_outcome, policy_action, policy_rule, actor_id, actor_name,
+            created_at, prev_hash, entry_hash
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22, ?23, ?24
+            ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26
         )
         "#,
     )
@@ -239,6 +247,8 @@ pub async fn sqlite_append_file_change(
     .bind(rec.approval_outcome.as_str())
     .bind(rec.policy_action.map(|a| a.as_str()))
     .bind(&rec.policy_rule)
+    .bind(rec.actor_id.map(|u| u.to_string()))
+    .bind(&rec.actor_name)
     .bind(rec.created_at.to_rfc3339())
     .bind(&rec.prev_hash)
     .bind(&rec.entry_hash)
@@ -288,6 +298,8 @@ pub async fn pg_append_command_run(pool: &PgPool, entry: NewCommandRun) -> Resul
         approval_outcome: entry.approval_outcome,
         policy_action: entry.policy_action,
         policy_rule: entry.policy_rule,
+        actor_id: entry.actor_id,
+        actor_name: entry.actor_name,
         prev_hash,
         entry_hash: String::new(),
     };
@@ -299,12 +311,12 @@ pub async fn pg_append_command_run(pool: &PgPool, entry: NewCommandRun) -> Resul
             id, job_id, job_title, repo_path, agent, chain_seq, event_seq, turn,
             tool_call_id, tool_name, command, working_dir, started_at, finished_at,
             duration_ms, exit_code, output_excerpt, approval_outcome,
-            policy_action, policy_rule, prev_hash, entry_hash
+            policy_action, policy_rule, actor_id, actor_name, prev_hash, entry_hash
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9, $10, $11, $12, $13, $14,
             $15, $16, $17, $18,
-            $19, $20, $21, $22
+            $19, $20, $21, $22, $23, $24
         )
         "#,
     )
@@ -328,6 +340,8 @@ pub async fn pg_append_command_run(pool: &PgPool, entry: NewCommandRun) -> Resul
     .bind(rec.approval_outcome.as_str())
     .bind(rec.policy_action.map(|a| a.as_str()))
     .bind(&rec.policy_rule)
+    .bind(rec.actor_id.map(|u| u.to_string()))
+    .bind(&rec.actor_name)
     .bind(&rec.prev_hash)
     .bind(&rec.entry_hash)
     .execute(&mut *tx)
@@ -377,6 +391,8 @@ pub async fn pg_append_file_change(pool: &PgPool, entry: NewFileChange) -> Resul
         approval_outcome: entry.approval_outcome,
         policy_action: entry.policy_action,
         policy_rule: entry.policy_rule,
+        actor_id: entry.actor_id,
+        actor_name: entry.actor_name,
         created_at: entry.created_at,
         prev_hash,
         entry_hash: String::new(),
@@ -389,12 +405,14 @@ pub async fn pg_append_file_change(pool: &PgPool, entry: NewFileChange) -> Resul
             id, job_id, job_title, repo_path, agent, chain_seq, event_seq, turn,
             tool_call_id, source, change_kind, path, old_path,
             before_sha256, after_sha256, added_lines, removed_lines, diff_patch,
-            approval_outcome, policy_action, policy_rule, created_at, prev_hash, entry_hash
+            approval_outcome, policy_action, policy_rule, actor_id, actor_name,
+            created_at, prev_hash, entry_hash
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9, $10, $11, $12, $13,
             $14, $15, $16, $17, $18,
-            $19, $20, $21, $22, $23, $24
+            $19, $20, $21, $22, $23,
+            $24, $25, $26
         )
         "#,
     )
@@ -419,6 +437,8 @@ pub async fn pg_append_file_change(pool: &PgPool, entry: NewFileChange) -> Resul
     .bind(rec.approval_outcome.as_str())
     .bind(rec.policy_action.map(|a| a.as_str()))
     .bind(&rec.policy_rule)
+    .bind(rec.actor_id.map(|u| u.to_string()))
+    .bind(&rec.actor_name)
     .bind(rec.created_at.to_rfc3339())
     .bind(&rec.prev_hash)
     .bind(&rec.entry_hash)
@@ -764,6 +784,8 @@ fn sqlite_row_to_cmd(row: sqlx::sqlite::SqliteRow) -> Result<JobCommandRun> {
         approval_outcome: ApprovalOutcome::parse(&approval_str),
         policy_action: policy_action_str.as_deref().and_then(PolicyAction::parse),
         policy_rule: row.get("policy_rule"),
+        actor_id: row.try_get::<Option<String>, _>("actor_id").ok().flatten().and_then(|s| Uuid::parse_str(&s).ok()),
+        actor_name: row.try_get::<Option<String>, _>("actor_name").ok().flatten(),
         prev_hash: row.get("prev_hash"),
         entry_hash: row.get("entry_hash"),
     })
@@ -803,6 +825,8 @@ fn sqlite_row_to_fc(row: sqlx::sqlite::SqliteRow) -> Result<JobFileChange> {
         approval_outcome: ApprovalOutcome::parse(&approval_str),
         policy_action: policy_action_str.as_deref().and_then(PolicyAction::parse),
         policy_rule: row.get("policy_rule"),
+        actor_id: row.try_get::<Option<String>, _>("actor_id").ok().flatten().and_then(|s| Uuid::parse_str(&s).ok()),
+        actor_name: row.try_get::<Option<String>, _>("actor_name").ok().flatten(),
         created_at: parse_dt(&created_str)?,
         prev_hash: row.get("prev_hash"),
         entry_hash: row.get("entry_hash"),
@@ -842,6 +866,8 @@ fn pg_row_to_cmd(row: sqlx::postgres::PgRow) -> Result<JobCommandRun> {
         approval_outcome: ApprovalOutcome::parse(&approval_str),
         policy_action: policy_action_str.as_deref().and_then(PolicyAction::parse),
         policy_rule: row.get("policy_rule"),
+        actor_id: row.try_get::<Option<String>, _>("actor_id").ok().flatten().and_then(|s| Uuid::parse_str(&s).ok()),
+        actor_name: row.try_get::<Option<String>, _>("actor_name").ok().flatten(),
         prev_hash: row.get("prev_hash"),
         entry_hash: row.get("entry_hash"),
     })
@@ -881,6 +907,8 @@ fn pg_row_to_fc(row: sqlx::postgres::PgRow) -> Result<JobFileChange> {
         approval_outcome: ApprovalOutcome::parse(&approval_str),
         policy_action: policy_action_str.as_deref().and_then(PolicyAction::parse),
         policy_rule: row.get("policy_rule"),
+        actor_id: row.try_get::<Option<String>, _>("actor_id").ok().flatten().and_then(|s| Uuid::parse_str(&s).ok()),
+        actor_name: row.try_get::<Option<String>, _>("actor_name").ok().flatten(),
         created_at: parse_dt(&created_str)?,
         prev_hash: row.get("prev_hash"),
         entry_hash: row.get("entry_hash"),

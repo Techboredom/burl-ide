@@ -1,8 +1,10 @@
 use crate::migrations::{self, AppliedMigration};
 use crate::StoreMetricsSnapshot;
 use burl_core::{
-    AgentKind, AuditQueryFilter, BurlError, EventPayload, Job, JobAuditSummary, JobCommandRun,
-    JobEvent, JobFileChange, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, Result,
+    AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError, ControlPlaneAuditEvent, EventPayload,
+    Job, JobAuditSummary, JobCommandRun, JobEvent, JobFileChange, JobStatus, JobVisibility,
+    NewCommandRun, NewControlPlaneAuditEvent, NewFileChange, NoticeLevel, Result, Role,
+    SessionRecord, User, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -48,12 +50,20 @@ pub enum ControlCommand {
     Steer {
         job_id: Uuid,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_name: Option<String>,
     },
     ResolveApproval {
         job_id: Uuid,
         request_id: String,
         approved: bool,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_name: Option<String>,
     },
 }
 
@@ -313,13 +323,15 @@ impl PostgresStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval, max_turns, max_cost_usd
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
                 $11, $12, $13, $14, $15,
                 $16, $17, $18, $19, $20,
-                $21, $22, $23, $24
+                $21, $22, $23, $24,
+                $25, $26, $27
             )
             "#,
         )
@@ -347,6 +359,9 @@ impl PostgresStore {
         .bind(job.require_approval)
         .bind(job.max_turns.map(|v| v as i32))
         .bind(job.max_cost_usd)
+        .bind(job.created_by.map(|u| u.to_string()))
+        .bind(&job.created_by_name)
+        .bind(job.visibility.as_str())
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("postgres create_job failed: {e}")))?;
@@ -365,7 +380,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             FROM jobs
             WHERE id = $1
             "#,
@@ -387,7 +403,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -860,6 +877,113 @@ impl PostgresStore {
         crate::audit::pg_prune_audit_records_before(&self.pool, cutoff).await
     }
 
+    pub async fn create_user(&self, user: &User) -> Result<()> {
+        crate::identity::pg_create_user(&self.pool, user).await
+    }
+    pub async fn get_user(&self, id: Uuid) -> Result<Option<User>> {
+        crate::identity::pg_get_user(&self.pool, id).await
+    }
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
+        crate::identity::pg_get_user_by_username(&self.pool, username).await
+    }
+    pub async fn get_user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
+        crate::identity::pg_get_user_by_oidc(&self.pool, issuer, subject).await
+    }
+    pub async fn list_users(&self) -> Result<Vec<User>> {
+        crate::identity::pg_list_users(&self.pool).await
+    }
+    pub async fn update_user_role_and_status(
+        &self,
+        id: Uuid,
+        role: Option<Role>,
+        disabled: Option<bool>,
+    ) -> Result<User> {
+        crate::identity::pg_update_user_role_and_status(&self.pool, id, role, disabled).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        preferred_username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        avatar_url: Option<&str>,
+        mapped_role: Option<Role>,
+        default_role: Role,
+    ) -> Result<User> {
+        crate::identity::pg_upsert_oidc_user(
+            &self.pool, issuer, subject, preferred_username, display_name, email, avatar_url,
+            mapped_role, default_role,
+        )
+        .await
+    }
+    pub async fn ensure_local_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        default_role: Role,
+    ) -> Result<User> {
+        crate::identity::pg_ensure_local_user(&self.pool, username, display_name, email, default_role).await
+    }
+    pub async fn create_session(&self, session: &SessionRecord) -> Result<()> {
+        crate::identity::pg_create_session(&self.pool, session).await
+    }
+    pub async fn resolve_session_by_hash(&self, token_hash: &str) -> Result<Option<(SessionRecord, User)>> {
+        crate::identity::pg_resolve_session_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn delete_session_by_hash(&self, token_hash: &str) -> Result<bool> {
+        crate::identity::pg_delete_session_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64> {
+        crate::identity::pg_delete_user_sessions(&self.pool, user_id).await
+    }
+    pub async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<u64> {
+        crate::identity::pg_prune_expired_sessions(&self.pool, now).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_api_token(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        name: &str,
+        token_prefix: &str,
+        token_hash: &str,
+        scopes: &[String],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ApiTokenPublic> {
+        crate::identity::pg_create_api_token(&self.pool, id, user_id, name, token_prefix, token_hash, scopes, expires_at).await
+    }
+    pub async fn list_user_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenPublic>> {
+        crate::identity::pg_list_user_api_tokens(&self.pool, user_id).await
+    }
+    pub async fn resolve_api_token_by_hash(&self, token_hash: &str) -> Result<Option<(ApiTokenPublic, User)>> {
+        crate::identity::pg_resolve_api_token_by_hash(&self.pool, token_hash).await
+    }
+    pub async fn revoke_api_token(&self, token_id: Uuid, owner_filter: Option<Uuid>) -> Result<bool> {
+        crate::identity::pg_revoke_api_token(&self.pool, token_id, owner_filter).await
+    }
+    pub async fn append_audit_event(&self, entry: NewControlPlaneAuditEvent) -> Result<ControlPlaneAuditEvent> {
+        crate::identity::pg_append_audit_event(&self.pool, entry).await
+    }
+    pub async fn list_audit_events(
+        &self,
+        action: Option<&str>,
+        actor: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ControlPlaneAuditEvent>> {
+        crate::identity::pg_list_audit_events(&self.pool, action, actor, limit).await
+    }
+    pub async fn list_user_templates(&self, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
+        crate::identity::pg_list_user_templates(&self.pool, user_id).await
+    }
+    pub async fn upsert_user_template(&self, tpl: &UserJobTemplate) -> Result<UserJobTemplate> {
+        crate::identity::pg_upsert_user_template(&self.pool, tpl).await
+    }
+    pub async fn delete_user_template(&self, user_id: Uuid, template_id: &str) -> Result<bool> {
+        crate::identity::pg_delete_user_template(&self.pool, user_id, template_id).await
+    }
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
@@ -910,6 +1034,20 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
         require_approval,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        created_by: row
+            .try_get::<Option<String>, _>("created_by")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(&s).ok()),
+        created_by_name: row
+            .try_get::<Option<String>, _>("created_by_name")
+            .ok()
+            .flatten(),
+        visibility: row
+            .try_get::<String, _>("visibility")
+            .ok()
+            .and_then(|s| JobVisibility::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -973,6 +1111,8 @@ mod tests {
             request_id: "req-1".to_string(),
             approved: true,
             note: Some("Looks safe".to_string()),
+            actor_id: None,
+            actor_name: None,
         };
         let ctrl_payload = encode_control_notify(origin, &ctrl_cmd).unwrap();
         let parsed_ctrl = parse_pg_notification(PG_CHANNEL_CONTROL, &ctrl_payload).unwrap();
@@ -987,6 +1127,8 @@ mod tests {
         let steer_cmd = ControlCommand::Steer {
             job_id,
             message: "Focus on unit tests".to_string(),
+            actor_id: None,
+            actor_name: None,
         };
         let steer_payload = encode_control_notify(origin, &steer_cmd).unwrap();
         assert_eq!(
@@ -1001,6 +1143,8 @@ mod tests {
         let huge_steer = ControlCommand::Steer {
             job_id,
             message: "x".repeat(MAX_PG_NOTIFY_BYTES + 100),
+            actor_id: None,
+            actor_name: None,
         };
         assert!(encode_control_notify(origin, &huge_steer).is_err());
 

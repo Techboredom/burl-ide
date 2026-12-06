@@ -1,6 +1,13 @@
 use crate::audit;
+use crate::auth::{
+    build_clear_oidc_state_cookie, build_clear_session_cookie, build_oidc_state_cookie,
+    build_session_cookie, extract_cookie, generate_pat, generate_random_token, hash_token,
+    is_https_request, record_control_audit, PresenceGuard, PresenceTracker, OIDC_STATE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+};
 use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
+use crate::oidc::OidcService;
 use crate::pty::{PtyManager, PtySession};
 use crate::ratelimit::IpRateLimiter;
 use crate::repos::{self, CloneRepoRequest};
@@ -9,24 +16,28 @@ use crate::settings::{
     UpsertPolicyRuleRequest, UpsertRuntimeConfigRequest, WriteCliConfigRequest,
 };
 use crate::workspace::{
-    self, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
+    self, GitAuthor, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
     GitPathRequest, MkdirRequest, RenamePathRequest, WriteFileRequest,
 };
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use burl_core::{
-    constant_time_eq, AgentKind, ApprovalDecisionRequest, AuditQueryFilter, BurlError,
-    CreateJobRequest, JobEvent, NoticeLevel, RemoteTerminal, ResumeJobRequest, SteerJobRequest,
+    constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
+    AuthMethod, BurlError, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
+    NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, Role, SessionRecord,
+    SteerJobRequest, User, UserJobTemplate,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
+use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -51,6 +62,17 @@ pub struct AppState {
     pub trusted_proxy_ips: Arc<Vec<IpAddr>>,
     pub allowed_origins: Arc<Vec<String>>,
     pub is_loopback_bind: bool,
+    pub oidc: Option<Arc<OidcService>>,
+    pub presence: PresenceTracker,
+    pub public_url: Option<String>,
+    pub session_ttl_secs: i64,
+    pub default_user_role: Role,
+}
+
+impl AppState {
+    pub fn auth_required(&self) -> bool {
+        self.auth_token.is_some() || self.trusted_auth_header.is_some() || self.oidc.is_some()
+    }
 }
 
 fn metrics_subrouter(state: &AppState) -> Router<AppState> {
@@ -71,12 +93,34 @@ pub fn metrics_router(state: AppState) -> Router {
 }
 
 pub fn router(state: AppState) -> Router {
+    let auth_public = Router::new()
+        .route("/auth/oidc/login", get(oidc_login))
+        .route("/auth/oidc/callback", get(oidc_callback))
+        .route("/auth/token-login", post(token_login))
+        .route("/auth/logout", post(logout))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ));
+
     let protected = Router::new()
         .route("/info", get(server_info))
+        .route("/me", get(get_me))
+        .route("/me/tokens", get(list_my_tokens).post(create_my_token))
+        .route("/me/tokens/{id}", delete(revoke_my_token))
+        .route(
+            "/me/templates",
+            get(list_my_templates).post(upsert_my_template),
+        )
+        .route("/me/templates/{id}", delete(delete_my_template))
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/{id}/role", patch(update_user_role))
+        .route("/audit/events", get(list_control_plane_audit_events))
         .route("/notifications/test", post(test_notifications))
         .route("/agents", get(list_agents))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}", get(get_job).delete(delete_job))
+        .route("/jobs/{id}/presence", get(get_job_presence))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/resume", post(resume_job))
@@ -138,10 +182,7 @@ pub fn router(state: AppState) -> Router {
             get(read_cli_config).put(write_cli_config),
         )
         .route("/settings/cli-config/{tool}/sync", post(sync_cli_config))
-        .route(
-            "/settings/policies",
-            get(list_policies).post(upsert_policy),
-        )
+        .route("/settings/policies", get(list_policies).post(upsert_policy))
         .route("/settings/policies/reset", post(reset_policies))
         .route("/settings/policies/{id}", delete(delete_policy))
         .route("/jobs/{id}/terminal", get(terminal_ws))
@@ -160,6 +201,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
         .merge(metrics_subrouter(&state))
+        .merge(auth_public)
         .merge(protected)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -192,13 +234,14 @@ fn is_loopback_authority(authority: &str) -> bool {
 }
 
 /// Only enforce strict loopback-only `Host` checking when bound to loopback WITHOUT any auth
-/// configured (neither Bearer token nor trusted proxy auth header).
+/// configured (neither Bearer token, trusted proxy auth header, nor OIDC SSO).
 fn should_enforce_loopback_host_guard(
     is_loopback_bind: bool,
     has_auth_token: bool,
     has_trusted_auth_header: bool,
+    has_oidc: bool,
 ) -> bool {
-    is_loopback_bind && !has_auth_token && !has_trusted_auth_header
+    is_loopback_bind && !has_auth_token && !has_trusted_auth_header && !has_oidc
 }
 
 fn origin_is_allowed(
@@ -259,6 +302,7 @@ async fn origin_and_host_guard(
         state.is_loopback_bind,
         state.auth_token.is_some(),
         state.trusted_auth_header.is_some(),
+        state.oidc.is_some(),
     ) {
         let host_ok = host_header.is_some_and(is_loopback_authority);
         if !host_ok {
@@ -327,7 +371,9 @@ async fn rate_limit_middleware(
     let mut remaining_header: Option<HeaderValue> = None;
     if state.rate_limiter.is_enabled() {
         if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            let client_ip = state.rate_limiter.extract_client_ip(ci.0.ip(), req.headers());
+            let client_ip = state
+                .rate_limiter
+                .extract_client_ip(ci.0.ip(), req.headers());
             let decision = state.rate_limiter.check(client_ip);
             if !decision.allowed {
                 state.metrics.inc_http_rate_limited();
@@ -358,72 +404,1099 @@ async fn rate_limit_middleware(
     resp
 }
 
-async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if state.auth_token.is_none() && state.trusted_auth_header.is_none() {
-        return next.run(req).await;
+fn extract_bearer_or_ws_token(req: &Request) -> Option<String> {
+    if let Some(tok) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return Some(tok.to_string());
     }
 
-    // 1. Trusted reverse-proxy identity header (ONLY honored from explicitly trusted proxy IPs)
-    if let Some(trusted_header) = state.trusted_auth_header.as_deref() {
-        let peer_trusted = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| state.trusted_proxy_ips.contains(&ci.0.ip()));
-
-        if peer_trusted {
-            let trusted_ok = req
-                .headers()
-                .get(trusted_header)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| !v.trim().is_empty());
-            if trusted_ok {
-                return next.run(req).await;
+    // Legacy / CLI fallback: allow `?token=<secret>` only on WebSocket upgrade handshakes
+    // (browser sessions authenticate via `HttpOnly` `burl_session` cookies automatically).
+    if is_websocket_upgrade(req) {
+        if let Some(q) = req.uri().query() {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "token" && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
+                    }
+                }
             }
         }
     }
 
-    // 2. Constant-time Bearer token check (`Authorization: Bearer <token>`)
-    if let Some(expected) = state.auth_token.as_deref() {
-        let header_ok = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
-
-        if header_ok {
-            return next.run(req).await;
-        }
-
-        // Only allow `?token=<secret>` query parameter on WebSocket upgrade handshakes
-        // (since browser `WebSocket` API cannot set custom `Authorization` headers).
-        if is_websocket_upgrade(&req) {
-            let query_ok = req.uri().query().is_some_and(|q| {
-                q.split('&').any(|pair| {
-                    pair.split_once('=').is_some_and(|(k, v)| {
-                        k == "token" && constant_time_eq(v.as_bytes(), expected.as_bytes())
-                    })
-                })
-            });
-
-            if query_ok {
-                return next.run(req).await;
-            }
-        }
-    }
-
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({ "error": "unauthorized" })),
-    )
-        .into_response()
+    None
 }
+
+fn extract_client_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Option<String> {
+    peer.map(|addr| {
+        state
+            .rate_limiter
+            .extract_client_ip(addr.ip(), headers)
+            .to_string()
+    })
+}
+
+async fn resolve_bearer_actor(state: &AppState, raw_token: &str) -> Option<ActorContext> {
+    let store = state.manager.store();
+
+    // 1. Personal Access Token (`burl_pat_...` or any stored PAT hash)
+    let token_hash = hash_token(raw_token);
+    if let Ok(Some((_pat, user))) = store.resolve_api_token_by_hash(&token_hash).await {
+        if !user.disabled {
+            return Some(ActorContext::from_user(&user, AuthMethod::ApiToken));
+        }
+        return None;
+    }
+
+    // 2. Static server admin token (`--token` / `BURL_TOKEN`)
+    if let Some(expected) = state.auth_token.as_deref() {
+        if constant_time_eq(raw_token.as_bytes(), expected.as_bytes()) {
+            let actor = match store
+                .ensure_local_user("admin", "Admin", None, Role::Admin)
+                .await
+            {
+                Ok(u) if !u.disabled => ActorContext::from_user(&u, AuthMethod::StaticToken),
+                _ => ActorContext::synthetic_admin(AuthMethod::StaticToken),
+            };
+            return Some(actor);
+        }
+    }
+
+    None
+}
+
+async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let store = state.manager.store();
+    let mut resolved: Option<ActorContext> = None;
+
+    // 1. Session cookie (`burl_session`, HttpOnly)
+    if let Some(cookie_tok) = extract_cookie(req.headers(), SESSION_COOKIE_NAME) {
+        let hash = hash_token(&cookie_tok);
+        if let Ok(Some((_session, user))) = store.resolve_session_by_hash(&hash).await {
+            if !user.disabled {
+                resolved = Some(ActorContext::from_user(&user, AuthMethod::SessionCookie));
+            }
+        }
+    }
+
+    // 2. Explicit Bearer token / WS `?token=` (PAT or static `--token`)
+    if resolved.is_none() {
+        if let Some(raw_token) = extract_bearer_or_ws_token(&req) {
+            if let Some(actor) = resolve_bearer_actor(&state, &raw_token).await {
+                resolved = Some(actor);
+            } else {
+                // If the caller explicitly presented a Bearer token and it is invalid/revoked/disabled,
+                // reject immediately rather than falling back to loopback admin.
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "unauthorized: invalid or revoked token" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 3. Trusted reverse-proxy identity header (ONLY honored from explicitly trusted proxy IPs)
+    if resolved.is_none() {
+        if let Some(trusted_header) = state.trusted_auth_header.as_deref() {
+            let peer_trusted = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .is_some_and(|ci| state.trusted_proxy_ips.contains(&ci.0.ip()));
+
+            if peer_trusted {
+                if let Some(raw_ident) = req
+                    .headers()
+                    .get(trusted_header)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let username = raw_ident.to_ascii_lowercase();
+                    let email = if raw_ident.contains('@') {
+                        Some(raw_ident)
+                    } else {
+                        None
+                    };
+                    let display_name = raw_ident
+                        .split('@')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(raw_ident);
+                    let default_role = match store.list_users().await {
+                        Ok(users) if users.is_empty() => Role::Admin,
+                        _ => state.default_user_role,
+                    };
+                    match store
+                        .ensure_local_user(&username, display_name, email, default_role)
+                        .await
+                    {
+                        Ok(user) if !user.disabled => {
+                            resolved =
+                                Some(ActorContext::from_user(&user, AuthMethod::TrustedProxy));
+                        }
+                        Ok(_) => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({ "error": "account is disabled" })),
+                            )
+                                .into_response();
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to provision trusted-proxy user");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Zero-config loopback single-user mode (no auth flags configured)
+    if resolved.is_none() && !state.auth_required() {
+        let actor = match store
+            .ensure_local_user("local", "Local Admin", None, Role::Admin)
+            .await
+        {
+            Ok(u) if !u.disabled => ActorContext::from_user(&u, AuthMethod::Loopback),
+            _ => ActorContext::synthetic_admin(AuthMethod::Loopback),
+        };
+        resolved = Some(actor);
+    }
+
+    let Some(actor) = resolved else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    };
+
+    req.extensions_mut().insert(actor);
+    next.run(req).await
+}
+
+// ---------------------------------------------------------------------------
+// RBAC & Ownership Helpers
+// ---------------------------------------------------------------------------
+
+fn actor_git_author(actor: &ActorContext) -> GitAuthor {
+    let email = actor
+        .email
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| format!("{}@burl.local", actor.username));
+    GitAuthor {
+        name: actor.display_name.clone(),
+        email,
+    }
+}
+
+fn require_create_jobs(actor: &ActorContext) -> Result<(), ApiError> {
+    if actor.role.can_create_jobs() {
+        Ok(())
+    } else {
+        Err(ApiError(BurlError::Forbidden(format!(
+            "role '{}' cannot create jobs",
+            actor.role
+        ))))
+    }
+}
+
+fn require_system_admin(actor: &ActorContext) -> Result<(), ApiError> {
+    if actor.role.can_manage_system() {
+        Ok(())
+    } else {
+        Err(ApiError(BurlError::Forbidden(format!(
+            "role '{}' cannot manage team settings or view control-plane audit logs",
+            actor.role
+        ))))
+    }
+}
+
+fn require_user_admin(actor: &ActorContext) -> Result<(), ApiError> {
+    if actor.role.can_manage_users() {
+        Ok(())
+    } else {
+        Err(ApiError(BurlError::Forbidden(format!(
+            "role '{}' cannot manage users or RBAC role assignments (Admin required)",
+            actor.role
+        ))))
+    }
+}
+
+fn actor_can_view_job(actor: &ActorContext, job: &Job) -> bool {
+    actor
+        .role
+        .can_view_job(job.visibility, actor.owns_job(job.created_by))
+}
+
+async fn load_job_for_view(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<Job, ApiError> {
+    let job = state
+        .manager
+        .store()
+        .get_job(id)
+        .await?
+        .ok_or(BurlError::JobNotFound(id))?;
+    if !actor_can_view_job(actor, &job) {
+        return Err(ApiError(BurlError::Forbidden(
+            "you do not have permission to view this private job".to_string(),
+        )));
+    }
+    Ok(job)
+}
+
+async fn load_job_for_write(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<Job, ApiError> {
+    let job = load_job_for_view(state, actor, id).await?;
+    let is_owner = actor.owns_job(job.created_by);
+    if !actor.role.can_write_job(is_owner) {
+        return Err(ApiError(BurlError::Forbidden(format!(
+            "role '{}' cannot modify this job or workspace",
+            actor.role
+        ))));
+    }
+    Ok(job)
+}
+
+async fn load_job_for_approve_or_halt(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<Job, ApiError> {
+    let job = load_job_for_view(state, actor, id).await?;
+    let is_owner = actor.owns_job(job.created_by);
+    if !actor.role.can_approve_or_halt_job(job.visibility, is_owner) {
+        return Err(ApiError(BurlError::Forbidden(format!(
+            "role '{}' cannot approve, pause, or cancel this job",
+            actor.role
+        ))));
+    }
+    Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9A / 9C: OIDC SSO, Session Cookie Login & Logout
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct OidcLoginQuery {
+    return_to: Option<String>,
+}
+
+fn sanitize_return_to(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim) else {
+        return "/".to_string();
+    };
+    if s.starts_with('/') && !s.starts_with("//") && !s.contains('\\') {
+        s.to_string()
+    } else {
+        "/".to_string()
+    }
+}
+
+fn compute_oidc_redirect_uri(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+    if let Some(oidc) = &state.oidc {
+        if let Some(explicit) = oidc
+            .config()
+            .redirect_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(explicit.to_string());
+        }
+    }
+    if let Some(pub_url) = state.public_url.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(format!(
+            "{}/api/v1/auth/oidc/callback",
+            pub_url.trim_end_matches('/')
+        ));
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            ApiError(BurlError::InvalidRequest(
+                "cannot infer OIDC redirect_uri without Host header or --oidc-redirect-url"
+                    .to_string(),
+            ))
+        })?;
+    let scheme = if is_https_request(headers, state.public_url.as_deref()) {
+        "https"
+    } else {
+        "http"
+    };
+    Ok(format!("{scheme}://{host}/api/v1/auth/oidc/callback"))
+}
+
+async fn oidc_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OidcLoginQuery>,
+) -> Result<Response, ApiError> {
+    let Some(oidc) = &state.oidc else {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "OIDC SSO is not configured on this server".to_string(),
+        )));
+    };
+    let redirect_uri = compute_oidc_redirect_uri(&state, &headers)?;
+    let return_to = sanitize_return_to(query.return_to.as_deref());
+    let (authorize_url, state_token) = oidc.start_login(redirect_uri, Some(return_to)).await?;
+    let secure = is_https_request(&headers, state.public_url.as_deref());
+    let cookie = build_oidc_state_cookie(&state_token, secure);
+
+    let mut resp = Redirect::temporary(&authorize_url).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct OidcCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn oidc_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<OidcCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let Some(oidc) = &state.oidc else {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "OIDC SSO is not configured on this server".to_string(),
+        )));
+    };
+    let secure = is_https_request(&headers, state.public_url.as_deref());
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+
+    if let Some(err) = query.error.as_deref().filter(|s| !s.is_empty()) {
+        let desc = query.error_description.as_deref().unwrap_or(err);
+        warn!(error = %err, description = %desc, "OIDC provider returned auth error");
+        let mut resp = Redirect::temporary("/?auth_error=oidc_denied").into_response();
+        if let Ok(val) = HeaderValue::from_str(&build_clear_oidc_state_cookie(secure)) {
+            resp.headers_mut().append(header::SET_COOKIE, val);
+        }
+        return Ok(resp);
+    }
+
+    let code = query.code.as_deref().unwrap_or("").trim();
+    let state_param = query.state.as_deref().unwrap_or("").trim();
+    if code.is_empty() || state_param.is_empty() {
+        return Err(ApiError(BurlError::Unauthorized(
+            "missing OIDC code or state parameter".to_string(),
+        )));
+    }
+
+    let state_cookie = extract_cookie(&headers, OIDC_STATE_COOKIE_NAME);
+    let (claims, return_to) = oidc
+        .complete_callback(code, state_param, state_cookie.as_deref())
+        .await?;
+
+    let store = state.manager.store();
+    let user = store
+        .upsert_oidc_user(
+            &claims.issuer,
+            &claims.subject,
+            &claims.username,
+            &claims.display_name,
+            claims.email.as_deref(),
+            claims.avatar_url.as_deref(),
+            claims.mapped_role,
+            oidc.config().default_role,
+        )
+        .await?;
+
+    if user.disabled {
+        return Err(ApiError(BurlError::Forbidden(
+            "your account has been disabled by an administrator".to_string(),
+        )));
+    }
+
+    let session_tok = generate_random_token(32)?;
+    let now = Utc::now();
+    let session = SessionRecord {
+        id: Uuid::new_v4(),
+        user_id: user.id,
+        token_hash: hash_token(&session_tok),
+        created_at: now,
+        expires_at: now + ChronoDuration::seconds(state.session_ttl_secs),
+        last_seen_at: now,
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(240).collect()),
+        ip_address: ip.clone(),
+    };
+    store.create_session(&session).await?;
+
+    let actor = ActorContext::from_user(&user, AuthMethod::SessionCookie);
+    record_control_audit(
+        store,
+        Some(&actor),
+        "auth.oidc_login",
+        Some("user"),
+        Some(&user.id.to_string()),
+        format!(
+            "OIDC login via {} ({}, role={})",
+            oidc.config().provider_name,
+            user.username,
+            user.role
+        ),
+        serde_json::json!({
+            "issuer": claims.issuer,
+            "groups": claims.groups,
+            "role": user.role,
+        }),
+        ip,
+    )
+    .await;
+
+    let target = sanitize_return_to(return_to.as_deref());
+    let mut resp = Redirect::temporary(&target).into_response();
+    if let Ok(val) = HeaderValue::from_str(&build_session_cookie(
+        &session_tok,
+        state.session_ttl_secs,
+        secure,
+    )) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&build_clear_oidc_state_cookie(secure)) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct TokenLoginRequest {
+    token: String,
+}
+
+async fn token_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<TokenLoginRequest>,
+) -> Result<Response, ApiError> {
+    let raw = req.token.trim();
+    if raw.is_empty() {
+        return Err(ApiError(BurlError::Unauthorized(
+            "token cannot be empty".to_string(),
+        )));
+    }
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    let Some(actor) = resolve_bearer_actor(&state, raw).await else {
+        record_control_audit(
+            state.manager.store(),
+            None,
+            "auth.token_login_failed",
+            None,
+            None,
+            "Failed token login attempt",
+            serde_json::json!({}),
+            ip,
+        )
+        .await;
+        return Err(ApiError(BurlError::Unauthorized(
+            "invalid or revoked token".to_string(),
+        )));
+    };
+
+    let Some(user_id) = actor.user_id else {
+        return Err(ApiError(BurlError::Unauthorized(
+            "token does not map to a persisted user".to_string(),
+        )));
+    };
+
+    let session_tok = generate_random_token(32)?;
+    let now = Utc::now();
+    let session = SessionRecord {
+        id: Uuid::new_v4(),
+        user_id,
+        token_hash: hash_token(&session_tok),
+        created_at: now,
+        expires_at: now + ChronoDuration::seconds(state.session_ttl_secs),
+        last_seen_at: now,
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(240).collect()),
+        ip_address: ip.clone(),
+    };
+    state.manager.store().create_session(&session).await?;
+
+    let mut session_actor = actor.clone();
+    session_actor.auth_method = AuthMethod::SessionCookie;
+
+    record_control_audit(
+        state.manager.store(),
+        Some(&session_actor),
+        "auth.token_login",
+        Some("user"),
+        Some(&user_id.to_string()),
+        format!(
+            "Browser session established via token for {}",
+            session_actor.username
+        ),
+        serde_json::json!({ "role": session_actor.role }),
+        ip,
+    )
+    .await;
+
+    let secure = is_https_request(&headers, state.public_url.as_deref());
+    let cookie = build_session_cookie(&session_tok, state.session_ttl_secs, secure);
+    let mut resp = (
+        StatusCode::OK,
+        Json(serde_json::json!({ "user": session_actor })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    let store = state.manager.store();
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+
+    if let Some(cookie_tok) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let hash = hash_token(&cookie_tok);
+        if let Ok(Some((_session, user))) = store.resolve_session_by_hash(&hash).await {
+            let actor = ActorContext::from_user(&user, AuthMethod::SessionCookie);
+            record_control_audit(
+                store,
+                Some(&actor),
+                "auth.logout",
+                Some("user"),
+                Some(&user.id.to_string()),
+                format!("User {} signed out", user.username),
+                serde_json::json!({}),
+                ip,
+            )
+            .await;
+        }
+        let _ = store.delete_session_by_hash(&hash).await;
+    }
+
+    let secure = is_https_request(&headers, state.public_url.as_deref());
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9A / 9B: Self-Service Profile, PATs, Per-User Templates, Users & Audit
+// ---------------------------------------------------------------------------
+
+async fn get_me(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "user": actor,
+        "permissions": {
+            "can_create_jobs": actor.role.can_create_jobs(),
+            "can_manage_system": actor.role.can_manage_system(),
+            "can_manage_users": actor.role.can_manage_users(),
+        },
+        "auth_required": state.auth_required(),
+        "oidc_enabled": state.oidc.is_some(),
+        "oidc_provider_name": state.oidc.as_ref().map(|o| o.config().provider_name.as_str()),
+    }))
+}
+
+async fn list_my_tokens(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Ok(Json(serde_json::json!({ "tokens": [] })));
+    };
+    let tokens = state.manager.store().list_user_api_tokens(user_id).await?;
+    Ok(Json(serde_json::json!({ "tokens": tokens })))
+}
+
+#[derive(Deserialize)]
+struct CreatePatRequest {
+    name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    /// Optional lifetime in days (omit for non-expiring token).
+    expires_in_days: Option<i64>,
+}
+
+async fn create_my_token(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreatePatRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Err(ApiError(BurlError::InvalidState(
+            "current identity is not backed by a persisted user account".to_string(),
+        )));
+    };
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "token name cannot be empty".to_string(),
+        )));
+    }
+    let expires_at = match req.expires_in_days {
+        Some(days) if days <= 0 => {
+            return Err(ApiError(BurlError::InvalidRequest(
+                "expires_in_days must be greater than zero".to_string(),
+            )));
+        }
+        Some(days) => Some(Utc::now() + ChronoDuration::days(days.min(3650))),
+        None => None,
+    };
+
+    let (plaintext, prefix, token_hash) = generate_pat()?;
+    let id = Uuid::new_v4();
+    let scopes = if req.scopes.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        req.scopes
+    };
+
+    let token = state
+        .manager
+        .store()
+        .create_api_token(id, user_id, name, &prefix, &token_hash, &scopes, expires_at)
+        .await?;
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "token.created",
+        Some("api_token"),
+        Some(&id.to_string()),
+        format!("Created Personal Access Token '{name}' ({prefix}…)"),
+        serde_json::json!({ "prefix": prefix, "expires_at": expires_at }),
+        ip,
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "token": token,
+            "plaintext": plaintext,
+        })),
+    ))
+}
+
+async fn revoke_my_token(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let owner_filter = if actor.role.can_manage_users() {
+        None
+    } else {
+        Some(actor.user_id.ok_or_else(|| {
+            BurlError::Forbidden("cannot revoke token without persisted user identity".to_string())
+        })?)
+    };
+    let revoked = state
+        .manager
+        .store()
+        .revoke_api_token(id, owner_filter)
+        .await?;
+    if !revoked {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "token not found or already revoked".to_string(),
+        )));
+    }
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "token.revoked",
+        Some("api_token"),
+        Some(&id.to_string()),
+        format!("Revoked Personal Access Token {id}"),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_my_templates(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Ok(Json(serde_json::json!({ "templates": [] })));
+    };
+    let templates = state.manager.store().list_user_templates(user_id).await?;
+    Ok(Json(serde_json::json!({ "templates": templates })))
+}
+
+fn default_template_agent() -> AgentKind {
+    AgentKind::ClaudeCode
+}
+
+#[derive(Deserialize)]
+struct UpsertTemplateRequest {
+    id: Option<String>,
+    name: String,
+    description: Option<String>,
+    #[serde(default = "default_template_agent")]
+    agent: AgentKind,
+    prompt: String,
+    model: Option<String>,
+    #[serde(default)]
+    require_approval: bool,
+    max_turns: Option<u32>,
+    max_cost_usd: Option<f64>,
+    #[serde(default)]
+    visibility: JobVisibility,
+}
+
+async fn upsert_my_template(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<UpsertTemplateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Err(ApiError(BurlError::InvalidState(
+            "templates require a persisted user account".to_string(),
+        )));
+    };
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "template name cannot be empty".to_string(),
+        )));
+    }
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let now = Utc::now();
+    let tpl = UserJobTemplate {
+        id,
+        user_id,
+        name,
+        description: req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        agent: req.agent,
+        prompt: req.prompt,
+        model: req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        require_approval: req.require_approval,
+        max_turns: req.max_turns,
+        max_cost_usd: req.max_cost_usd,
+        visibility: req.visibility,
+        created_at: now,
+        updated_at: now,
+    };
+    let saved = state.manager.store().upsert_user_template(&tpl).await?;
+    Ok(Json(serde_json::json!({ "template": saved })))
+}
+
+async fn delete_my_template(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Err(ApiError(BurlError::InvalidState(
+            "templates require a persisted user account".to_string(),
+        )));
+    };
+    state
+        .manager
+        .store()
+        .delete_user_template(user_id, &id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let users = state.manager.store().list_users().await?;
+    Ok(Json(serde_json::json!({ "users": users })))
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    display_name: Option<String>,
+    email: Option<String>,
+    #[serde(default = "default_developer_role")]
+    role: Role,
+    /// When true, immediately mint a one-time Personal Access Token for the new user.
+    #[serde(default)]
+    create_pat: bool,
+    pat_name: Option<String>,
+}
+
+fn default_developer_role() -> Role {
+    Role::Developer
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    require_user_admin(&actor)?;
+    let username = req.username.trim().to_ascii_lowercase();
+    if username.is_empty() || username.contains(char::is_whitespace) {
+        return Err(ApiError(BurlError::InvalidRequest(
+            "username must be non-empty and contain no whitespace".to_string(),
+        )));
+    }
+    let store = state.manager.store();
+    if store.get_user_by_username(&username).await?.is_some() {
+        return Err(ApiError(BurlError::InvalidState(format!(
+            "user '{username}' already exists"
+        ))));
+    }
+    let display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+    let user = User {
+        id: Uuid::new_v4(),
+        username: username.clone(),
+        display_name,
+        email: req
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        avatar_url: None,
+        role: req.role,
+        oidc_subject: None,
+        oidc_issuer: None,
+        disabled: false,
+        created_at: Utc::now(),
+        last_login_at: None,
+    };
+    store.create_user(&user).await?;
+
+    let mut pat_payload = serde_json::Value::Null;
+    if req.create_pat {
+        let (plaintext, prefix, token_hash) = generate_pat()?;
+        let pat_name = req
+            .pat_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Initial PAT");
+        let pat = store
+            .create_api_token(
+                Uuid::new_v4(),
+                user.id,
+                pat_name,
+                &prefix,
+                &token_hash,
+                &["*".to_string()],
+                None,
+            )
+            .await?;
+        pat_payload = serde_json::json!({
+            "token": pat,
+            "plaintext": plaintext,
+        });
+    }
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        store,
+        Some(&actor),
+        "user.created",
+        Some("user"),
+        Some(&user.id.to_string()),
+        format!("Created user '{}' with role '{}'", user.username, user.role),
+        serde_json::json!({
+            "username": user.username,
+            "role": user.role,
+            "created_pat": req.create_pat,
+        }),
+        ip,
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "user": user,
+            "pat": pat_payload,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateUserRoleRequest {
+    role: Option<Role>,
+    disabled: Option<bool>,
+}
+
+async fn update_user_role(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUserRoleRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_user_admin(&actor)?;
+    let store = state.manager.store();
+    let existing = store
+        .get_user(id)
+        .await?
+        .ok_or_else(|| BurlError::InvalidRequest(format!("user {id} not found")))?;
+
+    // Guard against removing or disabling the last active Admin account
+    let demoting_admin = existing.role == Role::Admin
+        && (req.role.is_some_and(|r| r != Role::Admin) || req.disabled == Some(true));
+    if demoting_admin {
+        let active_admins = store
+            .list_users()
+            .await?
+            .into_iter()
+            .filter(|u| u.role == Role::Admin && !u.disabled)
+            .count();
+        if active_admins <= 1 {
+            return Err(ApiError(BurlError::InvalidState(
+                "cannot demote or disable the last active Admin user".to_string(),
+            )));
+        }
+    }
+
+    let updated = store
+        .update_user_role_and_status(id, req.role, req.disabled)
+        .await?;
+    if updated.disabled {
+        let _ = store.delete_user_sessions(id).await;
+    }
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        store,
+        Some(&actor),
+        "user.updated",
+        Some("user"),
+        Some(&id.to_string()),
+        format!(
+            "Updated user '{}' (role={}, disabled={})",
+            updated.username, updated.role, updated.disabled
+        ),
+        serde_json::json!({
+            "previous_role": existing.role,
+            "new_role": updated.role,
+            "disabled": updated.disabled,
+        }),
+        ip,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "user": updated })))
+}
+
+#[derive(Deserialize, Default)]
+struct ControlAuditQuery {
+    action: Option<String>,
+    actor: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_control_plane_audit_events(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Query(query): Query<ControlAuditQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let action = query
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let actor_filter = query
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+    let events = state
+        .manager
+        .store()
+        .list_audit_events(action, actor_filter, limit)
+        .await?;
+    Ok(Json(serde_json::json!({ "events": events })))
+}
+
+// ---------------------------------------------------------------------------
+// Health, Metrics & Server Info
+// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
     auth_required: bool,
+    oidc_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oidc_provider_name: Option<String>,
     db_ok: bool,
     shutting_down: bool,
 }
@@ -449,7 +1522,12 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
         Json(HealthResponse {
             status: if healthy { "ok" } else { "unhealthy" },
             version: env!("CARGO_PKG_VERSION"),
-            auth_required: state.auth_token.is_some() || state.trusted_auth_header.is_some(),
+            auth_required: state.auth_required(),
+            oidc_enabled: state.oidc.is_some(),
+            oidc_provider_name: state
+                .oidc
+                .as_ref()
+                .map(|o| o.config().provider_name.clone()),
             db_ok,
             shutting_down,
         }),
@@ -541,6 +1619,10 @@ struct ServerInfoResponse {
     rate_limit_rps: f64,
     k8s_pvc_mounted: bool,
     encryption_source: &'static str,
+    multi_user: bool,
+    oidc_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oidc_provider_name: Option<String>,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -570,12 +1652,20 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         rate_limit_rps: state.rate_limiter.rps(),
         k8s_pvc_mounted: state.manager.k8s_pvc_mounted(),
         encryption_source: state.settings.encryption_source(),
+        multi_user: true,
+        oidc_enabled: state.oidc.is_some(),
+        oidc_provider_name: state
+            .oidc
+            .as_ref()
+            .map(|o| o.config().provider_name.clone()),
     })
 }
 
 async fn test_notifications(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     match state.manager.notifier().send_test_ping().await {
         Ok(channels) => Ok(Json(serde_json::json!({
             "ok": true,
@@ -624,53 +1714,118 @@ async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn list_jobs(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let jobs = state.manager.store().list_jobs().await?;
+// ---------------------------------------------------------------------------
+// Jobs CRUD & Lifecycle (RBAC + Visibility + Attribution)
+// ---------------------------------------------------------------------------
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let jobs: Vec<Job> = state
+        .manager
+        .store()
+        .list_jobs()
+        .await?
+        .into_iter()
+        .filter(|j| actor_can_view_job(&actor, j))
+        .collect();
     Ok(Json(serde_json::json!({ "jobs": jobs })))
 }
 
 async fn create_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let job = state.manager.create_and_start_job(req).await?;
+    require_create_jobs(&actor)?;
+    let job = state.manager.create_and_start_job(req, &actor).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.created",
+        Some("job"),
+        Some(&job.id.to_string()),
+        format!(
+            "Created {} job '{}' ({})",
+            match job.visibility {
+                JobVisibility::Private => "private",
+                JobVisibility::Shared => "shared",
+            },
+            job.title,
+            job.agent
+        ),
+        serde_json::json!({ "agent": job.agent, "visibility": job.visibility }),
+        ip,
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "job": job }))))
 }
 
 async fn get_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let job = state
-        .manager
-        .store()
-        .get_job(id)
-        .await?
-        .ok_or(BurlError::JobNotFound(id))?;
+    let job = load_job_for_view(&state, &actor, id).await?;
     Ok(Json(serde_json::json!({ "job": job })))
+}
+
+async fn get_job_presence(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    let participants = state.presence.list(id);
+    Ok(Json(serde_json::json!({ "participants": participants })))
 }
 
 async fn cancel_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_approve_or_halt(&state, &actor, id).await?;
     let job = state.manager.cancel_job(id).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.cancelled",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Cancelled job '{}'", job.title),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn retry_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let job = state.manager.retry_job(id).await?;
+    require_create_jobs(&actor)?;
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    let job = state.manager.retry_job(id, &actor).await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "job": job }))))
 }
 
 async fn resume_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     req: Option<Json<ResumeJobRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let body = req
         .map(|Json(r)| r)
         .unwrap_or(ResumeJobRequest { prompt: None });
@@ -680,43 +1835,105 @@ async fn resume_job(
 
 async fn pause_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_approve_or_halt(&state, &actor, id).await?;
     let job = state.manager.pause_job(id).await?;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn unpause_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_approve_or_halt(&state, &actor, id).await?;
     let job = state.manager.unpause_job(id).await?;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn steer_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
     Json(req): Json<SteerJobRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let job = state.manager.steer_job(id, req).await?;
+    let _ = load_job_for_write(&state, &actor, id).await?;
+    let preview: String = req.message.trim().chars().take(120).collect();
+    let job = state.manager.steer_job(id, req, &actor).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.steered",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Injected steering note into '{}': {preview}", job.title),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn resolve_approval(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((id, request_id)): Path<(Uuid, String)>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let job = state.manager.resolve_approval(id, request_id, req).await?;
+    let _ = load_job_for_approve_or_halt(&state, &actor, id).await?;
+    let approved = req.approved;
+    let job = state
+        .manager
+        .resolve_approval(id, request_id.clone(), req, &actor)
+        .await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.approval_resolved",
+        Some("job"),
+        Some(&id.to_string()),
+        format!(
+            "{} approval request '{}' on '{}'",
+            if approved { "Approved" } else { "Denied" },
+            request_id,
+            job.title
+        ),
+        serde_json::json!({ "request_id": request_id, "approved": approved }),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
 async fn delete_job(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    let job = load_job_for_write(&state, &actor, id).await?;
     state.manager.delete_job(id).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.deleted",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Deleted job '{}'", job.title),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -730,9 +1947,11 @@ struct PathQuery {
 
 async fn list_files(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let entries = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::list_directory(&ws, &query.path)?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -748,8 +1967,10 @@ async fn list_files(
 
 async fn list_file_index(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let files = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => {
             tokio::task::spawn_blocking(move || workspace::list_file_index(&ws))
@@ -765,9 +1986,11 @@ async fn list_file_index(
 
 async fn read_file(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<workspace::FileContentResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::read_workspace_file(&ws, &query.path)?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -784,9 +2007,11 @@ async fn read_file(
 
 async fn write_file(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::write_workspace_file(&ws, &req)?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -799,8 +2024,10 @@ async fn write_file(
 
 async fn git_status(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitStatusResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let status = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_status(&ws).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -817,9 +2044,11 @@ struct OptionalPathQuery {
 
 async fn git_diff(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<OptionalPathQuery>,
 ) -> Result<Json<workspace::GitDiffResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let diff = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_diff(&ws, query.path.as_deref()).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -836,13 +2065,24 @@ async fn git_diff(
 
 async fn git_commit(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitCommitRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
+    let author = actor_git_author(&actor);
     let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_commit(&ws, &req).await?,
+        WorkspaceTarget::Local(ws) => workspace::git_commit(&ws, &req, Some(&author)).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
-            workspace::git_commit_remote(state.manager.runner().as_ref(), job_id, &req).await?
+            workspace::git_commit_remote(
+                state.manager.runner().as_ref(),
+                job_id,
+                &req,
+                Some(&author),
+            )
+            .await?
         }
     };
     state
@@ -850,22 +2090,42 @@ async fn git_commit(
         .emit_notice(
             id,
             NoticeLevel::Info,
-            format!("Git commit: {}", req.message.trim()),
+            format!(
+                "Git commit by {}: {}",
+                actor.display_name,
+                req.message.trim()
+            ),
         )
         .await;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "git.committed",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Git commit: {}", req.message.trim()),
+        serde_json::json!({ "author": author.name, "email": author.email }),
+        ip,
+    )
+    .await;
     Ok(Json(res))
 }
 
 async fn git_push(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => {
             let origin = workspace::git_remote_origin_url(&ws).await;
             let auth = state
                 .settings
-                .resolve_git_auth(origin.as_deref(), None)
+                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
                 .await?;
             workspace::git_push_with_auth(&ws, auth.as_ref()).await?
         }
@@ -878,17 +2138,36 @@ async fn git_push(
         .emit_notice(
             id,
             NoticeLevel::Info,
-            format!("Git push succeeded: {}", res.output),
+            format!(
+                "Git push by {} succeeded: {}",
+                actor.display_name, res.output
+            ),
         )
         .await;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "git.pushed",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Git push succeeded: {}", res.output),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
     Ok(Json(res))
 }
 
 async fn git_create_pr(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitCreatePrRequest>,
 ) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_create_pr(&ws, &req).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -901,14 +2180,29 @@ async fn git_create_pr(
             id,
             NoticeLevel::Info,
             match &res.url {
-                Some(url) => format!("Pull request created: {url}"),
-                None => format!("Pull request created: {}", req.title.trim()),
+                Some(url) => format!("Pull request created by {}: {url}", actor.display_name),
+                None => format!(
+                    "Pull request created by {}: {}",
+                    actor.display_name,
+                    req.title.trim()
+                ),
             },
         )
         .await;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "git.pr_created",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Created pull request: {}", req.title.trim()),
+        serde_json::json!({ "url": res.url }),
+        ip,
+    )
+    .await;
     Ok(Json(res))
 }
-
 
 // --- Phase 7B: Workspace Search, File CRUD & Expanded Git ---
 
@@ -922,9 +2216,11 @@ struct SearchQuery {
 
 async fn search_files(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<workspace::WorkspaceSearchResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => {
             let q = query.q.clone();
@@ -948,9 +2244,11 @@ async fn search_files(
 
 async fn mkdir_workspace(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<MkdirRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let created = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::create_directory(&ws, &req.path)?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -963,23 +2261,29 @@ async fn mkdir_workspace(
 
 async fn rename_workspace_path(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<RenamePathRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::rename_path(&ws, &req)?,
         WorkspaceTarget::RemoteExec(job_id) => {
             workspace::rename_path_remote(state.manager.runner().as_ref(), job_id, &req).await?
         }
     }
-    Ok(Json(serde_json::json!({ "ok": true, "from": req.from, "to": req.to })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "from": req.from, "to": req.to }),
+    ))
 }
 
 async fn delete_workspace_file(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::delete_path(&ws, &query.path)?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -992,9 +2296,11 @@ async fn delete_workspace_file(
 
 async fn git_stage(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_stage(&ws, &req).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1006,9 +2312,11 @@ async fn git_stage(
 
 async fn git_unstage(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_unstage(&ws, &req).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1020,9 +2328,11 @@ async fn git_unstage(
 
 async fn git_discard(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitDiscardRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_discard(&ws, &req).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1034,8 +2344,10 @@ async fn git_discard(
 
 async fn git_branches(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitBranchesResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_branches(&ws).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1047,9 +2359,11 @@ async fn git_branches(
 
 async fn git_checkout(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<GitCheckoutRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_checkout(&ws, &req).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1058,21 +2372,27 @@ async fn git_checkout(
     };
     state
         .manager
-        .emit_notice(id, NoticeLevel::Info, format!("Git checkout: {}", res.output))
+        .emit_notice(
+            id,
+            NoticeLevel::Info,
+            format!("Git checkout: {}", res.output),
+        )
         .await;
     Ok(Json(res))
 }
 
 async fn git_fetch(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => {
             let origin = workspace::git_remote_origin_url(&ws).await;
             let auth = state
                 .settings
-                .resolve_git_auth(origin.as_deref(), None)
+                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
                 .await?;
             workspace::git_fetch(&ws, auth.as_ref()).await?
         }
@@ -1085,14 +2405,16 @@ async fn git_fetch(
 
 async fn git_pull(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => {
             let origin = workspace::git_remote_origin_url(&ws).await;
             let auth = state
                 .settings
-                .resolve_git_auth(origin.as_deref(), None)
+                .resolve_git_auth_for_user(origin.as_deref(), None, actor.user_id)
                 .await?;
             workspace::git_pull(&ws, auth.as_ref()).await?
         }
@@ -1119,9 +2441,11 @@ fn default_git_log_limit() -> usize {
 
 async fn git_log(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<GitLogQuery>,
 ) -> Result<Json<workspace::GitLogResponse>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
     let res = match state.manager.resolve_job_workspace_target(id).await? {
         WorkspaceTarget::Local(ws) => workspace::git_log(&ws, query.limit).await?,
         WorkspaceTarget::RemoteExec(job_id) => {
@@ -1145,11 +2469,13 @@ async fn list_repos(State(state): State<AppState>) -> Json<serde_json::Value> {
 
 async fn clone_repo(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Json(req): Json<CloneRepoRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    require_create_jobs(&actor)?;
     let auth = state
         .settings
-        .resolve_git_auth(Some(&req.url), req.credential_id.as_deref())
+        .resolve_git_auth_for_user(Some(&req.url), req.credential_id.as_deref(), actor.user_id)
         .await?;
     let repo = repos::clone_or_fetch_repo(
         state.manager.repos_dir(),
@@ -1158,31 +2484,79 @@ async fn clone_repo(
         auth.as_ref(),
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "repo": repo }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "repo": repo })),
+    ))
 }
 
-// --- Phase 7B: Settings (Git Credentials, Model Providers, CLI Runtimes & OpenCode/Pi Config) ---
+// --- Phase 7B & 9A: Settings (Scoped Git Credentials, Model Providers, CLI Runtimes & Policies) ---
 
 async fn list_git_credentials(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let credentials = state.settings.list_git_credentials().await?;
+    let credentials = state
+        .settings
+        .list_git_credentials_for_actor(&actor)
+        .await?;
     Ok(Json(serde_json::json!({ "credentials": credentials })))
 }
 
 async fn upsert_git_credential(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<UpsertGitCredentialRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let credential = state.settings.upsert_git_credential(req).await?;
+    require_create_jobs(&actor)?;
+    let owner = actor.user_id.map(|uid| (uid, actor.display_name.clone()));
+    let credential = state
+        .settings
+        .upsert_git_credential_for_actor(req, owner, actor.role.can_manage_system())
+        .await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.git_credential_saved",
+        Some("git_credential"),
+        Some(&credential.id),
+        format!(
+            "Saved {} Git credential '{}' ({})",
+            credential.scope, credential.name, credential.host
+        ),
+        serde_json::json!({ "scope": credential.scope, "host": credential.host }),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "credential": credential })))
 }
 
 async fn delete_git_credential(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.settings.delete_git_credential(&id).await?;
+    state
+        .settings
+        .delete_git_credential_for_actor(&id, &actor)
+        .await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.git_credential_deleted",
+        Some("git_credential"),
+        Some(&id),
+        format!("Deleted Git credential {id}"),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1195,24 +2569,44 @@ async fn list_providers(
 
 async fn upsert_provider(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<UpsertModelProviderRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let provider = state.settings.upsert_provider(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.provider_saved",
+        Some("model_provider"),
+        Some(&provider.id),
+        format!("Saved model provider '{}'", provider.name),
+        serde_json::json!({ "kind": provider.kind }),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "provider": provider })))
 }
 
 async fn delete_provider(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_system_admin(&actor)?;
     state.settings.delete_provider(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn test_provider(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let result = state.settings.test_provider(&id).await?;
     Ok(Json(serde_json::json!({ "result": result })))
 }
@@ -1239,18 +2633,18 @@ fn parse_agent_kind(raw: &str) -> Result<AgentKind, ApiError> {
     }
 }
 
-async fn list_runtimes(
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn list_runtimes(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let runtimes = state.settings.list_runtime_configs().await?;
     Ok(Json(serde_json::json!({ "runtimes": runtimes })))
 }
 
 async fn upsert_runtime(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(kind_str): Path<String>,
     Json(req): Json<UpsertRuntimeConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let kind = parse_agent_kind(&kind_str)?;
     let runtime = state.settings.upsert_runtime_config(kind, req).await?;
     Ok(Json(serde_json::json!({ "runtime": runtime })))
@@ -1258,8 +2652,10 @@ async fn upsert_runtime(
 
 async fn test_runtime(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(kind_str): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let kind = parse_agent_kind(&kind_str)?;
     let result = state.settings.test_runtime(kind).await?;
     Ok(Json(serde_json::json!({ "result": result })))
@@ -1267,57 +2663,81 @@ async fn test_runtime(
 
 async fn read_cli_config(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(tool): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let config = state.settings.read_cli_config(&tool)?;
     Ok(Json(serde_json::json!({ "config": config })))
 }
 
 async fn write_cli_config(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(tool): Path<String>,
     Json(req): Json<WriteCliConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let config = state.settings.write_cli_config(&tool, &req.content)?;
     Ok(Json(serde_json::json!({ "config": config })))
 }
 
 async fn sync_cli_config(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(tool): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let config = state.settings.sync_cli_config_from_providers(&tool).await?;
     Ok(Json(serde_json::json!({ "config": config })))
 }
 
 // --- Phase 8C: Command & Path Policy Guardrails ---
 
-async fn list_policies(
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn list_policies(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let rules = state.settings.list_policy_rules().await?;
     Ok(Json(serde_json::json!({ "rules": rules })))
 }
 
 async fn upsert_policy(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<UpsertPolicyRuleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let rule = state.settings.upsert_policy_rule(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.policy_saved",
+        Some("policy_rule"),
+        Some(&rule.id),
+        format!("Saved policy rule '{}'", rule.name),
+        serde_json::json!({ "action": rule.action, "target": rule.target }),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "rule": rule })))
 }
 
 async fn delete_policy(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_system_admin(&actor)?;
     state.settings.delete_policy_rule(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reset_policies(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
     let rules = state.settings.reset_default_policy_rules().await?;
     Ok(Json(serde_json::json!({ "rules": rules })))
 }
@@ -1407,36 +2827,60 @@ fn build_audit_filter(q: &GlobalAuditQuery) -> Result<AuditQueryFilter, ApiError
     })
 }
 
-async fn get_job_audit(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<burl_core::JobAuditSummary>, ApiError> {
+async fn visible_job_ids_for_non_admin(
+    state: &AppState,
+    actor: &ActorContext,
+) -> Result<Option<HashSet<Uuid>>, ApiError> {
+    if actor.role.can_manage_system() {
+        return Ok(None);
+    }
+    let jobs = state.manager.store().list_jobs().await?;
+    let set = jobs
+        .into_iter()
+        .filter(|j| actor_can_view_job(actor, j))
+        .map(|j| j.id)
+        .collect();
+    Ok(Some(set))
+}
+
+async fn verify_job_audit_access(
+    state: &AppState,
+    actor: &ActorContext,
+    id: Uuid,
+) -> Result<burl_core::JobAuditSummary, ApiError> {
+    if let Some(job) = state.manager.store().get_job(id).await? {
+        if !actor_can_view_job(actor, &job) {
+            return Err(ApiError(BurlError::Forbidden(
+                "you do not have permission to view this private job's audit trail".to_string(),
+            )));
+        }
+        return Ok(state.manager.store().get_job_audit(id).await?);
+    }
+    // Job itself was deleted/pruned; retained audit rows are restricted to Admin/Operator.
     let summary = state.manager.store().get_job_audit(id).await?;
     if summary.commands.is_empty() && summary.file_changes.is_empty() {
-        let _ = state
-            .manager
-            .store()
-            .get_job(id)
-            .await?
-            .ok_or(BurlError::JobNotFound(id))?;
+        return Err(ApiError(BurlError::JobNotFound(id)));
     }
+    require_system_admin(actor)?;
+    Ok(summary)
+}
+
+async fn get_job_audit(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<burl_core::JobAuditSummary>, ApiError> {
+    let summary = verify_job_audit_access(&state, &actor, id).await?;
     Ok(Json(summary))
 }
 
 async fn export_job_audit(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<AuditExportFormatQuery>,
 ) -> Result<Response, ApiError> {
-    let summary = state.manager.store().get_job_audit(id).await?;
-    if summary.commands.is_empty() && summary.file_changes.is_empty() {
-        let _ = state
-            .manager
-            .store()
-            .get_job(id)
-            .await?
-            .ok_or(BurlError::JobNotFound(id))?;
-    }
+    let summary = verify_job_audit_access(&state, &actor, id).await?;
     let fmt = query.format.as_deref().unwrap_or("json");
     let (content_type, ext, body) = audit::export_job_summary(&summary, fmt);
     let filename = format!("burl-audit-job-{}.{ext}", &id.to_string()[..8]);
@@ -1444,37 +2888,52 @@ async fn export_job_audit(
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        resp.headers_mut()
-            .insert(header::CONTENT_DISPOSITION, disp);
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
     }
     Ok(resp)
 }
 
 async fn list_audit_commands(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Query(query): Query<GlobalAuditQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let filter = build_audit_filter(&query)?;
-    let commands = state.manager.store().list_command_runs(&filter).await?;
+    let visible = visible_job_ids_for_non_admin(&state, &actor).await?;
+    let mut commands = state.manager.store().list_command_runs(&filter).await?;
+    if let Some(allowed) = visible {
+        commands.retain(|c| allowed.contains(&c.job_id));
+    }
     Ok(Json(serde_json::json!({ "commands": commands })))
 }
 
 async fn list_audit_changes(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Query(query): Query<GlobalAuditQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let filter = build_audit_filter(&query)?;
-    let file_changes = state.manager.store().list_file_changes(&filter).await?;
+    let visible = visible_job_ids_for_non_admin(&state, &actor).await?;
+    let mut file_changes = state.manager.store().list_file_changes(&filter).await?;
+    if let Some(allowed) = visible {
+        file_changes.retain(|c| allowed.contains(&c.job_id));
+    }
     Ok(Json(serde_json::json!({ "file_changes": file_changes })))
 }
 
 async fn export_global_audit(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Query(query): Query<GlobalAuditQuery>,
 ) -> Result<Response, ApiError> {
     let filter = build_audit_filter(&query)?;
-    let commands = state.manager.store().list_command_runs(&filter).await?;
-    let file_changes = state.manager.store().list_file_changes(&filter).await?;
+    let visible = visible_job_ids_for_non_admin(&state, &actor).await?;
+    let mut commands = state.manager.store().list_command_runs(&filter).await?;
+    let mut file_changes = state.manager.store().list_file_changes(&filter).await?;
+    if let Some(allowed) = visible {
+        commands.retain(|c| allowed.contains(&c.job_id));
+        file_changes.retain(|c| allowed.contains(&c.job_id));
+    }
     let fmt = query.format.as_deref().unwrap_or("json");
     let (content_type, ext, body) = match fmt.to_ascii_lowercase().as_str() {
         "jsonl" | "ndjson" => (
@@ -1498,8 +2957,7 @@ async fn export_global_audit(
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        resp.headers_mut()
-            .insert(header::CONTENT_DISPOSITION, disp);
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
     }
     Ok(resp)
 }
@@ -1531,9 +2989,28 @@ enum TerminalClientFrame {
 async fn terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
     Query(query): Query<TerminalQuery>,
 ) -> Result<Response, ApiError> {
+    let job = load_job_for_write(&state, &actor, id).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "terminal.attached",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Attached interactive terminal to '{}'", job.title),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
+
+    let (presence_guard, _presence_rx, _initial) = state.presence.join(id, &actor, "terminal");
+
     if let Some(remote) = state
         .manager
         .open_remote_terminal(id, query.cols, query.rows)
@@ -1542,7 +3019,7 @@ async fn terminal_ws(
         let metrics = Arc::clone(&state.metrics);
         let shutdown = state.shutdown_token.clone();
         return Ok(ws.on_upgrade(move |socket| {
-            handle_remote_terminal_socket(socket, remote, metrics, shutdown)
+            handle_remote_terminal_socket(socket, remote, metrics, shutdown, presence_guard)
         }));
     }
 
@@ -1553,7 +3030,9 @@ async fn terminal_ws(
         .await?;
     let metrics = Arc::clone(&state.metrics);
     let shutdown = state.shutdown_token.clone();
-    Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session, metrics, shutdown)))
+    Ok(ws.on_upgrade(move |socket| {
+        handle_terminal_socket(socket, session, metrics, shutdown, presence_guard)
+    }))
 }
 
 async fn handle_remote_terminal_socket(
@@ -1561,6 +3040,7 @@ async fn handle_remote_terminal_socket(
     mut remote: RemoteTerminal,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
+    _presence_guard: PresenceGuard,
 ) {
     let _guard = metrics.track_ws(WsKind::Terminal);
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -1622,6 +3102,7 @@ async fn handle_terminal_socket(
     session: Arc<PtySession>,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
+    _presence_guard: PresenceGuard,
 ) {
     let _guard = metrics.track_ws(WsKind::Terminal);
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -1704,15 +3185,11 @@ fn default_limit() -> u32 {
 
 async fn list_job_events(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _ = state
-        .manager
-        .store()
-        .get_job(id)
-        .await?
-        .ok_or(BurlError::JobNotFound(id))?;
+    let _ = load_job_for_view(&state, &actor, id).await?;
 
     let limit = query.limit.clamp(1, 2000);
     let events = state
@@ -1732,28 +3209,41 @@ struct StreamQuery {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum JobStreamFrame {
-    Event { event: JobEvent },
-    ReplayComplete { last_seq: u64 },
+    Event {
+        event: JobEvent,
+    },
+    ReplayComplete {
+        last_seq: u64,
+    },
+    Presence {
+        participants: Vec<PresenceParticipant>,
+    },
 }
 
 async fn job_stream_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(id): Path<Uuid>,
     Query(query): Query<StreamQuery>,
 ) -> Result<Response, ApiError> {
-    let _ = state
-        .manager
-        .store()
-        .get_job(id)
-        .await?
-        .ok_or(BurlError::JobNotFound(id))?;
+    let _ = load_job_for_view(&state, &actor, id).await?;
 
     let after_seq = query.after_seq;
     let metrics = Arc::clone(&state.metrics);
     let shutdown = state.shutdown_token.clone();
+    let presence = state.presence.clone();
     Ok(ws.on_upgrade(move |socket| {
-        handle_job_socket(socket, state.manager, id, after_seq, metrics, shutdown)
+        handle_job_socket(
+            socket,
+            state.manager,
+            id,
+            after_seq,
+            metrics,
+            shutdown,
+            presence,
+            actor,
+        )
     }))
 }
 
@@ -1785,6 +3275,7 @@ async fn backfill_events_from_store(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_job_socket(
     socket: WebSocket,
     manager: Arc<JobManager>,
@@ -1792,8 +3283,12 @@ async fn handle_job_socket(
     after_seq: u64,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
+    presence: PresenceTracker,
+    actor: ActorContext,
 ) {
     let _guard = metrics.track_ws(WsKind::Job);
+    let (_presence_guard, mut presence_rx, initial_participants) =
+        presence.join(job_id, &actor, "stream");
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let mut live_rx = manager.subscribe_job(job_id).await;
@@ -1818,11 +3313,39 @@ async fn handle_job_socket(
         return;
     }
 
+    if send_frame(
+        &mut ws_tx,
+        &JobStreamFrame::Presence {
+            participants: initial_participants,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
                 let _ = ws_tx.send(Message::Close(None)).await;
                 break;
+            }
+            p = presence_rx.recv() => {
+                match p {
+                    Ok(participants) => {
+                        if send_frame(&mut ws_tx, &JobStreamFrame::Presence { participants }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let participants = presence.list(job_id);
+                        if send_frame(&mut ws_tx, &JobStreamFrame::Presence { participants }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => {}
+                }
             }
             recv = live_rx.recv() => {
                 match recv {
@@ -1883,11 +3406,15 @@ async fn send_frame<T: Serialize>(
     ws_tx.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
-async fn dashboard_stream_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn dashboard_stream_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Response {
     let metrics = Arc::clone(&state.metrics);
     let shutdown = state.shutdown_token.clone();
     ws.on_upgrade(move |socket| {
-        handle_dashboard_socket(socket, state.manager, metrics, shutdown)
+        handle_dashboard_socket(socket, state.manager, metrics, shutdown, actor)
     })
 }
 
@@ -1896,12 +3423,17 @@ async fn handle_dashboard_socket(
     manager: Arc<JobManager>,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
+    actor: ActorContext,
 ) {
     let _guard = metrics.track_ws(WsKind::Dashboard);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = manager.subscribe_dashboard();
 
-    if let Ok(jobs) = manager.store().list_jobs().await {
+    if let Ok(all_jobs) = manager.store().list_jobs().await {
+        let jobs: Vec<Job> = all_jobs
+            .into_iter()
+            .filter(|j| actor_can_view_job(&actor, j))
+            .collect();
         let snapshot = serde_json::json!({
             "kind": "snapshot",
             "jobs": jobs,
@@ -1920,12 +3452,21 @@ async fn handle_dashboard_socket(
             recv = rx.recv() => {
                 match recv {
                     Ok(ev) => {
-                        if send_frame(&mut ws_tx, &ev).await.is_err() {
+                        let visible = match &ev {
+                            DashboardEvent::JobCreated { job }
+                            | DashboardEvent::JobUpdated { job } => actor_can_view_job(&actor, job),
+                            DashboardEvent::JobDeleted { .. } => true,
+                        };
+                        if visible && send_frame(&mut ws_tx, &ev).await.is_err() {
                             break;
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if let Ok(jobs) = manager.store().list_jobs().await {
+                        if let Ok(all_jobs) = manager.store().list_jobs().await {
+                            let jobs: Vec<Job> = all_jobs
+                                .into_iter()
+                                .filter(|j| actor_can_view_job(&actor, j))
+                                .collect();
                             let snapshot = serde_json::json!({
                                 "kind": "snapshot",
                                 "jobs": jobs,
@@ -1968,6 +3509,8 @@ impl IntoResponse for ApiError {
             BurlError::JobNotFound(_) => StatusCode::NOT_FOUND,
             BurlError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             BurlError::InvalidState(_) => StatusCode::CONFLICT,
+            BurlError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            BurlError::Forbidden(_) => StatusCode::FORBIDDEN,
             BurlError::Agent(_) => StatusCode::BAD_REQUEST,
             BurlError::Runner(_) | BurlError::Store(_) | BurlError::Io(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -1997,11 +3540,22 @@ mod tests {
     }
 
     #[test]
-    fn loopback_host_guard_disabled_when_trusted_proxy_header_or_token_configured() {
-        assert!(should_enforce_loopback_host_guard(true, false, false));
-        assert!(!should_enforce_loopback_host_guard(true, true, false));
-        assert!(!should_enforce_loopback_host_guard(true, false, true));
-        assert!(!should_enforce_loopback_host_guard(false, false, false));
+    fn loopback_host_guard_disabled_when_auth_configured() {
+        assert!(should_enforce_loopback_host_guard(
+            true, false, false, false
+        ));
+        assert!(!should_enforce_loopback_host_guard(
+            true, true, false, false
+        ));
+        assert!(!should_enforce_loopback_host_guard(
+            true, false, true, false
+        ));
+        assert!(!should_enforce_loopback_host_guard(
+            true, false, false, true
+        ));
+        assert!(!should_enforce_loopback_host_guard(
+            false, false, false, false
+        ));
     }
 
     #[test]

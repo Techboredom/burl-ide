@@ -20,6 +20,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -28,6 +29,7 @@ import type {
   CliConfigFileResponse,
   GitCredentialKind,
   GitCredentialPublic,
+  MeResponse,
   ModelProviderKind,
   ModelProviderPublic,
   PolicyAction,
@@ -39,12 +41,16 @@ import type {
   ServerInfo,
 } from "../types";
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
+import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
+import { TeamAndAuditTab } from "./TeamAndAuditTab";
 
-type SettingsTab = "general" | "providers" | "runtimes" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
+  me: MeResponse | null;
+  initialTab?: SettingsTab;
   serverInfo: ServerInfo | null;
   templates: JobTemplate[];
   desktopAlertsEnabled: boolean;
@@ -163,6 +169,8 @@ function parseExtraArgs(raw: string): string[] {
 
 export function SettingsDrawer({
   open,
+  me,
+  initialTab,
   serverInfo,
   templates,
   desktopAlertsEnabled,
@@ -174,7 +182,14 @@ export function SettingsDrawer({
   onResetTemplates,
   onLaunchTemplate,
 }: Props) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? "general");
+  const canManageSystem = Boolean(me?.permissions.can_manage_system);
+
+  useEffect(() => {
+    if (open && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   // General tab state
   const [testingNotify, setTestingNotify] = useState(false);
@@ -236,6 +251,7 @@ export function SettingsDrawer({
   const [credKind, setCredKind] = useState<GitCredentialKind>("https_token");
   const [credUsername, setCredUsername] = useState("");
   const [credSecret, setCredSecret] = useState("");
+  const [credPersonal, setCredPersonal] = useState(true);
   const [savingCred, setSavingCred] = useState(false);
   const [credMsg, setCredMsg] = useState<string | null>(null);
   const [credErr, setCredErr] = useState<string | null>(null);
@@ -583,6 +599,7 @@ export function SettingsDrawer({
         kind: credKind,
         username: credKind === "https_token" ? credUsername.trim() || undefined : undefined,
         secret: credSecret.trim(),
+        personal: canManageSystem ? credPersonal : true,
       });
       setCredMsg(`Saved encrypted credential "${saved.name}" for ${saved.host}`);
       setCredName("");
@@ -736,21 +753,25 @@ export function SettingsDrawer({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="grid grid-cols-5 gap-1 border-b border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px]">
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px]">
           {(
             [
-              ["general", "General", Settings],
-              ["providers", "Providers", Cpu],
-              ["runtimes", "Runtimes", Terminal],
-              ["git-auth", "Git Auth", KeyRound],
-              ["policies", "Policies", ShieldCheck],
+              ["general", "General", Settings, true],
+              ["tokens", "API Tokens", KeyRound, true],
+              ["team", "Team & Audit", Users, canManageSystem],
+              ["providers", "Providers", Cpu, true],
+              ["runtimes", "Runtimes", Terminal, true],
+              ["git-auth", "Git Auth", KeyRound, true],
+              ["policies", "Policies", ShieldCheck, true],
             ] as const
-          ).map(([id, label, Icon]) => (
+          )
+            .filter(([, , , visible]) => visible)
+            .map(([id, label, Icon]) => (
             <button
               key={id}
               type="button"
               onClick={() => setActiveTab(id)}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 font-medium transition ${
+              className={`inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 font-medium transition ${
                 activeTab === id
                   ? "bg-zinc-800 text-amber-300 shadow-xs"
                   : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
@@ -1696,6 +1717,12 @@ export function SettingsDrawer({
             </>
           )}
 
+          {/* ================= API TOKENS TAB (Phase 9A) ================= */}
+          {activeTab === "tokens" && <ApiTokensTab me={me} />}
+
+          {/* ================= TEAM & AUDIT TAB (Phase 9B/9C) ================= */}
+          {activeTab === "team" && <TeamAndAuditTab me={me} />}
+
           {/* ================= GIT AUTH TAB ================= */}
           {activeTab === "git-auth" && (
             <>
@@ -1744,6 +1771,17 @@ export function SettingsDrawer({
                               <ShieldCheck className="h-2.5 w-2.5" />
                               Encrypted
                             </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                cred.scope === "personal"
+                                  ? "bg-sky-950/70 text-sky-300"
+                                  : "bg-violet-950/70 text-violet-300"
+                              }`}
+                            >
+                              {cred.scope === "personal"
+                                ? `Personal${cred.owner_name ? ` · ${cred.owner_name}` : ""}`
+                                : "Team Global"}
+                            </span>
                           </div>
                           <div className="mt-1 font-mono text-[11px] text-zinc-400">
                             host: {cred.host}
@@ -1768,7 +1806,35 @@ export function SettingsDrawer({
                 onSubmit={handleSaveCredential}
                 className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
               >
-                <h4 className="text-xs font-semibold text-zinc-100">Add Git Credential</h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold text-zinc-100">Add Git Credential</h4>
+                  {canManageSystem ? (
+                    <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setCredPersonal(true)}
+                        className={`rounded px-2 py-0.5 font-medium ${
+                          credPersonal ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Personal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCredPersonal(false)}
+                        className={`rounded px-2 py-0.5 font-medium ${
+                          !credPersonal ? "bg-violet-500/20 text-violet-300" : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Team Global
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="rounded bg-sky-950/70 px-1.5 py-0.5 text-[10px] text-sky-300">
+                      Scoped to your account
+                    </span>
+                  )}
+                </div>
 
                 <div className="flex items-center gap-1.5">
                   {(

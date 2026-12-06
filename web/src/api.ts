@@ -1,9 +1,16 @@
 import type {
+  ActorContext,
   AgentKind,
   AgentPresetInfo,
+  ApiTokenPublic,
   AuditQueryParams,
   CliConfigFileResponse,
+  ControlPlaneAuditEvent,
+  CreateApiTokenRequest,
+  CreateApiTokenResponse,
   CreateJobRequest,
+  CreateUserRequest,
+  CreateUserResponse,
   DiscoveredModel,
   FileContentResponse,
   FileEntry,
@@ -19,10 +26,13 @@ import type {
   JobAuditSummary,
   JobCommandRun,
   JobFileChange,
+  MeResponse,
   ModelProviderPublic,
   PolicyRule,
+  PresenceParticipant,
   ProviderTestResult,
   RepoSummary,
+  Role,
   RuntimeConfigPublic,
   RuntimeTestResult,
   ServerInfo,
@@ -30,6 +40,8 @@ import type {
   UpsertModelProviderRequest,
   UpsertPolicyRuleRequest,
   UpsertRuntimeConfigRequest,
+  UserJobTemplate,
+  UserRecord,
   WorkspaceSearchResponse,
 } from "./types";
 
@@ -57,7 +69,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(path, { ...init, headers, credentials: "include" });
   if (res.status === 401) {
     throw new UnauthorizedError();
   }
@@ -83,7 +95,7 @@ async function apiDownload(path: string, fallbackFilename: string): Promise<void
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const res = await fetch(path, { headers });
+  const res = await fetch(path, { headers, credentials: "include" });
   if (res.status === 401) {
     throw new UnauthorizedError();
   }
@@ -497,5 +509,101 @@ export const api = {
       method: "POST",
     });
     return res.rules;
+  },
+
+  // --- Phase 9: Multi-User Identity, Sessions, PATs, Templates, RBAC & Audit ---
+  me: () => apiFetch<MeResponse>("/api/v1/me"),
+  tokenLogin: async (token: string): Promise<ActorContext> => {
+    const res = await apiFetch<{ user: ActorContext }>("/api/v1/auth/token-login", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+    return res.user;
+  },
+  logout: () =>
+    apiFetch<{ ok: boolean }>("/api/v1/auth/logout", {
+      method: "POST",
+    }),
+  listMyTokens: async (): Promise<ApiTokenPublic[]> => {
+    const res = await apiFetch<{ tokens: ApiTokenPublic[] }>("/api/v1/me/tokens");
+    return res.tokens;
+  },
+  createMyToken: (req: CreateApiTokenRequest): Promise<CreateApiTokenResponse> =>
+    apiFetch<CreateApiTokenResponse>("/api/v1/me/tokens", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  revokeMyToken: (id: string) =>
+    apiFetch<void>(`/api/v1/me/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listMyTemplates: async (): Promise<UserJobTemplate[]> => {
+    const res = await apiFetch<{ templates: UserJobTemplate[] }>("/api/v1/me/templates");
+    return res.templates;
+  },
+  upsertMyTemplate: async (tpl: {
+    id?: string;
+    name: string;
+    description?: string | null;
+    agent: AgentKind;
+    prompt: string;
+    model?: string | null;
+    require_approval?: boolean;
+    max_turns?: number | null;
+    max_cost_usd?: number | null;
+    visibility?: "shared" | "private";
+  }): Promise<UserJobTemplate> => {
+    const res = await apiFetch<{ template: UserJobTemplate }>("/api/v1/me/templates", {
+      method: "POST",
+      body: JSON.stringify(tpl),
+    });
+    return res.template;
+  },
+  deleteMyTemplate: (id: string) =>
+    apiFetch<void>(`/api/v1/me/templates/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listUsers: async (): Promise<UserRecord[]> => {
+    const res = await apiFetch<{ users: UserRecord[] }>("/api/v1/users");
+    return res.users;
+  },
+  createUser: (req: CreateUserRequest): Promise<CreateUserResponse> =>
+    apiFetch<CreateUserResponse>("/api/v1/users", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  updateUserRole: async (
+    id: string,
+    payload: { role?: Role; disabled?: boolean }
+  ): Promise<UserRecord> => {
+    const res = await apiFetch<{ user: UserRecord }>(
+      `/api/v1/users/${encodeURIComponent(id)}/role`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+    return res.user;
+  },
+  listControlPlaneAuditEvents: async (params?: {
+    action?: string;
+    actor?: string;
+    limit?: number;
+  }): Promise<ControlPlaneAuditEvent[]> => {
+    const q = new URLSearchParams();
+    if (params?.action?.trim()) q.set("action", params.action.trim());
+    if (params?.actor?.trim()) q.set("actor", params.actor.trim());
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    const res = await apiFetch<{ events: ControlPlaneAuditEvent[] }>(
+      `/api/v1/audit/events${qs ? `?${qs}` : ""}`
+    );
+    return res.events;
+  },
+  jobPresence: async (id: string): Promise<PresenceParticipant[]> => {
+    const res = await apiFetch<{ participants: PresenceParticipant[] }>(
+      `/api/v1/jobs/${id}/presence`
+    );
+    return res.participants;
   },
 };

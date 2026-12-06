@@ -4,7 +4,9 @@ import {
   CheckCircle2,
   FolderGit2,
   GitBranchPlus,
+  Globe,
   Loader2,
+  Lock,
   Play,
   ShieldAlert,
   Sparkles,
@@ -18,6 +20,7 @@ import type {
   CreateJobRequest,
   DiscoveredModel,
   GitCredentialPublic,
+  JobVisibility,
   RepoSummary,
 } from "../types";
 import type { JobTemplate } from "../utils/templates";
@@ -61,6 +64,7 @@ export function NewJobModal({
   const [maxTurns, setMaxTurns] = useState("");
   const [maxCostUsd, setMaxCostUsd] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
+  const [visibility, setVisibility] = useState<JobVisibility>("shared");
   const [submitting, setSubmitting] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +88,7 @@ export function NewJobModal({
     setMaxTurns(tpl.max_turns ? String(tpl.max_turns) : "");
     setMaxCostUsd(tpl.max_cost_usd ? String(tpl.max_cost_usd) : "");
     setRequireApproval(Boolean(tpl.require_approval));
+    setVisibility(tpl.visibility ?? "shared");
   };
 
   useEffect(() => {
@@ -157,6 +162,7 @@ export function NewJobModal({
       max_turns: parsedTurns && parsedTurns > 0 ? parsedTurns : undefined,
       max_cost_usd: parsedCost && parsedCost > 0 ? parsedCost : undefined,
       require_approval: supportsHitl ? requireApproval : false,
+      visibility,
     });
     setError(null);
     setSavedNotice(`Saved template "${name}"`);
@@ -196,6 +202,7 @@ export function NewJobModal({
         require_approval: supportsHitl ? requireApproval : false,
         max_turns: parsedTurns,
         max_cost_usd: parsedCost,
+        visibility,
       });
       setTitle("");
       setPrompt("");
@@ -203,6 +210,7 @@ export function NewJobModal({
       setMaxTurns("");
       setMaxCostUsd("");
       setRequireApproval(false);
+      setVisibility("shared");
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create job");
@@ -563,6 +571,44 @@ export function NewJobModal({
                 }
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
+            </div>
+          </div>
+
+          {/* Job Visibility (Shared Team vs Private) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-zinc-200">Job Visibility</div>
+              <p className="text-[11px] text-zinc-500">
+                {visibility === "private"
+                  ? "Only you and Admin/Operator roles can view this job, files, and audit logs."
+                  : "Visible to your team; Approvers can resolve HITL gates and halt if needed."}
+              </p>
+            </div>
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setVisibility("shared")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  visibility === "shared"
+                    ? "bg-amber-500/20 text-amber-300"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Globe className="h-3 w-3" />
+                Shared
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibility("private")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  visibility === "private"
+                    ? "bg-violet-500/20 text-violet-300"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Lock className="h-3 w-3" />
+                Private
+              </button>
             </div>
           </div>
 

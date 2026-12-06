@@ -945,7 +945,17 @@ pub async fn git_diff_remote(
     })
 }
 
-pub async fn git_commit(workspace: &Path, req: &GitCommitRequest) -> Result<GitActionResponse> {
+#[derive(Debug, Clone)]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+pub async fn git_commit(
+    workspace: &Path,
+    req: &GitCommitRequest,
+    author: Option<&GitAuthor>,
+) -> Result<GitActionResponse> {
     if !is_git_workspace(workspace).await {
         return Err(BurlError::InvalidState(
             "workspace is not a git repository".to_string(),
@@ -971,9 +981,19 @@ pub async fn git_commit(workspace: &Path, req: &GitCommitRequest) -> Result<GitA
         }
     }
 
-    let out = sanitized_cmd("git")
-        .arg("-C")
-        .arg(workspace)
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C").arg(workspace);
+    if let Some(a) = author {
+        cmd.arg("-c")
+            .arg(format!("user.name={}", a.name))
+            .arg("-c")
+            .arg(format!("user.email={}", a.email))
+            .env("GIT_AUTHOR_NAME", &a.name)
+            .env("GIT_AUTHOR_EMAIL", &a.email)
+            .env("GIT_COMMITTER_NAME", &a.name)
+            .env("GIT_COMMITTER_EMAIL", &a.email);
+    }
+    let out = cmd
         .args(["commit", "-m", req.message.trim()])
         .output()
         .await?;
@@ -1004,6 +1024,7 @@ pub async fn git_commit_remote(
     runner: &dyn JobRunner,
     job_id: Uuid,
     req: &GitCommitRequest,
+    author: Option<&GitAuthor>,
 ) -> Result<GitActionResponse> {
     if !is_git_workspace_remote(runner, job_id).await? {
         return Err(BurlError::InvalidState(
@@ -1037,20 +1058,21 @@ pub async fn git_commit_remote(
         }
     }
 
-    let out = run_remote_exec(
-        runner,
-        job_id,
-        vec![
-            "git".to_string(),
-            "-C".to_string(),
-            REMOTE_WORKSPACE_ROOT.to_string(),
-            "commit".to_string(),
-            "-m".to_string(),
-            req.message.trim().to_string(),
-        ],
-        None,
-    )
-    .await?;
+    let mut args = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        REMOTE_WORKSPACE_ROOT.to_string(),
+    ];
+    if let Some(a) = author {
+        args.push("-c".to_string());
+        args.push(format!("user.name={}", a.name));
+        args.push("-c".to_string());
+        args.push(format!("user.email={}", a.email));
+    }
+    args.push("commit".to_string());
+    args.push("-m".to_string());
+    args.push(req.message.trim().to_string());
+    let out = run_remote_exec(runner, job_id, args, None).await?;
 
     let combined = format!(
         "{}{}",

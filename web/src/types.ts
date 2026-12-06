@@ -53,6 +53,9 @@ export interface Job {
   require_approval: boolean;
   max_turns: number | null;
   max_cost_usd: number | null;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  visibility?: JobVisibility;
 }
 
 export interface CreateJobRequest {
@@ -66,6 +69,7 @@ export interface CreateJobRequest {
   require_approval?: boolean;
   max_turns?: number;
   max_cost_usd?: number;
+  visibility?: JobVisibility;
 }
 
 export interface PlanEntry {
@@ -130,10 +134,14 @@ export type EventPayload =
       request_id: string;
       approved: boolean;
       note?: string;
+      actor_id?: string | null;
+      actor_name?: string | null;
     }
   | {
       kind: "steering_injected";
       message: string;
+      actor_id?: string | null;
+      actor_name?: string | null;
     }
   | {
       kind: "usage_updated";
@@ -158,7 +166,8 @@ export interface JobEvent {
 
 export type JobStreamFrame =
   | { type: "event"; event: JobEvent }
-  | { type: "replay_complete"; last_seq: number };
+  | { type: "replay_complete"; last_seq: number }
+  | { type: "presence"; participants: PresenceParticipant[] };
 
 export type DashboardMessage =
   | { kind: "snapshot"; jobs: Job[] }
@@ -170,6 +179,8 @@ export interface HealthInfo {
   status: string;
   version: string;
   auth_required: boolean;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string | null;
   db_ok?: boolean;
   shutting_down?: boolean;
 }
@@ -191,6 +202,9 @@ export interface ServerInfo {
   rate_limit_rps?: number;
   k8s_pvc_mounted?: boolean;
   encryption_source?: string;
+  multi_user?: boolean;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string | null;
 }
 
 export interface FileEntry {
@@ -289,6 +303,9 @@ export interface GitCredentialPublic {
   username: string | null;
   has_secret: boolean;
   created_at: string;
+  owner_user_id?: string | null;
+  owner_name?: string | null;
+  scope?: "personal" | "global" | string;
 }
 
 export interface UpsertGitCredentialRequest {
@@ -298,6 +315,7 @@ export interface UpsertGitCredentialRequest {
   kind: GitCredentialKind;
   username?: string;
   secret?: string;
+  personal?: boolean;
 }
 
 export type ModelProviderKind =
@@ -428,6 +446,8 @@ export interface JobCommandRun {
   approval_outcome: ApprovalOutcome;
   policy_action?: PolicyAction | null;
   policy_rule?: string | null;
+  actor_id?: string | null;
+  actor_name?: string | null;
   prev_hash: string;
   entry_hash: string;
 }
@@ -455,6 +475,8 @@ export interface JobFileChange {
   policy_action?: PolicyAction | null;
   policy_rule?: string | null;
   created_at: string;
+  actor_id?: string | null;
+  actor_name?: string | null;
   prev_hash: string;
   entry_hash: string;
 }
@@ -494,4 +516,131 @@ export function isActiveStatus(status: JobStatus): boolean {
     status === "waiting_for_input" ||
     status === "paused"
   );
+}
+
+// --- Phase 9: Multi-User Identity, RBAC, Sessions & OIDC SSO ---
+
+export type Role = "viewer" | "approver" | "developer" | "operator" | "admin";
+
+export type JobVisibility = "shared" | "private";
+
+export type AuthMethod =
+  | "loopback"
+  | "static_token"
+  | "trusted_proxy"
+  | "session_cookie"
+  | "api_token";
+
+export interface ActorContext {
+  user_id?: string | null;
+  username: string;
+  display_name: string;
+  email?: string | null;
+  avatar_url?: string | null;
+  role: Role;
+  auth_method: AuthMethod;
+}
+
+export interface MePermissions {
+  can_create_jobs: boolean;
+  can_manage_system: boolean;
+  can_manage_users: boolean;
+}
+
+export interface MeResponse {
+  user: ActorContext;
+  permissions: MePermissions;
+  auth_required: boolean;
+  oidc_enabled: boolean;
+  oidc_provider_name?: string | null;
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  display_name: string;
+  email?: string | null;
+  avatar_url?: string | null;
+  role: Role;
+  oidc_subject?: string | null;
+  oidc_issuer?: string | null;
+  disabled: boolean;
+  created_at: string;
+  last_login_at?: string | null;
+}
+
+export interface ApiTokenPublic {
+  id: string;
+  user_id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  created_at: string;
+  expires_at?: string | null;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
+}
+
+export interface CreateApiTokenRequest {
+  name: string;
+  scopes?: string[];
+  expires_in_days?: number;
+}
+
+export interface CreateApiTokenResponse {
+  token: ApiTokenPublic;
+  plaintext: string;
+}
+
+export interface CreateUserRequest {
+  username: string;
+  display_name?: string;
+  email?: string;
+  role: Role;
+  create_pat?: boolean;
+  pat_name?: string;
+}
+
+export interface CreateUserResponse {
+  user: UserRecord;
+  pat: CreateApiTokenResponse | null;
+}
+
+export interface ControlPlaneAuditEvent {
+  id: string;
+  ts: string;
+  actor_id?: string | null;
+  actor_name?: string | null;
+  actor_role?: Role | null;
+  action: string;
+  target_type?: string | null;
+  target_id?: string | null;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  ip_address?: string | null;
+}
+
+export interface UserJobTemplate {
+  id: string;
+  user_id: string;
+  name: string;
+  description?: string | null;
+  agent: AgentKind;
+  prompt: string;
+  model?: string | null;
+  require_approval: boolean;
+  max_turns?: number | null;
+  max_cost_usd?: number | null;
+  visibility: JobVisibility;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PresenceParticipant {
+  connection_id: string;
+  user_id: string;
+  display_name: string;
+  role: Role;
+  surface: "stream" | "terminal" | string;
+  connected_at: string;
 }

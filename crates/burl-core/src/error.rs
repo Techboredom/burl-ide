@@ -12,6 +12,12 @@ pub enum BurlError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("runner error: {0}")]
     Runner(String),
 
