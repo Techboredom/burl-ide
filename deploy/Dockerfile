@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build React + Vite + Tailwind frontend
-FROM node:22-alpine AS web-builder
+# Stage 1: Build React + Vite + Tailwind frontend on the build host (avoids QEMU overhead on multi-arch)
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -9,12 +9,12 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build single static-asset-embedded Rust binary (`burl`)
-FROM rust:1.86-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN cargo build --release -p burl-server
+RUN cargo build --release --locked -p burl-server
 
 # Stage 3: Minimal production runtime
 FROM debian:bookworm-slim AS runtime

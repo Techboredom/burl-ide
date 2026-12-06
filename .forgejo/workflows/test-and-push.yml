@@ -1,0 +1,152 @@
+name: Forgejo CI & Local Container Build
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - "feat/**"
+      - "fix/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      push_images:
+        description: "Push multi-arch container images to ctr.int.techboredom.com:8443/burl/"
+        type: boolean
+        default: true
+      extra_tag:
+        description: "Optional additional container tag (e.g. test-1)"
+        type: string
+        default: ""
+
+concurrency:
+  group: forgejo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ctr.int.techboredom.com:8443
+  IMAGE_PREFIX: ctr.int.techboredom.com:8443/burl
+
+jobs:
+  check:
+    name: Test, Lint & Helm Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build & Typecheck Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Rust Tests & Clippy
+        run: |
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm Chart
+        run: |
+          helm lint deploy/helm/burl
+          helm template burl deploy/helm/burl > /dev/null
+
+  containers:
+    name: Build & Push (${{ matrix.name }})
+    needs: check
+    if: >-
+      (github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.push_images == true)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: burl
+            dockerfile: deploy/Dockerfile
+          - name: burl-agent
+            dockerfile: deploy/Dockerfile.agent
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Optional Registry CA
+        id: ca
+        env:
+          REGISTRY_CA_CERT: ${{ secrets.REGISTRY_CA_CERT }}
+        run: |
+          if [ -n "$REGISTRY_CA_CERT" ]; then
+            printf '%s\n' "$REGISTRY_CA_CERT" > /tmp/registry-ca.crt
+            if command -v update-ca-certificates >/dev/null 2>&1; then
+              sudo cp /tmp/registry-ca.crt /usr/local/share/ca-certificates/burl-registry.crt
+              sudo update-ca-certificates
+            fi
+            {
+              echo "buildkitd_config<<EOF"
+              echo "[registry.\"${REGISTRY}\"]"
+              echo "  ca=[\"/tmp/registry-ca.crt\"]"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "buildkitd_config=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: ${{ steps.ca.outputs.buildkitd_config }}
+
+      - name: Log in to Internal Registry
+        if: ${{ secrets.REGISTRY_USERNAME != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Compute Image Tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.name }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=raw,value=${{ inputs.extra_tag }},enable=${{ inputs.extra_tag != '' }}
+
+      - name: Build and Push Multi-Arch Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -1,0 +1,13 @@
+.git
+.github
+.forgejo
+.burl-data
+.DS_Store
+target
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo
+assets
+skills
+plan.md
+*.log
