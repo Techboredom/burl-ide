@@ -55,6 +55,9 @@ config:
   defaultRepo: ""
   # Public URL used for clickable links in Slack/webhook notifications
   publicUrl: ""
+  # Internal control-plane URL reachable by containerized `burl worker` Pods.
+  # Defaults to http://<release-fullname>:<service.port> when left empty.
+  controlPlaneUrl: ""
   # Optional trusted proxy header (e.g. "Cf-Access-Authenticated-User-Email" or "Tailscale-User-Login")
   trustedAuthHeader: ""
   # Comma-separated trusted proxy IPs for trustedAuthHeader & X-Forwarded-For

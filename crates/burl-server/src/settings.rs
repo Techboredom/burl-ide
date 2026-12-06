@@ -1,7 +1,7 @@
 use crate::redact::SecretRedactor;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig};
+use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig, NativeRoutingConfig};
 use burl_agent::resolve_binary;
 use burl_core::{
     default_policy_rules, ActorContext, AgentKind, BurlError, KnowledgeSourceKind,
@@ -1228,6 +1228,130 @@ impl SettingsService {
         detect_native_provider(req)
     }
 
+    /// Resolves the full Phase 11 [`NativeRoutingConfig`] (primary model, explicit + secondary
+    /// Settings fallback providers, optional fast/auxiliary model for compaction & sub-agents,
+    /// compaction threshold, and system prompt profile).
+    pub async fn resolve_native_routing(
+        &self,
+        requested_model: Option<&str>,
+    ) -> Option<NativeRoutingConfig> {
+        let native_rt = self.resolve_runtime_config(AgentKind::Native).await;
+        let effective_model = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                native_rt
+                    .as_ref()
+                    .and_then(|rt| rt.default_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+        let primary = self.resolve_native_provider(effective_model).await?;
+        let mut cfg = NativeRoutingConfig::from_primary(primary.clone());
+
+        let rt_env = |key: &str| -> Option<String> {
+            native_rt
+                .as_ref()
+                .and_then(|rt| rt.env_vars.get(key))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+        };
+
+        let mut push_unique = |cand: NativeProviderConfig| {
+            let same_primary =
+                cand.model == cfg.primary.model && cand.base_url == cfg.primary.base_url;
+            let already = cfg
+                .fallbacks
+                .iter()
+                .any(|f| f.model == cand.model && f.base_url == cand.base_url);
+            if !same_primary && !already {
+                cfg.fallbacks.push(cand);
+            }
+        };
+
+        // 1. Explicit fallback models from Native runtime config or BURL_LLM_FALLBACK_MODELS
+        if let Some(raw_fallbacks) = rt_env("BURL_LLM_FALLBACK_MODELS") {
+            for spec in raw_fallbacks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(fb) = self.resolve_native_provider(Some(spec)).await {
+                    push_unique(fb);
+                }
+            }
+        }
+
+        // 2. Secondary configured Model Providers in Settings UI act as automatic failover targets
+        if let Ok(rows) = self.store.list_settings(NS_MODEL_PROVIDERS).await {
+            let providers: Vec<ModelProviderStored> = rows
+                .into_iter()
+                .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+                .collect();
+            for rec in providers {
+                let api_key = rec
+                    .api_key_enc
+                    .as_deref()
+                    .and_then(|enc| self.secret_box.decrypt(enc).ok())
+                    .unwrap_or_else(|| {
+                        if rec.kind == ModelProviderKind::Ollama {
+                            "ollama".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                let (provider, base_url) = match rec.kind {
+                    ModelProviderKind::Anthropic => (LlmProvider::Anthropic, rec.base_url.clone()),
+                    _ => {
+                        let clean = rec.base_url.trim_end_matches('/');
+                        let normalized = if clean.ends_with("/v1") {
+                            clean.to_string()
+                        } else {
+                            format!("{clean}/v1")
+                        };
+                        (LlmProvider::OpenAiCompatible, normalized)
+                    }
+                };
+                let model = rec.default_model.clone().unwrap_or_else(|| match rec.kind {
+                    ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
+                    ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
+                    _ => "gpt-4o-mini".to_string(),
+                });
+                push_unique(NativeProviderConfig {
+                    provider,
+                    base_url,
+                    api_key,
+                    model,
+                });
+            }
+        }
+
+        // 3. Fast/auxiliary model for compaction & read-only sub-agents
+        if let Some(fast_spec) = rt_env("BURL_LLM_FAST_MODEL") {
+            cfg.fast_provider = self.resolve_native_provider(Some(&fast_spec)).await;
+        }
+
+        // 4. Optional compaction threshold & system prompt overrides
+        if let Some(tok_str) = rt_env("BURL_NATIVE_COMPACT_TOKENS") {
+            if let Ok(v) = tok_str.parse::<u64>() {
+                if v >= 2_000 {
+                    cfg.compact_threshold_tokens = Some(v);
+                }
+            }
+        }
+        if let Some(prof) = rt_env("BURL_AGENT_PROFILE") {
+            cfg.system_prompt_profile = Some(prof);
+        }
+        if let Some(custom) = rt_env("BURL_NATIVE_SYSTEM_PROMPT") {
+            cfg.custom_system_prompt = Some(custom);
+        }
+
+        Some(cfg)
+    }
+
 
     // ---- External CLI Runtime Configs ----
 
@@ -1242,6 +1366,7 @@ impl SettingsService {
 
         let mut out = Vec::new();
         for kind in [
+            AgentKind::Native,
             AgentKind::ClaudeCode,
             AgentKind::OpenCode,
             AgentKind::Pi,

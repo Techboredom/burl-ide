@@ -116,6 +116,7 @@ const PROVIDER_PRESETS: Array<{
 ];
 
 const RUNTIME_KINDS: Array<{ kind: AgentKind; label: string }> = [
+  { kind: "native", label: "Native Rust" },
   { kind: "opencode", label: "OpenCode" },
   { kind: "pi", label: "Pi" },
   { kind: "claude-code", label: "Claude Code" },
@@ -1486,11 +1487,26 @@ export function SettingsDrawer({
                     <span className="text-[11px] text-zinc-400">
                       Environment Variables (one KEY=VALUE per line)
                     </span>
+                    {selectedRuntime === "native" && (
+                      <p className="text-[11px] text-zinc-500">
+                        Supports{" "}
+                        <code className="text-zinc-300">BURL_LLM_FALLBACK_MODELS</code>,{" "}
+                        <code className="text-zinc-300">BURL_LLM_FAST_MODEL</code> (sub-agents &amp;
+                        compaction),{" "}
+                        <code className="text-zinc-300">BURL_AGENT_PROFILE</code>{" "}
+                        (default/reviewer/researcher/minimal), and{" "}
+                        <code className="text-zinc-300">BURL_NATIVE_COMPACT_TOKENS</code>.
+                      </p>
+                    )}
                     <textarea
                       rows={3}
                       value={rtEnvText}
                       onChange={(e) => setRtEnvText(e.target.value)}
-                      placeholder={"OLLAMA_HOST=http://127.0.0.1:11434\nOPENAI_BASE_URL=http://127.0.0.1:1234/v1"}
+                      placeholder={
+                        selectedRuntime === "native"
+                          ? "BURL_LLM_FALLBACK_MODELS=openai/gpt-4o-mini,ollama/qwen2.5-coder:latest\nBURL_LLM_FAST_MODEL=ollama/qwen2.5-coder:7b\nBURL_AGENT_PROFILE=default"
+                          : "OLLAMA_HOST=http://127.0.0.1:11434\nOPENAI_BASE_URL=http://127.0.0.1:1234/v1"
+                      }
                       className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
                     />
                   </label>

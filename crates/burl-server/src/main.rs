@@ -14,6 +14,7 @@ mod ratelimit;
 mod redact;
 mod repos;
 mod settings;
+mod worker;
 mod workspace;
 
 use crate::api::AppState;
@@ -77,6 +78,8 @@ enum Commands {
     Cancel(cli::CancelArgs),
     /// Attach an interactive terminal to a job's PTY or Kubernetes Pod shell
     Attach(cli::AttachArgs),
+    /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods)
+    Worker(worker::WorkerArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -238,6 +241,11 @@ struct ServeArgs {
     /// Memory limit per agent Pod
     #[arg(long, env = "BURL_K8S_MEMORY_LIMIT", default_value = "4Gi")]
     k8s_memory_limit: String,
+
+    /// Internal control-plane URL reachable by containerized `burl worker` Pods
+    /// (defaults to `http://127.0.0.1:<port>` locally; set to the K8s Service URL in cluster mode)
+    #[arg(long, env = "BURL_CONTROL_PLANE_URL")]
+    control_plane_url: Option<String>,
 
     // --- Outbound Notification options ---
     /// Generic JSON webhook URL fired on job completion and approval requests
@@ -445,6 +453,15 @@ async fn main() -> Result<()> {
         Some(Commands::Logs(a)) => cli::cmd_logs(a).await,
         Some(Commands::Cancel(a)) => cli::cmd_cancel(a).await,
         Some(Commands::Attach(a)) => cli::cmd_attach(a).await,
+        Some(Commands::Worker(a)) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new("burl_server=info,burl_agent=info")),
+                )
+                .init();
+            worker::cmd_worker(a).await
+        }
         other => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -786,6 +803,22 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             max_audit_age,
             max_jobs: args.max_jobs,
             metrics: Arc::clone(&metrics),
+            control_plane_url: args
+                .control_plane_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let host_str = if args.host.is_unspecified() {
+                        "127.0.0.1".to_string()
+                    } else if args.host.is_ipv6() {
+                        format!("[{}]", args.host)
+                    } else {
+                        args.host.to_string()
+                    };
+                    format!("http://{}:{}", host_str, args.port)
+                }),
         },
     );
 

@@ -48,6 +48,8 @@ spec:
               value: {{ .Values.service.targetPort | quote }}
             - name: BURL_RUNNER
               value: {{ .Values.config.runner | quote }}
+            - name: BURL_CONTROL_PLANE_URL
+              value: {{ default (printf "http://%s:%v" (include "burl.fullname" .) .Values.service.port) .Values.config.controlPlaneUrl | quote }}
             - name: BURL_K8S_NAMESPACE
               value: {{ default .Release.Namespace .Values.config.k8s.namespace | quote }}
             - name: BURL_K8S_IMAGE

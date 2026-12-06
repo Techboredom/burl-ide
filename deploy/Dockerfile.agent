@@ -1,23 +1,30 @@
 # syntax=docker/dockerfile:1.7
 
-# Companion worker image for Burl Kubernetes agent Pods (`K8sPodRunner`).
-# Pre-installs common coding utilities; layer your preferred CLI agents
-# (Claude Code, OpenCode, Pi, Antigravity) on top in your internal registry.
-FROM node:22-bookworm-slim
+# Stage 1: Build the headless `burl` binary (including `burl worker`)
+FROM rust:1.86-bookworm AS rust-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+# `burl worker` does not serve web UI assets; provide an empty dist dir for rust-embed
+RUN mkdir -p web/dist && cargo build --release -p burl-server
+
+# Stage 2: Hardened non-root Kubernetes worker image for Burl Native Rust Agent Pods
+# Zero Node/Python external CLI dependencies required for `AgentKind::Native`.
+# Teams can optionally layer external CLIs (Claude Code, OpenCode, Pi, Antigravity) on top.
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
-    build-essential \
     ca-certificates \
     curl \
     git \
     jq \
     openssh-client \
-    python3 \
-    python3-pip \
     ripgrep \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /bin/bash agent
+
+COPY --from=rust-builder /src/target/release/burl /usr/local/bin/burl
 
 RUN mkdir -p /workspace && chown -R agent:agent /workspace
 USER agent
@@ -25,4 +32,7 @@ WORKDIR /workspace
 
 ENV HOME=/home/agent \
     NO_COLOR=1 \
-    TERM=dumb
+    TERM=dumb \
+    BURL_WORKSPACE_DIR=/workspace
+
+ENTRYPOINT ["/usr/local/bin/burl", "worker"]

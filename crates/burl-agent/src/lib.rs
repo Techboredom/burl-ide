@@ -2,6 +2,7 @@ pub mod acp;
 pub mod control;
 pub mod native;
 pub mod tools;
+pub mod worker_protocol;
 
 use burl_core::{
     validate_model_name, AgentKind, AgentPresetInfo, BurlError, EventPayload, Job, LaunchSpec,
@@ -45,7 +46,7 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
                 kind,
                 display_name: "Native Rust Agent".to_string(),
                 description:
-                    "Built-in Rust agent loop with jailed worktree tools, telemetry, and turn checkpoints"
+                    "Built-in Rust agent with SSE streaming, parallel tools, compaction, sub-agents, and K8s worker support"
                         .to_string(),
                 default_binary: "ANTHROPIC_API_KEY / OPENAI_API_KEY / BURL_LLM_BASE_URL"
                     .to_string(),

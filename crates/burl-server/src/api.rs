@@ -105,6 +105,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/token-login", post(token_login))
         .route("/auth/logout", post(logout))
         .route("/webhooks/pipelines/{id}", post(trigger_pipeline_webhook))
+        .route("/worker/jobs/{id}/bridge", get(worker_bridge_ws))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -1739,13 +1740,20 @@ async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
         .list_runtime_configs()
         .await
         .unwrap_or_default();
-    let native_provider = state.settings.resolve_native_provider(None).await;
+    let native_routing = state.settings.resolve_native_routing(None).await;
 
     for preset in &mut presets {
         if preset.kind == AgentKind::Native {
-            if let Some(ref cfg) = native_provider {
+            if let Some(ref rt) = native_routing {
                 preset.available = true;
-                preset.resolved_binary = Some(format!("{:?} · {}", cfg.provider, cfg.model));
+                let mut label = format!("{:?} · {}", rt.primary.provider, rt.primary.model);
+                if !rt.fallbacks.is_empty() {
+                    label.push_str(&format!(" (+{} fallback)", rt.fallbacks.len()));
+                }
+                if let Some(ref fast) = rt.fast_provider {
+                    label.push_str(&format!(" · fast: {}", fast.model));
+                }
+                preset.resolved_binary = Some(label);
             }
         } else if let Some(rc) = runtime_cfgs.iter().find(|c| c.kind == preset.kind) {
             if let Some(ref bin) = rc.binary_path {
@@ -4217,6 +4225,187 @@ async fn test_knowledge_source(
     require_system_admin(&actor)?;
     let result = state.settings.test_knowledge_source(&id).await?;
     Ok(Json(result))
+}
+
+// ---------------------------------------------------------------------------
+// Headless Native Worker WebSocket Bridge (Phase 11A)
+// ---------------------------------------------------------------------------
+
+async fn worker_bridge_ws(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    ws: std::result::Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "missing worker bearer token" })),
+        )
+            .into_response();
+    }
+
+    let attached = match state.manager.attach_worker_bridge(id, token).await {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let Ok(ws) = ws else {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(serde_json::json!({ "error": "WebSocket upgrade required" })),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| handle_worker_bridge_socket(id, socket, attached))
+}
+
+async fn handle_worker_bridge_socket(
+    job_id: Uuid,
+    socket: WebSocket,
+    attached: crate::manager::WorkerBridgeAttached,
+) {
+    use burl_agent::control::ApprovalRequest;
+    use burl_agent::worker_protocol::{ServerToWorker, WorkerToServer};
+
+    let crate::manager::WorkerBridgeAttached {
+        init,
+        update_tx,
+        approval_tx,
+        mut server_cmd_rx,
+        finished_tx,
+    } = attached;
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<ServerToWorker>(64);
+
+    // Send Init as soon as the worker announces Ready (or immediately if first frame isn't Ready)
+    let mut init_pending = Some(init);
+    let mut finished_tx = Some(finished_tx);
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if let Ok(raw) = serde_json::to_string(&ServerToWorker::Ping) {
+                    if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            cmd = server_cmd_rx.recv() => {
+                match cmd {
+                    Some(frame) => {
+                        if let Ok(raw) = serde_json::to_string(&frame) {
+                            if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            out = outbound_rx.recv() => {
+                if let Some(frame) = out {
+                    if let Ok(raw) = serde_json::to_string(&frame) {
+                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        match serde_json::from_str::<WorkerToServer>(&txt) {
+                            Ok(WorkerToServer::Ready { hostname, workspace_dir }) => {
+                                debug!(job_id = %job_id, hostname = %hostname, workspace = %workspace_dir, "headless worker connected");
+                                if let Some(init_frame) = init_pending.take() {
+                                    if let Ok(raw) = serde_json::to_string(&init_frame) {
+                                        if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(WorkerToServer::Update { update }) => {
+                                let _ = update_tx.send(update).await;
+                            }
+                            Ok(WorkerToServer::ApprovalRequest { request_id, tool, title, input }) => {
+                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                let req = ApprovalRequest {
+                                    request_id: request_id.clone(),
+                                    tool,
+                                    title,
+                                    input,
+                                    reply_tx,
+                                };
+                                if approval_tx.send(req).await.is_ok() {
+                                    let out_tx = outbound_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(decision) = reply_rx.await {
+                                            let _ = out_tx
+                                                .send(ServerToWorker::ApprovalDecision {
+                                                    request_id,
+                                                    approved: decision.approved,
+                                                    note: decision.note,
+                                                })
+                                                .await;
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(WorkerToServer::Finished { ok, error }) => {
+                                if let Some(tx) = finished_tx.take() {
+                                    let res = if ok {
+                                        Ok(())
+                                    } else {
+                                        Err(error.unwrap_or_else(|| "worker reported failure".to_string()))
+                                    };
+                                    let _ = tx.send(res);
+                                }
+                                break;
+                            }
+                            Ok(WorkerToServer::Pong) => {}
+                            Err(e) => {
+                                warn!(job_id = %job_id, error = %e, "invalid WorkerToServer message");
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws_tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        warn!(job_id = %job_id, error = %e, "worker bridge websocket error");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // If worker disconnected without sending Finished, report clean error so JobManager doesn't hang.
+    if let Some(tx) = finished_tx.take() {
+        let _ = tx.send(Err("worker bridge disconnected before completion".to_string()));
+    }
+    let _ = ws_tx.send(Message::Close(None)).await;
 }
 
 #[cfg(test)]

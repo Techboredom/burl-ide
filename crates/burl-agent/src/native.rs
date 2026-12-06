@@ -1,5 +1,8 @@
 use crate::control::AgentControl;
-use crate::tools::{execute_tool, resolve_jailed_path, tool_definitions};
+use crate::tools::{
+    execute_tool, is_file_mutating_tool, is_parallel_read_only_tool, read_only_tool_definitions,
+    resolve_jailed_path, tool_definitions,
+};
 use burl_core::{
     sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job, NoticeLevel,
     PolicyAction, PolicyDecision, Result,
@@ -7,11 +10,30 @@ use burl_core::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 const MAX_TURNS_PER_RUN: u32 = 30;
+const DEFAULT_COMPACT_THRESHOLD_TOKENS: u64 = 80_000;
+const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 16_384;
+const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_BASE_BACKOFF_MS: u64 = 600;
+const MAX_RETRY_DELAY_SECS: u64 = 30;
+const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 8;
+const MAX_SUBAGENT_TURNS: u32 = 12;
+
+fn default_max_retries() -> u32 {
+    DEFAULT_MAX_RETRIES
+}
+
+fn default_base_backoff_ms() -> u64 {
+    DEFAULT_BASE_BACKOFF_MS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,12 +42,61 @@ pub enum LlmProvider {
     OpenAiCompatible,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeProviderConfig {
     pub provider: LlmProvider,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+}
+
+/// Complete routing, retry, compaction, and prompt profile configuration for the Native Rust Agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeRoutingConfig {
+    pub primary: NativeProviderConfig,
+    #[serde(default)]
+    pub fallbacks: Vec<NativeProviderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_provider: Option<NativeProviderConfig>,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_base_backoff_ms")]
+    pub base_backoff_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_threshold_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_system_prompt: Option<String>,
+}
+
+impl NativeRoutingConfig {
+    pub fn from_primary(primary: NativeProviderConfig) -> Self {
+        Self {
+            primary,
+            fallbacks: Vec::new(),
+            fast_provider: None,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_backoff_ms: DEFAULT_BASE_BACKOFF_MS,
+            compact_threshold_tokens: env_compact_threshold_tokens(),
+            system_prompt_profile: env_non_empty("BURL_AGENT_PROFILE"),
+            custom_system_prompt: env_non_empty("BURL_NATIVE_SYSTEM_PROMPT"),
+        }
+    }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_compact_threshold_tokens() -> Option<u64> {
+    std::env::var("BURL_NATIVE_COMPACT_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 2_000)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,7 +235,34 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
     None
 }
 
-#[derive(Debug, Clone)]
+/// Detects primary, fallback chain (`BURL_LLM_FALLBACK_MODELS`), and fast/auxiliary model
+/// (`BURL_LLM_FAST_MODEL`) from environment variables.
+pub fn detect_native_routing(requested_model: Option<&str>) -> Option<NativeRoutingConfig> {
+    let primary = detect_native_provider(requested_model)?;
+    let mut cfg = NativeRoutingConfig::from_primary(primary);
+
+    if let Ok(raw_fallbacks) = std::env::var("BURL_LLM_FALLBACK_MODELS") {
+        for item in raw_fallbacks.split(',') {
+            let spec = item.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            if let Some(fb) = detect_native_provider(Some(spec)) {
+                if fb.model != cfg.primary.model || fb.base_url != cfg.primary.base_url {
+                    cfg.fallbacks.push(fb);
+                }
+            }
+        }
+    }
+
+    if let Some(fast_spec) = env_non_empty("BURL_LLM_FAST_MODEL") {
+        cfg.fast_provider = detect_native_provider(Some(&fast_spec));
+    }
+
+    Some(cfg)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditCommandCapture {
     pub turn: u32,
     pub tool_call_id: String,
@@ -181,7 +279,7 @@ pub struct AuditCommandCapture {
     pub policy_rule: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditFileChangeCapture {
     pub turn: u32,
     pub tool_call_id: String,
@@ -199,6 +297,8 @@ pub struct AuditFileChangeCapture {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "update_kind", content = "data", rename_all = "snake_case")]
 pub enum NativeRuntimeUpdate {
     Event(EventPayload),
     Checkpoint(String),
@@ -236,11 +336,55 @@ pub async fn run_native_job_with_config(
     followup_prompt: Option<String>,
     provider_override: Option<NativeProviderConfig>,
     update_tx: mpsc::Sender<NativeRuntimeUpdate>,
+    control: AgentControl,
+) -> Result<()> {
+    let routing = match provider_override {
+        Some(primary) => {
+            let mut r = NativeRoutingConfig::from_primary(primary);
+            if let Ok(raw_fallbacks) = std::env::var("BURL_LLM_FALLBACK_MODELS") {
+                for item in raw_fallbacks.split(',') {
+                    let spec = item.trim();
+                    if !spec.is_empty() {
+                        if let Some(fb) = detect_native_provider(Some(spec)) {
+                            r.fallbacks.push(fb);
+                        }
+                    }
+                }
+            }
+            if let Some(fast_spec) = env_non_empty("BURL_LLM_FAST_MODEL") {
+                r.fast_provider = detect_native_provider(Some(&fast_spec));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    run_native_job_with_routing(
+        job,
+        workspace_dir,
+        existing_checkpoint,
+        followup_prompt,
+        routing,
+        update_tx,
+        control,
+    )
+    .await
+}
+
+/// Runs (or resumes) the built-in Rust coding agent loop with full Phase 11 routing,
+/// SSE streaming, parallel read-only tool execution, automatic context compaction,
+/// project instruction loading, and native read-only sub-agent delegation.
+pub async fn run_native_job_with_routing(
+    job: &Job,
+    workspace_dir: PathBuf,
+    existing_checkpoint: Option<String>,
+    followup_prompt: Option<String>,
+    routing_override: Option<NativeRoutingConfig>,
+    update_tx: mpsc::Sender<NativeRuntimeUpdate>,
     mut control: AgentControl,
 ) -> Result<()> {
-    let config = match provider_override {
-        Some(cfg) => cfg,
-        None => detect_native_provider(job.model.as_deref()).ok_or_else(|| {
+    let routing = match routing_override {
+        Some(r) => r,
+        None => detect_native_routing(job.model.as_deref()).ok_or_else(|| {
             BurlError::Agent(
                 "Native Rust agent requires a configured Model Provider in Settings or ANTHROPIC_API_KEY / OPENAI_API_KEY / BURL_LLM_BASE_URL"
                     .to_string(),
@@ -280,20 +424,27 @@ pub async fn run_native_job_with_config(
             cp
         }
         None => {
+            let mut route_note = format!(
+                "Starting native Rust agent ({:?} · {}) in {}",
+                routing.primary.provider,
+                routing.primary.model,
+                workspace_dir.display()
+            );
+            if !routing.fallbacks.is_empty() {
+                route_note.push_str(&format!(" (+{} fallback)", routing.fallbacks.len()));
+            }
+            if let Some(ref fast) = routing.fast_provider {
+                route_note.push_str(&format!(" · fast model: {}", fast.model));
+            }
             let _ = update_tx
                 .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
                     level: NoticeLevel::Info,
-                    message: format!(
-                        "Starting native Rust agent ({:?} · {}) in {}",
-                        config.provider,
-                        config.model,
-                        workspace_dir.display()
-                    ),
+                    message: route_note,
                 }))
                 .await;
             NativeCheckpoint {
-                provider: config.provider,
-                model: config.model.clone(),
+                provider: routing.primary.provider,
+                model: routing.primary.model.clone(),
                 turn: 0,
                 total_input_tokens: 0,
                 total_output_tokens: 0,
@@ -311,19 +462,26 @@ pub async fn run_native_job_with_config(
     };
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| BurlError::Agent(format!("failed to build http client: {e}")))?;
 
-    let system_prompt = format!(
-        "You are Burl, an autonomous software engineering agent working inside the workspace '{}'. \
-         Use the available tools (list_dir, read_file, write_file, edit_file, grep_search, run_command) \
-         to inspect the codebase, make accurate changes, and verify your work. \
-         Be concise, factual, and report final results clearly in Markdown.",
-        workspace_dir.display()
-    );
+    let project_instructions = load_project_instructions(&workspace_dir);
+    if let Some((ref source_file, _)) = project_instructions {
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                level: NoticeLevel::Info,
+                message: format!("Loaded project instructions from {source_file}"),
+            }))
+            .await;
+    }
 
+    let system_prompt =
+        build_system_prompt(&workspace_dir, &routing, project_instructions.as_ref());
     let tools = tool_definitions();
+    let compact_threshold = routing
+        .compact_threshold_tokens
+        .unwrap_or(DEFAULT_COMPACT_THRESHOLD_TOKENS);
     let max_turns_budget = job.max_turns.filter(|&t| t > 0);
     let max_cost_budget = job.max_cost_usd.filter(|&c| c > 0.0);
     let steps_per_run = max_turns_budget.unwrap_or(MAX_TURNS_PER_RUN).max(1);
@@ -380,47 +538,45 @@ pub async fn run_native_job_with_config(
             });
         }
 
-        let llm_fut = async {
-            match config.provider {
-                LlmProvider::Anthropic => {
-                    call_anthropic(
-                        &client,
-                        &config,
-                        &system_prompt,
-                        &checkpoint.messages,
-                        &tools,
-                    )
-                    .await
-                }
-                LlmProvider::OpenAiCompatible => {
-                    call_openai(
-                        &client,
-                        &config,
-                        &system_prompt,
-                        &checkpoint.messages,
-                        &tools,
-                    )
-                    .await
-                }
-            }
-        };
+        // Phase 11B: Automatic context-window compaction before LLM turn
+        maybe_compact_history(
+            &client,
+            &routing,
+            &mut checkpoint,
+            compact_threshold,
+            &update_tx,
+            &control.cancel,
+        )
+        .await;
 
-        let response = tokio::select! {
-            _ = control.cancel.cancelled() => {
-                save_checkpoint(&update_tx, &checkpoint).await;
-                return Err(BurlError::Agent("Native agent cancelled".to_string()));
-            }
-            res = llm_fut => res?,
-        };
+        let next_turn_num = checkpoint.turn + 1;
+        let stream_msg_prefix = format!("native-turn-{next_turn_num}");
+
+        let (response, active_provider) = call_llm_with_routing(
+            &client,
+            &routing,
+            &system_prompt,
+            &checkpoint.messages,
+            &tools,
+            Some((&update_tx, &stream_msg_prefix)),
+            Some(&update_tx),
+            &control.cancel,
+        )
+        .await?;
 
         checkpoint.turn += 1;
+        checkpoint.provider = active_provider.provider;
+        checkpoint.model = active_provider.model.clone();
         checkpoint.total_input_tokens += response.input_tokens;
         checkpoint.total_output_tokens += response.output_tokens;
-        checkpoint.estimated_cost_usd = estimate_cost_usd(
-            &config.model,
-            checkpoint.total_input_tokens,
-            checkpoint.total_output_tokens,
-        );
+        if let Some(turn_cost) = estimate_cost_usd(
+            &active_provider.model,
+            response.input_tokens,
+            response.output_tokens,
+        ) {
+            checkpoint.estimated_cost_usd =
+                Some(checkpoint.estimated_cost_usd.unwrap_or(0.0) + turn_cost);
+        }
 
         let _ = update_tx
             .send(NativeRuntimeUpdate::Event(EventPayload::UsageUpdated {
@@ -444,13 +600,16 @@ pub async fn run_native_job_with_config(
                 .await;
         }
 
-        if let Some(text) = response.text.as_deref().filter(|s| !s.trim().is_empty()) {
-            let _ = update_tx
-                .send(NativeRuntimeUpdate::Event(EventPayload::AgentMessage {
-                    role: "assistant".to_string(),
-                    text: text.to_string(),
-                }))
-                .await;
+        // Emit a single AgentMessage only if text was NOT already streamed via AgentMessageDelta
+        if !response.streamed_text_deltas {
+            if let Some(text) = response.text.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::AgentMessage {
+                        role: "assistant".to_string(),
+                        text: text.to_string(),
+                    }))
+                    .await;
+            }
         }
 
         if let Some(limit) = max_cost_budget {
@@ -515,16 +674,144 @@ pub async fn run_native_job_with_config(
             continue;
         }
 
-        // Execute each requested tool inside the jailed worktree
-        for call in response.tool_calls {
+        // Phase 11B: Execute tool calls, running consecutive read-only batches concurrently
+        // while keeping mutating / policy-gated tools sequentially audited.
+        let mut idx = 0usize;
+        let total_calls = response.tool_calls.len();
+        while idx < total_calls {
             control.wait_if_paused().await?;
             if control.cancel.is_cancelled() {
                 save_checkpoint(&update_tx, &checkpoint).await;
                 return Err(BurlError::Agent("Native agent cancelled".to_string()));
             }
 
+            // Collect a batch of consecutive parallel-safe read-only tool calls
+            if is_parallel_read_only_tool(&response.tool_calls[idx].name) {
+                let batch_start = idx;
+                while idx < total_calls
+                    && is_parallel_read_only_tool(&response.tool_calls[idx].name)
+                {
+                    idx += 1;
+                }
+                let batch = &response.tool_calls[batch_start..idx];
+
+                for call in batch {
+                    let _ = update_tx
+                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                            call_id: Some(call.id.clone()),
+                            tool: call.name.clone(),
+                            input: call.input.clone(),
+                        }))
+                        .await;
+                }
+
+                let mut join_set: JoinSet<(usize, String, bool, Option<SubagentUsage>)> =
+                    JoinSet::new();
+                for (offset, call) in batch.iter().enumerate() {
+                    let call_clone = call.clone();
+                    let ws_clone = workspace_dir.clone();
+                    let client_clone = client.clone();
+                    let routing_clone = routing.clone();
+                    let cancel_clone = control.cancel.clone();
+                    join_set.spawn(async move {
+                        if call_clone.name == "spawn_subagent" {
+                            match run_read_only_subagent(
+                                &client_clone,
+                                &routing_clone,
+                                &ws_clone,
+                                &call_clone.input,
+                                &cancel_clone,
+                            )
+                            .await
+                            {
+                                Ok((report, usage)) => (offset, report, false, Some(usage)),
+                                Err(e) => (offset, format!("Sub-agent error: {e}"), true, None),
+                            }
+                        } else {
+                            let (out, err) =
+                                execute_tool(&ws_clone, &call_clone.name, &call_clone.input).await;
+                            (offset, out, err, None)
+                        }
+                    });
+                }
+
+                let mut results: Vec<Option<(String, bool, Option<SubagentUsage>)>> =
+                    vec![None; batch.len()];
+                loop {
+                    tokio::select! {
+                        _ = control.cancel.cancelled() => {
+                            join_set.abort_all();
+                            save_checkpoint(&update_tx, &checkpoint).await;
+                            return Err(BurlError::Agent("Native agent cancelled".to_string()));
+                        }
+                        joined = join_set.join_next() => {
+                            match joined {
+                                Some(Ok((offset, out, err, usage))) => {
+                                    results[offset] = Some((out, err, usage));
+                                }
+                                Some(Err(e)) => {
+                                    debug!(error = %e, "parallel tool task failed to join");
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+
+                let mut subagent_usage_added = false;
+                for (call, maybe_res) in batch.iter().zip(results.into_iter()) {
+                    let (output, is_error, sub_usage) = maybe_res.unwrap_or_else(|| {
+                        ("Tool task terminated unexpectedly".to_string(), true, None)
+                    });
+                    if let Some(u) = sub_usage {
+                        checkpoint.total_input_tokens += u.input_tokens;
+                        checkpoint.total_output_tokens += u.output_tokens;
+                        if let Some(c) = u.estimated_cost_usd {
+                            checkpoint.estimated_cost_usd =
+                                Some(checkpoint.estimated_cost_usd.unwrap_or(0.0) + c);
+                        }
+                        subagent_usage_added = true;
+                    }
+                    let _ = update_tx
+                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                            call_id: Some(call.id.clone()),
+                            tool: Some(call.name.clone()),
+                            output: Some(output.clone()),
+                            is_error,
+                        }))
+                        .await;
+                    checkpoint.messages.push(NativeMessage {
+                        role: "tool".to_string(),
+                        text: Some(output),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call.id.clone()),
+                        tool_name: Some(call.name.clone()),
+                        is_error,
+                    });
+                }
+
+                if subagent_usage_added {
+                    let _ = update_tx
+                        .send(NativeRuntimeUpdate::Event(EventPayload::UsageUpdated {
+                            turn: checkpoint.turn,
+                            input_tokens: checkpoint.total_input_tokens,
+                            output_tokens: checkpoint.total_output_tokens,
+                            total_tokens: checkpoint.total_input_tokens
+                                + checkpoint.total_output_tokens,
+                            estimated_cost_usd: checkpoint.estimated_cost_usd,
+                        }))
+                        .await;
+                }
+                continue;
+            }
+
+            // Sequential execution for mutating / command / policy-gated tools
+            let call = response.tool_calls[idx].clone();
+            idx += 1;
+
             let is_cmd_tool = call.name == "run_command";
-            let is_file_tool = matches!(call.name.as_str(), "write_file" | "edit_file");
+            let is_fetch_tool = call.name == "web_fetch";
+            let is_file_tool = is_file_mutating_tool(&call.name);
 
             // Evaluate Phase 8C pre-execution command & path policy guardrails
             let policy_decision: Option<PolicyDecision> = if is_cmd_tool {
@@ -534,12 +821,15 @@ pub async fn run_native_job_with_config(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 Some(control.policy.evaluate_command(cmd_str))
+            } else if is_fetch_tool {
+                let url_str = call.input.get("url").and_then(Value::as_str).unwrap_or("");
+                Some(
+                    control
+                        .policy
+                        .evaluate_command(&format!("web_fetch {url_str}")),
+                )
             } else if is_file_tool {
-                let path_str = call
-                    .input
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let path_str = call.input.get("path").and_then(Value::as_str).unwrap_or("");
                 Some(control.policy.evaluate_path(path_str))
             } else {
                 None
@@ -551,15 +841,12 @@ pub async fn run_native_job_with_config(
 
             // Snapshot file before mutation so we capture before_sha256 & unified diff
             let file_before: Option<(String, Option<Vec<u8>>)> = if is_file_tool {
-                call.input
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|rel| {
-                        let before_bytes = resolve_jailed_path(&workspace_dir, rel)
-                            .ok()
-                            .and_then(|p| std::fs::read(p).ok());
-                        (rel.to_string(), before_bytes)
-                    })
+                call.input.get("path").and_then(Value::as_str).map(|rel| {
+                    let before_bytes = resolve_jailed_path(&workspace_dir, rel)
+                        .ok()
+                        .and_then(|p| std::fs::read(p).ok());
+                    (rel.to_string(), before_bytes)
+                })
             } else {
                 None
             };
@@ -590,7 +877,8 @@ pub async fn run_native_job_with_config(
                     .await;
                 (msg, true, ApprovalOutcome::PolicyDenied)
             } else {
-                let needs_approval = (control.require_approval && (is_file_tool || is_cmd_tool))
+                let needs_approval = (control.require_approval
+                    && (is_file_tool || is_cmd_tool || is_fetch_tool))
                     || policy_action == Some(PolicyAction::RequireApproval);
 
                 if needs_approval {
@@ -673,20 +961,28 @@ pub async fn run_native_job_with_config(
                 .await;
 
             // Emit structured audit trail captures
-            if is_cmd_tool {
-                let cmd_str = call
-                    .input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+            if is_cmd_tool || is_fetch_tool {
+                let cmd_str = if is_cmd_tool {
+                    call.input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    format!(
+                        "web_fetch {}",
+                        call.input.get("url").and_then(Value::as_str).unwrap_or("")
+                    )
+                };
                 let exit_code = if matches!(
                     approval_outcome,
                     ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
                 ) {
                     None
-                } else {
+                } else if is_cmd_tool {
                     parse_tool_exit_code(&output).or(Some(if is_error { 1 } else { 0 }))
+                } else {
+                    Some(if is_error { 1 } else { 0 })
                 };
                 let _ = update_tx
                     .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
@@ -795,6 +1091,93 @@ pub async fn run_native_job_with_config(
     Ok(())
 }
 
+/// Auto-loads project agent instructions from `.burl/AGENTS.md`, `AGENTS.md`, or `CLAUDE.md`
+/// strictly inside the workspace jail, capped at `MAX_PROJECT_INSTRUCTIONS_BYTES`.
+pub fn load_project_instructions(workspace_dir: &Path) -> Option<(String, String)> {
+    const CANDIDATES: &[&str] = &[".burl/AGENTS.md", "AGENTS.md", "CLAUDE.md"];
+    for rel in CANDIDATES {
+        let Ok(resolved) = resolve_jailed_path(workspace_dir, rel) else {
+            continue;
+        };
+        if !resolved.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&resolved) else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return Some((
+            (*rel).to_string(),
+            truncate_excerpt(trimmed, MAX_PROJECT_INSTRUCTIONS_BYTES),
+        ));
+    }
+    None
+}
+
+/// Composes the system prompt from the selected profile, optional custom instructions,
+/// and repository-local `AGENTS.md`.
+pub fn build_system_prompt(
+    workspace_dir: &Path,
+    routing: &NativeRoutingConfig,
+    project_instructions: Option<&(String, String)>,
+) -> String {
+    let profile = routing
+        .system_prompt_profile
+        .as_deref()
+        .unwrap_or("default")
+        .trim()
+        .to_lowercase();
+
+    let role_guidance = match profile.as_str() {
+        "reviewer" => {
+            "You are Burl, a meticulous code reviewer operating inside the workspace. \
+             Prioritize inspecting git_status, git_diff, and relevant source files to identify bugs, \
+             security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked."
+        }
+        "researcher" => {
+            "You are Burl, a codebase research and architecture analyst operating inside the workspace. \
+             Use find_files, grep_search, read_file, git_diff, and spawn_subagent to trace code paths \
+             thoroughly and deliver well-cited, accurate explanations."
+        }
+        "minimal" => {
+            "You are Burl, an autonomous software engineering agent. Be terse, accurate, and verify changes."
+        }
+        _ => {
+            "You are Burl, an autonomous software engineering agent working inside an isolated workspace. \
+             Use your jailed tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, \
+             write_file, edit_file, apply_patch, delete_file, run_command, web_fetch, spawn_subagent) \
+             to inspect the codebase, make clean minimal changes, and verify your work with tests/builds. \
+             Batch independent read-only lookups in parallel and delegate broad read-only exploration to \
+             spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown."
+        }
+    };
+
+    let mut prompt = format!(
+        "{role_guidance}\nWorkspace root: {}",
+        workspace_dir.display()
+    );
+
+    if let Some((source_file, body)) = project_instructions {
+        prompt.push_str(&format!(
+            "\n\n## Project Instructions ({source_file})\n{body}"
+        ));
+    }
+
+    if let Some(custom) = routing
+        .custom_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\n\n## Custom Instructions\n{custom}"));
+    }
+
+    prompt
+}
+
 async fn save_checkpoint(
     update_tx: &mpsc::Sender<NativeRuntimeUpdate>,
     checkpoint: &NativeCheckpoint,
@@ -804,12 +1187,566 @@ async fn save_checkpoint(
     }
 }
 
+/// Estimates token count (~4 bytes per token) across a slice of `NativeMessage`s.
+pub fn estimate_messages_tokens(messages: &[NativeMessage]) -> u64 {
+    let mut chars: usize = 0;
+    for m in messages {
+        if let Some(ref t) = m.text {
+            chars += t.len();
+        }
+        for tc in &m.tool_calls {
+            chars += tc.name.len() + tc.input.to_string().len();
+        }
+    }
+    (chars / 4) as u64
+}
+
+/// Automatically compacts older turns when conversation footprint exceeds `threshold_tokens`,
+/// preserving `messages[0]` (initial task prompt) and a valid recent suffix with intact
+/// `tool_use` / `tool_result` pairing.
+async fn maybe_compact_history(
+    client: &reqwest::Client,
+    routing: &NativeRoutingConfig,
+    checkpoint: &mut NativeCheckpoint,
+    threshold_tokens: u64,
+    update_tx: &mpsc::Sender<NativeRuntimeUpdate>,
+    cancel: &CancellationToken,
+) {
+    let before_tokens = estimate_messages_tokens(&checkpoint.messages);
+    if before_tokens <= threshold_tokens || checkpoint.messages.len() <= 8 {
+        return;
+    }
+
+    // Keep messages[0] and find a safe cut index in the trailing ~4-6 messages that is NOT role=="tool"
+    let target_keep = 6usize.min(checkpoint.messages.len().saturating_sub(2));
+    let mut cut_idx = checkpoint.messages.len().saturating_sub(target_keep);
+    while cut_idx < checkpoint.messages.len() && checkpoint.messages[cut_idx].role == "tool" {
+        cut_idx += 1;
+    }
+    if cut_idx <= 2 || cut_idx >= checkpoint.messages.len() {
+        return;
+    }
+
+    let middle = &checkpoint.messages[1..cut_idx];
+    let compacted_count = middle.len();
+
+    // Build a condensed transcript of the middle turns for summarization
+    let mut transcript = String::new();
+    for m in middle {
+        transcript.push_str(&format!("[{}]", m.role));
+        if let Some(ref tn) = m.tool_name {
+            transcript.push_str(&format!(" ({tn})"));
+        }
+        transcript.push_str(": ");
+        if let Some(ref t) = m.text {
+            transcript.push_str(&truncate_excerpt(t, 1200));
+        }
+        if !m.tool_calls.is_empty() {
+            let names: Vec<&str> = m.tool_calls.iter().map(|c| c.name.as_str()).collect();
+            transcript.push_str(&format!(" [called tools: {}]", names.join(", ")));
+        }
+        transcript.push('\n');
+        if transcript.len() > 24_000 {
+            transcript.push_str("… [older lines omitted]\n");
+            break;
+        }
+    }
+
+    // Use fast_provider if configured, else primary, with deterministic fallback
+    let summarizer_routing = NativeRoutingConfig {
+        primary: routing
+            .fast_provider
+            .clone()
+            .unwrap_or_else(|| routing.primary.clone()),
+        fallbacks: if routing.fast_provider.is_some() {
+            vec![routing.primary.clone()]
+        } else {
+            routing.fallbacks.clone()
+        },
+        fast_provider: None,
+        max_retries: 1,
+        base_backoff_ms: routing.base_backoff_ms,
+        compact_threshold_tokens: None,
+        system_prompt_profile: None,
+        custom_system_prompt: None,
+    };
+
+    let summary_messages = vec![NativeMessage {
+        role: "user".to_string(),
+        text: Some(format!(
+            "Summarize the following earlier agent work into a concise engineering handoff \
+             preserving: (1) key files discovered/modified, (2) decisions made, (3) test/command results, \
+             and (4) open TODOs. Keep it under 400 words.\n\n{transcript}"
+        )),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+    }];
+
+    let summary_text = match call_llm_with_routing(
+        client,
+        &summarizer_routing,
+        "You summarize coding-agent conversation history accurately and concisely.",
+        &summary_messages,
+        &[],
+        None,
+        None,
+        cancel,
+    )
+    .await
+    {
+        Ok((resp, used_cfg)) => {
+            checkpoint.total_input_tokens += resp.input_tokens;
+            checkpoint.total_output_tokens += resp.output_tokens;
+            if let Some(c) =
+                estimate_cost_usd(&used_cfg.model, resp.input_tokens, resp.output_tokens)
+            {
+                checkpoint.estimated_cost_usd =
+                    Some(checkpoint.estimated_cost_usd.unwrap_or(0.0) + c);
+            }
+            resp.text
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| deterministic_compaction_summary(middle))
+        }
+        Err(_) => deterministic_compaction_summary(middle),
+    };
+
+    let mut new_messages = Vec::with_capacity(checkpoint.messages.len() - compacted_count + 1);
+    new_messages.push(checkpoint.messages[0].clone());
+    new_messages.push(NativeMessage {
+        role: "user".to_string(),
+        text: Some(format!(
+            "[Conversation history compacted — {compacted_count} earlier messages summarized]:\n{summary_text}"
+        )),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+    });
+    new_messages.extend_from_slice(&checkpoint.messages[cut_idx..]);
+    checkpoint.messages = new_messages;
+
+    let after_tokens = estimate_messages_tokens(&checkpoint.messages);
+    let _ = update_tx
+        .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+            level: NoticeLevel::Info,
+            message: format!(
+                "Compacted conversation context ({compacted_count} messages summarized; ~{before_tokens} -> ~{after_tokens} est. tokens)"
+            ),
+        }))
+        .await;
+    save_checkpoint(update_tx, checkpoint).await;
+}
+
+fn deterministic_compaction_summary(middle: &[NativeMessage]) -> String {
+    let mut lines = Vec::new();
+    for m in middle {
+        if !m.tool_calls.is_empty() {
+            let calls: Vec<String> = m
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    let arg = c
+                        .input
+                        .get("path")
+                        .or_else(|| c.input.get("command"))
+                        .or_else(|| c.input.get("pattern"))
+                        .or_else(|| c.input.get("query"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if arg.is_empty() {
+                        c.name.clone()
+                    } else {
+                        format!("{}({})", c.name, truncate_excerpt(arg, 80))
+                    }
+                })
+                .collect();
+            lines.push(format!("- Actions: {}", calls.join(", ")));
+        } else if m.role == "assistant" {
+            if let Some(ref t) = m.text {
+                let first = t.lines().next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    lines.push(format!("- Note: {}", truncate_excerpt(first, 180)));
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        format!("Summarized {} earlier turns.", middle.len())
+    } else {
+        truncate_excerpt(&lines.join("\n"), 2400)
+    }
+}
+
+#[derive(Clone)]
+struct SubagentUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+}
+
+/// Executes an isolated, read-only native sub-agent loop (depth-1, no writes/shell/recursion)
+/// and returns its final report plus rolled-up token/cost telemetry.
+async fn run_read_only_subagent(
+    client: &reqwest::Client,
+    parent_routing: &NativeRoutingConfig,
+    workspace_dir: &Path,
+    input: &Value,
+    cancel: &CancellationToken,
+) -> Result<(String, SubagentUsage)> {
+    let task = input
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("spawn_subagent requires 'task'".into()))?;
+    let extra_ctx = input
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let max_turns = input
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u32).clamp(1, MAX_SUBAGENT_TURNS))
+        .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS);
+
+    let sub_routing = NativeRoutingConfig {
+        primary: parent_routing
+            .fast_provider
+            .clone()
+            .unwrap_or_else(|| parent_routing.primary.clone()),
+        fallbacks: if parent_routing.fast_provider.is_some() {
+            let mut fbs = vec![parent_routing.primary.clone()];
+            fbs.extend(parent_routing.fallbacks.clone());
+            fbs
+        } else {
+            parent_routing.fallbacks.clone()
+        },
+        fast_provider: None,
+        max_retries: parent_routing.max_retries,
+        base_backoff_ms: parent_routing.base_backoff_ms,
+        compact_threshold_tokens: None,
+        system_prompt_profile: None,
+        custom_system_prompt: None,
+    };
+
+    let sub_system = format!(
+        "You are a focused read-only research sub-agent operating inside '{}'. \
+         You only have read-only inspection tools (list_dir, find_files, read_file, grep_search, \
+         git_status, git_diff, web_fetch). Gather exact facts, file paths, and line numbers, \
+         then return a concise, structured answer for the parent coding agent.",
+        workspace_dir.display()
+    );
+
+    let initial_prompt = match extra_ctx {
+        Some(ctx) => format!("Task: {task}\n\nContext:\n{ctx}"),
+        None => format!("Task: {task}"),
+    };
+
+    let mut messages = vec![NativeMessage {
+        role: "user".to_string(),
+        text: Some(initial_prompt),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+    }];
+    let ro_tools = read_only_tool_definitions();
+
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut total_cost = 0.0f64;
+    let mut has_cost = false;
+    let mut final_text = String::new();
+    let mut turns_used = 0u32;
+    let mut last_model = sub_routing.primary.model.clone();
+
+    for _ in 0..max_turns {
+        if cancel.is_cancelled() {
+            return Err(BurlError::Agent("Sub-agent cancelled".into()));
+        }
+        let (resp, used_cfg) = call_llm_with_routing(
+            client,
+            &sub_routing,
+            &sub_system,
+            &messages,
+            &ro_tools,
+            None,
+            None,
+            cancel,
+        )
+        .await?;
+
+        turns_used += 1;
+        last_model = used_cfg.model.clone();
+        total_in += resp.input_tokens;
+        total_out += resp.output_tokens;
+        if let Some(c) = estimate_cost_usd(&used_cfg.model, resp.input_tokens, resp.output_tokens) {
+            total_cost += c;
+            has_cost = true;
+        }
+        if let Some(ref t) = resp.text {
+            if !t.trim().is_empty() {
+                final_text = t.clone();
+            }
+        }
+
+        messages.push(NativeMessage {
+            role: "assistant".to_string(),
+            text: resp.text.clone(),
+            tool_calls: resp.tool_calls.clone(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        });
+
+        if resp.tool_calls.is_empty() {
+            break;
+        }
+
+        // Execute sub-agent's read-only tools (rejecting any non-read-only name defensively)
+        let mut join_set: JoinSet<(usize, String, bool)> = JoinSet::new();
+        for (offset, tc) in resp.tool_calls.iter().enumerate() {
+            let ws = workspace_dir.to_path_buf();
+            let tc_clone = tc.clone();
+            join_set.spawn(async move {
+                let allowed = matches!(
+                    tc_clone.name.as_str(),
+                    "list_dir"
+                        | "find_files"
+                        | "read_file"
+                        | "grep_search"
+                        | "git_status"
+                        | "git_diff"
+                        | "web_fetch"
+                );
+                if !allowed {
+                    return (
+                        offset,
+                        format!(
+                            "Error: tool '{}' is not permitted in read-only sub-agent",
+                            tc_clone.name
+                        ),
+                        true,
+                    );
+                }
+                let (out, err) = execute_tool(&ws, &tc_clone.name, &tc_clone.input).await;
+                (offset, out, err)
+            });
+        }
+
+        let mut results: Vec<Option<(String, bool)>> = vec![None; resp.tool_calls.len()];
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    join_set.abort_all();
+                    return Err(BurlError::Agent("Sub-agent cancelled".into()));
+                }
+                joined = join_set.join_next() => {
+                    match joined {
+                        Some(Ok((offset, out, err))) => results[offset] = Some((out, err)),
+                        Some(Err(_)) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        for (tc, res) in resp.tool_calls.into_iter().zip(results.into_iter()) {
+            let (out, is_err) = res.unwrap_or_else(|| ("Sub-agent tool failed".to_string(), true));
+            messages.push(NativeMessage {
+                role: "tool".to_string(),
+                text: Some(out),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(tc.id),
+                tool_name: Some(tc.name),
+                is_error: is_err,
+            });
+        }
+    }
+
+    let report = if final_text.trim().is_empty() {
+        format!(
+            "[Sub-agent ({last_model}, {turns_used} turn(s), {} tok)]: completed without final text.",
+            total_in + total_out
+        )
+    } else {
+        format!(
+            "[Sub-agent ({last_model}, {turns_used} turn(s), {} tok)]:\n{final_text}",
+            total_in + total_out
+        )
+    };
+
+    Ok((
+        report,
+        SubagentUsage {
+            input_tokens: total_in,
+            output_tokens: total_out,
+            estimated_cost_usd: has_cost.then_some(total_cost),
+        },
+    ))
+}
+
 struct LlmTurnResponse {
     thinking: Option<String>,
     text: Option<String>,
     tool_calls: Vec<NativeToolCall>,
     input_tokens: u64,
     output_tokens: u64,
+    streamed_text_deltas: bool,
+}
+
+enum LlmCallError {
+    Retryable {
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
+    NonRetryable(String),
+}
+
+impl LlmCallError {
+    fn message(&self) -> &str {
+        match self {
+            LlmCallError::Retryable { message, .. } => message,
+            LlmCallError::NonRetryable(m) => m,
+        }
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.min(MAX_RETRY_DELAY_SECS))
+}
+
+/// Invokes the LLM across `[primary, ...fallbacks]` with exponential-backoff retries
+/// on transient `429` / `5xx` / network errors and live SSE delta emission.
+#[allow(clippy::too_many_arguments)]
+async fn call_llm_with_routing<'a>(
+    client: &reqwest::Client,
+    routing: &'a NativeRoutingConfig,
+    system_prompt: &str,
+    messages: &[NativeMessage],
+    tools: &[Value],
+    stream_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+    notice_tx: Option<&mpsc::Sender<NativeRuntimeUpdate>>,
+    cancel: &CancellationToken,
+) -> Result<(LlmTurnResponse, &'a NativeProviderConfig)> {
+    let mut candidates: Vec<&NativeProviderConfig> =
+        Vec::with_capacity(1 + routing.fallbacks.len());
+    candidates.push(&routing.primary);
+    for fb in &routing.fallbacks {
+        candidates.push(fb);
+    }
+
+    let mut last_err = String::from("No LLM providers configured");
+
+    for (cand_idx, cfg) in candidates.iter().enumerate() {
+        let max_attempts = routing.max_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            if cancel.is_cancelled() {
+                return Err(BurlError::Agent("Native agent cancelled".into()));
+            }
+            let msg_id = stream_ctx.map(|(_, prefix)| {
+                if cand_idx == 0 && attempt == 0 {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}-c{cand_idx}-a{attempt}")
+                }
+            });
+            let delta_target = stream_ctx.map(|(tx, _)| (tx, msg_id.as_deref().unwrap_or("")));
+
+            let call_fut = async {
+                match cfg.provider {
+                    LlmProvider::Anthropic => {
+                        call_anthropic(client, cfg, system_prompt, messages, tools, delta_target)
+                            .await
+                    }
+                    LlmProvider::OpenAiCompatible => {
+                        call_openai(client, cfg, system_prompt, messages, tools, delta_target).await
+                    }
+                }
+            };
+
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(BurlError::Agent("Native agent cancelled".into()));
+                }
+                res = call_fut => res,
+            };
+
+            match outcome {
+                Ok(resp) => return Ok((resp, *cfg)),
+                Err(err) => {
+                    last_err = err.message().to_string();
+                    match err {
+                        LlmCallError::Retryable {
+                            retry_after_secs,
+                            ref message,
+                        } if attempt + 1 < max_attempts => {
+                            let backoff_ms =
+                                retry_after_secs.map(|s| s * 1000).unwrap_or_else(|| {
+                                    routing
+                                        .base_backoff_ms
+                                        .saturating_mul(1u64 << attempt.min(5))
+                                        .min(MAX_RETRY_DELAY_SECS * 1000)
+                                });
+                            if let Some(tx) = notice_tx {
+                                let _ = tx
+                                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                                        level: NoticeLevel::Warn,
+                                        message: format!(
+                                            "Transient LLM error on '{}' ({}); retrying in {:.1}s ({}/{})",
+                                            cfg.model,
+                                            message,
+                                            backoff_ms as f64 / 1000.0,
+                                            attempt + 1,
+                                            routing.max_retries
+                                        ),
+                                    }))
+                                    .await;
+                            }
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    return Err(BurlError::Agent("Native agent cancelled".into()));
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
+                        }
+                        _ => {
+                            // Break retry loop for this provider and try next fallback if available
+                            if let Some(next_cfg) = candidates.get(cand_idx + 1) {
+                                if let Some(tx) = notice_tx {
+                                    let _ = tx
+                                        .send(NativeRuntimeUpdate::Event(
+                                            EventPayload::SystemNotice {
+                                                level: NoticeLevel::Warn,
+                                                message: format!(
+                                                    "Provider '{}' failed ({}); falling back to '{}'",
+                                                    cfg.model, last_err, next_cfg.model
+                                                ),
+                                            },
+                                        ))
+                                        .await;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(BurlError::Agent(last_err))
 }
 
 async fn call_anthropic(
@@ -818,7 +1755,8 @@ async fn call_anthropic(
     system_prompt: &str,
     messages: &[NativeMessage],
     tools: &[Value],
-) -> Result<LlmTurnResponse> {
+    delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
     let mut anthropic_messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
 
@@ -870,15 +1808,19 @@ async fn call_anthropic(
     }
 
     let url = format!("{}/v1/messages", config.base_url.trim_end_matches('/'));
-    let body = json!({
+    let want_stream = delta_ctx.is_some();
+    let mut body = json!({
         "model": config.model,
         "max_tokens": 4096,
         "system": system_prompt,
         "messages": anthropic_messages,
-        "tools": tools,
+        "stream": want_stream,
     });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
 
-    debug!(url = %url, model = %config.model, "calling Anthropic Messages API");
+    debug!(url = %url, model = %config.model, stream = want_stream, "calling Anthropic Messages API");
 
     let resp = client
         .post(&url)
@@ -887,22 +1829,261 @@ async fn call_anthropic(
         .json(&body)
         .send()
         .await
-        .map_err(|e| BurlError::Agent(format!("Anthropic request failed: {e}")))?;
+        .map_err(|e| LlmCallError::Retryable {
+            retry_after_secs: None,
+            message: format!("Anthropic request failed: {e}"),
+        })?;
 
     let status = resp.status();
+    let retry_after = parse_retry_after_secs(resp.headers());
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if !status.is_success() {
+        let raw_err = resp.text().await.unwrap_or_default();
+        let err_msg = serde_json::from_str::<Value>(&raw_err)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| {
+                if raw_err.trim().is_empty() {
+                    "Anthropic API error".to_string()
+                } else {
+                    truncate_excerpt(&raw_err, 300)
+                }
+            });
+        let msg = format!("Anthropic ({status}): {err_msg}");
+        return if is_retryable_status(status) {
+            Err(LlmCallError::Retryable {
+                retry_after_secs: retry_after,
+                message: msg,
+            })
+        } else {
+            Err(LlmCallError::NonRetryable(msg))
+        };
+    }
+
+    if want_stream && content_type.contains("text/event-stream") {
+        return parse_anthropic_sse_stream(resp, delta_ctx).await;
+    }
+
     let payload: Value = resp
         .json()
         .await
-        .map_err(|e| BurlError::Agent(format!("Anthropic response parse failed: {e}")))?;
+        .map_err(|e| LlmCallError::NonRetryable(format!("Anthropic response parse failed: {e}")))?;
+    parse_anthropic_json_response(&payload)
+}
 
-    if !status.is_success() {
-        let err_msg = payload
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("Anthropic API error");
-        return Err(BurlError::Agent(format!("Anthropic ({status}): {err_msg}")));
+async fn parse_anthropic_sse_stream(
+    mut resp: reqwest::Response,
+    delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
+    let mut thinking_buf = String::new();
+    let mut text_buf = String::new();
+    let mut streamed_text_deltas = false;
+    // Block index -> (id, name, accumulated json string)
+    let mut tool_builders: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    let mut line_buf = String::new();
+    let mut byte_remainder: Vec<u8> = Vec::new();
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| LlmCallError::Retryable {
+        retry_after_secs: None,
+        message: format!("Anthropic stream read error: {e}"),
+    })? {
+        byte_remainder.extend_from_slice(&chunk);
+        let valid_up_to = match std::str::from_utf8(&byte_remainder) {
+            Ok(s) => s.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid_up_to > 0 {
+            let valid_str = std::str::from_utf8(&byte_remainder[..valid_up_to]).unwrap_or("");
+            line_buf.push_str(valid_str);
+            byte_remainder.drain(..valid_up_to);
+        }
+
+        while let Some(nl) = line_buf.find('\n') {
+            let line = line_buf[..nl].trim_end_matches('\r').to_string();
+            line_buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            match ev.get("type").and_then(Value::as_str) {
+                Some("message_start") => {
+                    if let Some(u) = ev
+                        .pointer("/message/usage/input_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        input_tokens = input_tokens.max(u);
+                    }
+                    if let Some(u) = ev
+                        .pointer("/message/usage/output_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        output_tokens = output_tokens.max(u);
+                    }
+                }
+                Some("message_delta") => {
+                    if let Some(u) = ev.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                        output_tokens = output_tokens.max(u);
+                    }
+                    if let Some(u) = ev.pointer("/usage/input_tokens").and_then(Value::as_u64) {
+                        input_tokens = input_tokens.max(u);
+                    }
+                }
+                Some("content_block_start") => {
+                    let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(cb) = ev.get("content_block") {
+                        match cb.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let id = cb
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("call")
+                                    .to_string();
+                                let name = cb
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let initial = cb
+                                    .get("input")
+                                    .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                tool_builders.insert(index, (id, name, initial));
+                            }
+                            Some("text") => {
+                                if let Some(t) = cb
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    text_buf.push_str(t);
+                                    if let Some((tx, msg_id)) = delta_ctx {
+                                        streamed_text_deltas = true;
+                                        let _ = tx
+                                            .send(NativeRuntimeUpdate::Event(
+                                                EventPayload::AgentMessageDelta {
+                                                    message_id: Some(msg_id.to_string()),
+                                                    role: "assistant".to_string(),
+                                                    delta: t.to_string(),
+                                                },
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = cb.get("thinking").and_then(Value::as_str) {
+                                    thinking_buf.push_str(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some("content_block_delta") => {
+                    let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(delta) = ev.get("delta") {
+                        match delta.get("type").and_then(Value::as_str) {
+                            Some("text_delta") => {
+                                if let Some(t) = delta
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    text_buf.push_str(t);
+                                    if let Some((tx, msg_id)) = delta_ctx {
+                                        streamed_text_deltas = true;
+                                        let _ = tx
+                                            .send(NativeRuntimeUpdate::Event(
+                                                EventPayload::AgentMessageDelta {
+                                                    message_id: Some(msg_id.to_string()),
+                                                    role: "assistant".to_string(),
+                                                    delta: t.to_string(),
+                                                },
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                                    thinking_buf.push_str(t);
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(part) =
+                                    delta.get("partial_json").and_then(Value::as_str)
+                                {
+                                    if let Some(entry) = tool_builders.get_mut(&index) {
+                                        entry.2.push_str(part);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some("error") => {
+                    let msg = ev
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Anthropic stream error")
+                        .to_string();
+                    return Err(LlmCallError::Retryable {
+                        retry_after_secs: None,
+                        message: msg,
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
+    let tool_calls = tool_builders
+        .into_values()
+        .map(|(id, name, raw_json)| {
+            let trimmed = raw_json.trim();
+            let input = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| json!({ "raw": trimmed }))
+            };
+            NativeToolCall { id, name, input }
+        })
+        .collect();
+
+    Ok(LlmTurnResponse {
+        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+        text: (!text_buf.is_empty()).then_some(text_buf),
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        streamed_text_deltas,
+    })
+}
+
+fn parse_anthropic_json_response(
+    payload: &Value,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
     let mut thinking_parts = Vec::new();
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
@@ -954,6 +2135,7 @@ async fn call_anthropic(
         tool_calls,
         input_tokens,
         output_tokens,
+        streamed_text_deltas: false,
     })
 }
 
@@ -963,7 +2145,8 @@ async fn call_openai(
     system_prompt: &str,
     messages: &[NativeMessage],
     tools: &[Value],
-) -> Result<LlmTurnResponse> {
+    delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
     let mut oai_messages = vec![json!({
         "role": "system",
         "content": system_prompt,
@@ -1026,41 +2209,225 @@ async fn call_openai(
         .collect();
 
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-    let body = json!({
+    let want_stream = delta_ctx.is_some();
+    let mut body = json!({
         "model": config.model,
         "messages": oai_messages,
-        "tools": oai_tools,
+        "stream": want_stream,
     });
+    if want_stream {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if !oai_tools.is_empty() {
+        body["tools"] = Value::Array(oai_tools);
+    }
 
-    debug!(url = %url, model = %config.model, "calling OpenAI-compatible Chat API");
+    debug!(url = %url, model = %config.model, stream = want_stream, "calling OpenAI-compatible Chat API");
 
     let mut req = client.post(&url).json(&body);
     if !config.api_key.is_empty() {
         req = req.bearer_auth(&config.api_key);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BurlError::Agent(format!("LLM request failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| LlmCallError::Retryable {
+        retry_after_secs: None,
+        message: format!("LLM request failed: {e}"),
+    })?;
 
     let status = resp.status();
+    let retry_after = parse_retry_after_secs(resp.headers());
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if !status.is_success() {
+        let raw_err = resp.text().await.unwrap_or_default();
+        let err_msg = serde_json::from_str::<Value>(&raw_err)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| {
+                if raw_err.trim().is_empty() {
+                    "OpenAI-compatible API error".to_string()
+                } else {
+                    truncate_excerpt(&raw_err, 300)
+                }
+            });
+        let msg = format!("LLM ({status}): {err_msg}");
+        return if is_retryable_status(status) {
+            Err(LlmCallError::Retryable {
+                retry_after_secs: retry_after,
+                message: msg,
+            })
+        } else {
+            Err(LlmCallError::NonRetryable(msg))
+        };
+    }
+
+    if want_stream && content_type.contains("text/event-stream") {
+        return parse_openai_sse_stream(resp, delta_ctx).await;
+    }
+
     let payload: Value = resp
         .json()
         .await
-        .map_err(|e| BurlError::Agent(format!("LLM response parse failed: {e}")))?;
+        .map_err(|e| LlmCallError::NonRetryable(format!("LLM response parse failed: {e}")))?;
+    parse_openai_json_response(&payload)
+}
 
-    if !status.is_success() {
-        let err_msg = payload
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("OpenAI-compatible API error");
-        return Err(BurlError::Agent(format!("LLM ({status}): {err_msg}")));
+async fn parse_openai_sse_stream(
+    mut resp: reqwest::Response,
+    delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
+    let mut text_buf = String::new();
+    let mut thinking_buf = String::new();
+    let mut streamed_text_deltas = false;
+    // index -> (id, name, args_json)
+    let mut tool_builders: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    let mut line_buf = String::new();
+    let mut byte_remainder: Vec<u8> = Vec::new();
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| LlmCallError::Retryable {
+        retry_after_secs: None,
+        message: format!("LLM stream read error: {e}"),
+    })? {
+        byte_remainder.extend_from_slice(&chunk);
+        let valid_up_to = match std::str::from_utf8(&byte_remainder) {
+            Ok(s) => s.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid_up_to > 0 {
+            let valid_str = std::str::from_utf8(&byte_remainder[..valid_up_to]).unwrap_or("");
+            line_buf.push_str(valid_str);
+            byte_remainder.drain(..valid_up_to);
+        }
+
+        while let Some(nl) = line_buf.find('\n') {
+            let line = line_buf[..nl].trim_end_matches('\r').to_string();
+            line_buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+
+            if let Some(usage) = ev.get("usage") {
+                if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                    input_tokens = input_tokens.max(p);
+                }
+                if let Some(c) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                    output_tokens = output_tokens.max(c);
+                }
+            }
+
+            let Some(delta) = ev.pointer("/choices/0/delta") else {
+                continue;
+            };
+
+            if let Some(content) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                text_buf.push_str(content);
+                if let Some((tx, msg_id)) = delta_ctx {
+                    streamed_text_deltas = true;
+                    let _ = tx
+                        .send(NativeRuntimeUpdate::Event(
+                            EventPayload::AgentMessageDelta {
+                                message_id: Some(msg_id.to_string()),
+                                role: "assistant".to_string(),
+                                delta: content.to_string(),
+                            },
+                        ))
+                        .await;
+                }
+            }
+
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                thinking_buf.push_str(r);
+            }
+
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for (pos, tc) in tcs.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(pos);
+                    let entry = tool_builders
+                        .entry(index)
+                        .or_insert_with(|| (format!("call_{index}"), String::new(), String::new()));
+                    if let Some(id) = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
     }
 
-    let msg_obj = payload
-        .pointer("/choices/0/message")
-        .ok_or_else(|| BurlError::Agent("LLM response missing choices[0].message".into()))?;
+    let tool_calls = tool_builders
+        .into_values()
+        .filter(|(_, name, _)| !name.is_empty())
+        .map(|(id, name, raw_args)| {
+            let trimmed = raw_args.trim();
+            let input = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| json!({ "raw": trimmed }))
+            };
+            NativeToolCall { id, name, input }
+        })
+        .collect();
+
+    Ok(LlmTurnResponse {
+        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+        text: (!text_buf.is_empty()).then_some(text_buf),
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        streamed_text_deltas,
+    })
+}
+
+fn parse_openai_json_response(
+    payload: &Value,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
+    let msg_obj = payload.pointer("/choices/0/message").ok_or_else(|| {
+        LlmCallError::NonRetryable("LLM response missing choices[0].message".into())
+    })?;
 
     let text = msg_obj
         .get("content")
@@ -1111,6 +2478,7 @@ async fn call_openai(
         tool_calls,
         input_tokens,
         output_tokens,
+        streamed_text_deltas: false,
     })
 }
 
@@ -1122,7 +2490,7 @@ fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> Opti
         (15.0, 75.0)
     } else if m.contains("claude-haiku") {
         (0.8, 4.0)
-    } else if m.contains("gpt-4o-mini") {
+    } else if m.contains("gpt-4o-mini") || m.contains("gpt-4.1-mini") {
         (0.15, 0.60)
     } else if m.contains("gpt-4o") || m.contains("gpt-4.1") {
         (2.50, 10.0)
@@ -1135,7 +2503,6 @@ fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> Opti
             + (output_tokens as f64 / 1_000_000.0) * out_per_m,
     )
 }
-
 
 fn parse_tool_exit_code(output: &str) -> Option<i32> {
     let first = output.lines().next()?;
@@ -1161,10 +2528,18 @@ fn compute_simple_file_diff(
     let before_str = before.and_then(|b| std::str::from_utf8(b).ok());
     let after_str = after.and_then(|b| std::str::from_utf8(b).ok());
     let (Some(b_lines), Some(a_lines)) = (
-        before_str.map(|s| s.lines().collect::<Vec<_>>()).or_else(|| before.is_none().then(Vec::new)),
-        after_str.map(|s| s.lines().collect::<Vec<_>>()).or_else(|| after.is_none().then(Vec::new)),
+        before_str
+            .map(|s| s.lines().collect::<Vec<_>>())
+            .or_else(|| before.is_none().then(Vec::new)),
+        after_str
+            .map(|s| s.lines().collect::<Vec<_>>())
+            .or_else(|| after.is_none().then(Vec::new)),
     ) else {
-        return (0, 0, Some(format!("Binary files a/{rel_path} and b/{rel_path} differ")));
+        return (
+            0,
+            0,
+            Some(format!("Binary files a/{rel_path} and b/{rel_path} differ")),
+        );
     };
 
     // Trim common prefix and suffix for compact hunk representation
@@ -1224,4 +2599,382 @@ fn compute_simple_file_diff(
     }
 
     (added, removed, Some(truncate_excerpt(&patch, 16_384)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burl_core::{AgentKind, JobStatus, JobVisibility, PolicyEngine};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    fn test_job(prompt: &str) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            title: "Native test".to_string(),
+            prompt: prompt.to_string(),
+            agent: AgentKind::Native,
+            repo_path: ".".to_string(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: None,
+            command_override: None,
+            model: None,
+            status: JobStatus::Running,
+            exit_code: None,
+            error_message: None,
+            created_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            finished_at: None,
+            last_seq: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: None,
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: Some(8),
+            max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: JobVisibility::Shared,
+        }
+    }
+
+    fn test_control() -> (
+        AgentControl,
+        mpsc::Receiver<crate::control::ApprovalRequest>,
+    ) {
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = mpsc::channel(8);
+        let (approval_tx, approval_rx) = mpsc::channel(8);
+        (
+            AgentControl {
+                cancel: CancellationToken::new(),
+                pause_rx,
+                steer_rx,
+                approval_tx,
+                require_approval: false,
+                policy: Arc::new(PolicyEngine::new(Vec::new())),
+            },
+            approval_rx,
+        )
+    }
+
+    async fn spawn_mock_http(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_bg = counter.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = counter_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = responses
+                    .get(idx)
+                    .or_else(|| responses.last())
+                    .cloned()
+                    .unwrap_or((200, "application/json", "{}".to_string()));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let status_text = match resp.0 {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.0,
+                        status_text,
+                        resp.1,
+                        resp.2.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(resp.2.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), counter)
+    }
+
+    #[tokio::test]
+    async fn streams_openai_sse_parallel_tools_and_subagent_rollup() {
+        let ws = std::env::temp_dir().join(format!("burl-native-sse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join(".burl")).unwrap();
+        std::fs::write(ws.join(".burl/AGENTS.md"), "Always cite exact files.").unwrap();
+        std::fs::write(ws.join("alpha.txt"), "hello alpha\n").unwrap();
+        std::fs::write(ws.join("beta.txt"), "hello beta\n").unwrap();
+
+        // Turn 1: parent calls read_file(alpha), read_file(beta), and spawn_subagent in parallel!
+        let turn1_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"files...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"beta.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"spawn_subagent\",\"arguments\":\"{\\\"task\\\":\\\"summarize alpha\\\"}\"}}]}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        // Turn 2: parent receives all 3 tool results and finishes with streamed answer
+        let turn2_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"All \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done!\"}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        // Fast model server handles the sub-agent call
+        let subagent_json = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "Sub-agent verified alpha.txt" } }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 10 }
+        })
+        .to_string();
+
+        let (primary_url, _) = spawn_mock_http(vec![
+            (200, "text/event-stream", turn1_sse),
+            (200, "text/event-stream", turn2_sse),
+        ])
+        .await;
+        let (fast_url, fast_hits) =
+            spawn_mock_http(vec![(200, "application/json", subagent_json)]).await;
+
+        let routing = NativeRoutingConfig {
+            primary: NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: primary_url,
+                api_key: "test".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            fallbacks: Vec::new(),
+            fast_provider: Some(NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: fast_url,
+                api_key: "test".into(),
+                model: "gpt-4o-mini".into(),
+            }),
+            max_retries: 1,
+            base_backoff_ms: 10,
+            compact_threshold_tokens: None,
+            system_prompt_profile: Some("default".into()),
+            custom_system_prompt: None,
+        };
+
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Inspect alpha and beta");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut deltas = String::new();
+        let mut loaded_agents_md = false;
+        let mut last_total_tokens = 0u64;
+        while let Ok(upd) = rx.try_recv() {
+            if let NativeRuntimeUpdate::Event(ev) = upd {
+                match ev {
+                    EventPayload::AgentMessageDelta { delta, .. } => deltas.push_str(&delta),
+                    EventPayload::SystemNotice { message, .. }
+                        if message.contains(".burl/AGENTS.md") =>
+                    {
+                        loaded_agents_md = true;
+                    }
+                    EventPayload::UsageUpdated { total_tokens, .. } => {
+                        last_total_tokens = total_tokens;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(loaded_agents_md);
+        assert_eq!(deltas, "Checking files...All done!");
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        // 100+25 (turn1) + 40+10 (subagent) + 200+30 (turn2) = 405
+        assert_eq!(last_total_tokens, 405);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn retries_429_and_falls_back_to_secondary_provider() {
+        let ws = std::env::temp_dir().join(format!("burl-native-fb-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Primary returns 429 twice -> exhausts retries -> falls back to Anthropic SSE fallback
+        let (primary_url, primary_hits) = spawn_mock_http(vec![
+            (
+                429,
+                "application/json",
+                r#"{"error":{"message":"rate limited"}}"#.into(),
+            ),
+            (
+                429,
+                "application/json",
+                r#"{"error":{"message":"still rate limited"}}"#.into(),
+            ),
+        ])
+        .await;
+
+        let anthropic_sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":55}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Recovered via fallback!\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n"
+        )
+        .to_string();
+
+        let (fallback_url, fallback_hits) =
+            spawn_mock_http(vec![(200, "text/event-stream", anthropic_sse)]).await;
+
+        let routing = NativeRoutingConfig {
+            primary: NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: primary_url,
+                api_key: "k1".into(),
+                model: "gpt-4o".into(),
+            },
+            fallbacks: vec![NativeProviderConfig {
+                provider: LlmProvider::Anthropic,
+                base_url: fallback_url,
+                api_key: "k2".into(),
+                model: "claude-haiku-3-5".into(),
+            }],
+            fast_provider: None,
+            max_retries: 1,
+            base_backoff_ms: 10,
+            compact_threshold_tokens: None,
+            system_prompt_profile: None,
+            custom_system_prompt: None,
+        };
+
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Say hello");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+
+        let mut saw_fallback_notice = false;
+        let mut streamed = String::new();
+        while let Ok(upd) = rx.try_recv() {
+            if let NativeRuntimeUpdate::Event(ev) = upd {
+                match ev {
+                    EventPayload::SystemNotice { message, .. }
+                        if message.contains("falling back") =>
+                    {
+                        saw_fallback_notice = true;
+                    }
+                    EventPayload::AgentMessageDelta { delta, .. } => streamed.push_str(&delta),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_fallback_notice);
+        assert_eq!(streamed, "Recovered via fallback!");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn compacts_long_conversation_history_cleanly() {
+        let (sum_url, _) = spawn_mock_http(vec![(
+            200,
+            "application/json",
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "Concise summary of earlier edits." } }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 15 }
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: sum_url,
+            api_key: "k".into(),
+            model: "gpt-4o-mini".into(),
+        });
+
+        let mut messages = vec![NativeMessage {
+            role: "user".into(),
+            text: Some("Original objective".into()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }];
+        let big = "x".repeat(2000);
+        for i in 0..10 {
+            messages.push(NativeMessage {
+                role: "assistant".into(),
+                text: Some(format!("step {i} {big}")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+            });
+            messages.push(NativeMessage {
+                role: "user".into(),
+                text: Some(format!("reply {i}")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+            });
+        }
+
+        let mut cp = NativeCheckpoint {
+            provider: LlmProvider::OpenAiCompatible,
+            model: "gpt-4o-mini".into(),
+            turn: 10,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            estimated_cost_usd: None,
+            messages,
+        };
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
+        let client = reqwest::Client::new();
+
+        maybe_compact_history(&client, &routing, &mut cp, 1000, &tx, &cancel).await;
+
+        assert!(cp.messages.len() < 12);
+        assert_eq!(cp.messages[0].text.as_deref(), Some("Original objective"));
+        assert!(cp.messages[1]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Concise summary of earlier edits."));
+        let mut saw_notice = false;
+        while let Ok(upd) = rx.try_recv() {
+            if let NativeRuntimeUpdate::Event(EventPayload::SystemNotice { message, .. }) = upd {
+                if message.contains("Compacted conversation context") {
+                    saw_notice = true;
+                }
+            }
+        }
+        assert!(saw_notice);
+    }
 }

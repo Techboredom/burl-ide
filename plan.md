@@ -140,13 +140,13 @@ pub trait JobRunner: Send + Sync {
   - **Custom Shell**: Arbitrary command/script runner for easy testing and custom workflows.
   - Each preset supports configurable binary paths, argument templates, model overrides, and environment profiles (so agents can run locally or inside K8s Pod images).
 - **ACP Adapter (Phase 2)**: Connects to Agent Client Protocol–compatible agents (e.g., OpenCode, Antigravity, ACP bridges) over JSON-RPC for structured plans, diffs, and tool-approval prompts.
-- **Built-in Rust Agent (`burl-agent::native`, Phase 2)**: A minimal, dependency-light coding loop in Rust (streaming Anthropic/OpenAI-compatible HTTP APIs + worktree-scoped tools: `read`, `edit`, `search`, `exec`) with persisted message history so jobs can pause, resume, or recover across restarts.
+- **Built-in Rust Agent (`burl-agent::native`, Phase 2 → Phase 11)**: A production-grade coding loop in Rust (SSE streaming across Anthropic/OpenAI-compatible/Ollama APIs, retry & provider/model fallback, fast-model routing, automatic context compaction, parallel read-only tools + jailed `find_files`/`apply_patch`/`delete_file`/`git_status`/`git_diff`/`web_fetch`/`spawn_subagent`, `.burl/AGENTS.md` project instructions, and durable checkpoints) runnable both locally and inside hardened Kubernetes Pods via headless `burl worker`.
 
 ### E. Security Baseline
 
 - Mandatory authentication (constant-time bearer token / Personal Access Tokens / `HttpOnly` session cookies / OIDC SSO, plus trusted-proxy header mode restricted by `--trusted-proxy-ips` for Tailscale / Cloudflare Access / OAuth2 Proxy) whenever binding beyond `127.0.0.1`.
 - Same-origin `Host` + `Origin` + `Sec-Fetch-Site` guards protecting local dev mode and WebSocket handshakes against DNS rebinding and Cross-Site WebSocket Hijacking (CSWSH), paired with strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
-- Control-plane runtime secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_OIDC_CLIENT_SECRET`, webhook secrets) stripped from child agent/PTY environments and redacted before persisting events, checkpoints, or firing outbound notifications.
+- Control-plane runtime secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_OIDC_CLIENT_SECRET`, webhook secrets) and single-use worker tokens (`BURL_WORKER_TOKEN`) stripped from child agent/tool/PTY environments and redacted before persisting events, checkpoints, or firing outbound notifications.
 
 ---
 
@@ -291,16 +291,16 @@ pub trait JobRunner: Send + Sync {
   - Added encrypted-at-rest **MCP Server** (`stdio`, `sse`, `streamable_http`) and **Knowledge Source** (`pgvector`, `qdrant`, `weaviate`, `docs_mcp`, `http_search`, `local_docs`) management, live connection health tests, automatic runtime env wiring (`BURL_MCP_SERVERS_JSON`, `BURL_KNOWLEDGE_SOURCES_JSON`, per-source env vars), and a dedicated **Settings → MCP & RAG** UI tab (`KnowledgeAndMcpTab`).
   - Shipped 3 built-in starter pipeline templates (`GET /api/v1/pipelines/templates`): **RAG: Document Ingestion → Chunk & Embed → Retrieval Eval**, **Issue-to-PR (Plan → Code → Test → Approve → PR)**, and **Scheduled Repo Maintenance**.
 
-### Phase 11 — First-Class Native Burl Agent & Containerized K8s Worker
+### Phase 11 — First-Class Native Burl Agent & Containerized K8s Worker (Completed)
 
 *Goal: Elevate Burl's built-in Native Rust Agent into a self-sufficient, production-grade coding agent that runs natively inside Kubernetes Pods as well as locally—removing any hard dependency on external CLI utilities.*
 
-- **11A — Containerized Native Agent Worker (`burl worker`) for Kubernetes:**
-  - Add a headless `burl worker` subcommand packaged into `deploy/Dockerfile.agent` so the **Native Rust Agent** runs inside hardened, isolated Kubernetes Pods (`--runner k8s`) with zero external Node/Python CLI dependencies.
-  - Bridge `burl worker` to the control plane (authenticated WebSocket/RPC or Postgres `LISTEN/NOTIFY` control channel) so Kubernetes-hosted native jobs support full **HITL pause/unpause, live mid-run steering, interactive tool approval gates, and durable turn checkpoints** identical to local runs.
-- **11B — Production-Grade Native Agent Capabilities:**
-  - Upgrade `burl-agent::native` from turn-by-turn HTTP calls to **SSE token-by-token streaming** (`AgentMessageDelta` across Anthropic, OpenAI-compatible, and Ollama endpoints), **parallel tool execution**, and **automatic context-window compaction** so multi-hour jobs stay fast and never exceed token limits.
-  - Expand the jailed built-in toolset (`find_files` globbing, multi-hunk `apply_patch`, `delete_file`, structured `git_diff`/`git_status`, policy-gated `web_fetch`), and add automatic project instruction loading (`.burl/AGENTS.md` / `AGENTS.md`) + custom system prompt profiles.
-- **11C — Resilient Model Routing & Native Sub-Agents:**
-  - Add exponential-backoff retries and **provider/model fallback** on transient `429`/`5xx` or local server hiccups, plus role-based model routing (e.g. fast/local Ollama model for exploration & compaction, flagship model for code edits).
-  - Add native **sub-agent delegation** (`spawn_subagent` tool) so complex runs can fan out focused read-only research or verification sub-tasks with separate context windows while rolling token/cost telemetry into the parent job.
+- **11A — Containerized Native Agent Worker (`burl worker`) for Kubernetes (Completed):**
+  - Added headless `burl worker` subcommand (`crates/burl-server/src/worker.rs`) and `burl-agent::worker_protocol` (`ServerToWorker` / `WorkerToServer` frames), packaged into a self-contained multi-stage Rust image in `deploy/Dockerfile.agent` (`ENTRYPOINT ["/usr/local/bin/burl", "worker"]`, non-root UID 10001, zero Node/Python CLI dependencies).
+  - Mounted an authenticated single-use WebSocket bridge (`WS /api/v1/worker/jobs/{id}/bridge`, verified with constant-time SHA-256 bearer auth prior to upgrade, registered with `SecretRedactor`, and stripped from worker & child command environments) enabling `AgentKind::Native` inside `K8sPodRunner` Pods (plus optional local `BURL_NATIVE_WORKER_MODE=subprocess`) with full **HITL pause/unpause, live mid-run steering, interactive tool approval gates, audit capture forwarding, and durable turn checkpoints**—paired with `--control-plane-url` / `BURL_CONTROL_PLANE_URL` and Helm `NetworkPolicy` control-plane egress rules.
+- **11B — Production-Grade Native Agent Capabilities (Completed):**
+  - Upgraded `burl-agent::native` with live **SSE token-by-token streaming** (`EventPayload::AgentMessageDelta` across Anthropic, OpenAI-compatible, and Ollama endpoints with automatic non-streaming JSON fallback), **parallel read-only tool execution** via `tokio::task::JoinSet` (keeping mutating/policy-gated tools sequentially audited), and **automatic context-window compaction** (`BURL_NATIVE_COMPACT_TOKENS`, safe non-tool cut boundaries, fast-provider summarization with deterministic fallback).
+  - Expanded the jailed built-in toolset (`find_files` globbing, atomic multi-hunk & unified-diff `apply_patch`, `delete_file`, `git_status`, `git_diff`, policy-gated SSRF-protected `web_fetch`), and added automatic project instruction loading (`.burl/AGENTS.md` / `AGENTS.md` / `CLAUDE.md`) plus system prompt profiles (`default`, `reviewer`, `researcher`, `minimal` via `BURL_AGENT_PROFILE` / `BURL_NATIVE_SYSTEM_PROMPT`).
+- **11C — Resilient Model Routing & Native Sub-Agents (Completed):**
+  - Added exponential-backoff retries honoring `Retry-After` on `408`/`429`/`5xx`/transient network errors, automatic **provider/model fallback** (`BURL_LLM_FALLBACK_MODELS` + secondary Settings UI Model Providers), and role-based **fast-model routing** (`BURL_LLM_FAST_MODEL` for compaction & sub-agents), exposed in **Settings → CLI Runtimes → Native Rust**.
+  - Added native **sub-agent delegation** (`spawn_subagent` tool) running isolated depth-1 read-only research/verification loops routed to the fast model with parent cancellation propagation and automatic token/cost telemetry rollup into the parent job.

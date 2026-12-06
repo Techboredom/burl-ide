@@ -9,14 +9,17 @@ use crate::redact::SecretRedactor;
 use crate::repos;
 use crate::settings::SettingsService;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
-use burl_agent::native::NativeRuntimeUpdate;
+use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
+use burl_agent::worker_protocol::ServerToWorker;
 use burl_core::{
-    validate_git_ref_name, validate_model_name, ActorContext, AgentKind, ApprovalDecisionRequest,
-    ApprovalOutcome, BurlError, CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent,
-    JobRunner, JobStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
-    PolicyEngine, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest, RunSpec,
-    RunningProcess, SteerJobRequest, WorkspaceHandle,
+    constant_time_eq, sha256_hex, validate_git_ref_name, validate_model_name, ActorContext,
+    AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, CreateJobRequest,
+    DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus, LaunchSpec, NewCommandRun,
+    NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine, RecoveredJobState,
+    RemoteTerminal, Result, ResumeJobRequest, RunSpec, RunningProcess, SteerJobRequest,
+    WorkspaceHandle,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use burl_runner_k8s::workspace_subpath_for_job;
 use burl_runner_local::LocalWorktreeRunner;
 use burl_store::{ControlCommand, DashboardNotifyKind, JobStore, StoreNotification};
@@ -58,6 +61,22 @@ pub struct JobManagerConfig {
     pub max_audit_age: Option<Duration>,
     pub max_jobs: Option<usize>,
     pub metrics: Arc<Metrics>,
+    pub control_plane_url: String,
+}
+
+/// Active channels handed to the Axum `/api/v1/worker/jobs/{id}/bridge` WebSocket handler
+/// after authenticating a headless `burl worker` connection.
+pub struct WorkerBridgeAttached {
+    pub init: ServerToWorker,
+    pub update_tx: mpsc::Sender<NativeRuntimeUpdate>,
+    pub approval_tx: mpsc::Sender<ApprovalRequest>,
+    pub server_cmd_rx: mpsc::Receiver<ServerToWorker>,
+    pub finished_tx: oneshot::Sender<std::result::Result<(), String>>,
+}
+
+struct WorkerSessionEntry {
+    token_hash: String,
+    pending: Option<WorkerBridgeAttached>,
 }
 
 struct CustomShellAuditCtx {
@@ -104,6 +123,8 @@ pub struct JobManager {
     active_controls: RwLock<HashMap<Uuid, ActiveControl>>,
     pending_approvals: RwLock<HashMap<(Uuid, String), oneshot::Sender<ApprovalDecision>>>,
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
+    control_plane_url: String,
+    worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
 }
 
 fn is_remote_git_url(repo: &str) -> bool {
@@ -163,6 +184,8 @@ impl JobManager {
             active_controls: RwLock::new(HashMap::new()),
             pending_approvals: RwLock::new(HashMap::new()),
             workspaces: RwLock::new(HashMap::new()),
+            control_plane_url: config.control_plane_url.trim_end_matches('/').to_string(),
+            worker_sessions: RwLock::new(HashMap::new()),
         })
     }
 
@@ -874,10 +897,9 @@ impl JobManager {
             ));
         }
 
-        if self.runner_name == "k8s-pod" && matches!(req.agent, AgentKind::Native | AgentKind::Acp)
-        {
+        if self.runner_name == "k8s-pod" && req.agent == AgentKind::Acp {
             return Err(BurlError::InvalidRequest(format!(
-                "agent '{}' executes on the control-plane host and is disabled in k8s-pod mode; select a containerized CLI agent",
+                "agent '{}' executes on the control-plane host and is disabled in k8s-pod mode; select Native Rust Agent or a containerized CLI agent",
                 req.agent
             )));
         }
@@ -1559,8 +1581,14 @@ impl JobManager {
                 self.execute_acp_job(&job, &handle, &extra_env).await;
             }
             AgentKind::Native => {
-                self.execute_native_job(&job, &handle, resume_checkpoint, followup_prompt)
-                    .await;
+                self.execute_native_job(
+                    &job,
+                    &handle,
+                    resume_checkpoint,
+                    followup_prompt,
+                    &extra_env,
+                )
+                .await;
             }
             _ => {
                 self.execute_cli_job(&job, &handle, &extra_env).await;
@@ -1572,6 +1600,7 @@ impl JobManager {
             .write()
             .await
             .retain(|(jid, _), _| *jid != job_id);
+        self.worker_sessions.write().await.remove(&job_id);
         self.cancelled_jobs.write().await.remove(&job_id);
         info!(job_id = %job_id, "job execution finished");
     }
@@ -1673,47 +1702,293 @@ impl JobManager {
         self.finalize_structured_run(job_id, res).await;
     }
 
+    /// Authenticates and attaches a headless `burl worker` WebSocket connection to an
+    /// active remote Native job. Tokens are verified in constant time and single-use.
+    pub async fn attach_worker_bridge(
+        &self,
+        job_id: Uuid,
+        token: &str,
+    ) -> Result<WorkerBridgeAttached> {
+        let candidate_hash = sha256_hex(token.as_bytes());
+        let mut sessions = self.worker_sessions.write().await;
+        let Some(entry) = sessions.get_mut(&job_id) else {
+            return Err(BurlError::InvalidState(
+                "no active worker bridge session for job".to_string(),
+            ));
+        };
+        if !constant_time_eq(candidate_hash.as_bytes(), entry.token_hash.as_bytes()) {
+            return Err(BurlError::InvalidRequest("invalid worker token".to_string()));
+        }
+        entry.pending.take().ok_or_else(|| {
+            BurlError::InvalidState("worker bridge already attached for this job".to_string())
+        })
+    }
+
+    fn generate_worker_token(&self) -> String {
+        let rng = SystemRandom::new();
+        let mut bytes = [0u8; 32];
+        let _ = rng.fill(&mut bytes);
+        let tok: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.redactor.register_secret(&tok);
+        tok
+    }
+
     async fn execute_native_job(
         self: &Arc<Self>,
         job: &Job,
         handle: &WorkspaceHandle,
         resume_checkpoint: Option<String>,
         followup_prompt: Option<String>,
+        job_extra_env: &HashMap<String, String>,
     ) {
         let job_id = job.id;
         let (control, mut approval_rx, policy) =
             self.register_control(job_id, job.require_approval).await;
 
-        let _ = self
-            .transition_status(
-                job_id,
-                Some(JobStatus::Provisioning),
-                JobStatus::Running,
-                Some("Native Rust agent loop running".to_string()),
-                None,
-                None,
-            )
+        let routing_override = self
+            .settings
+            .resolve_native_routing(job.model.as_deref())
             .await;
 
+        let use_worker_bridge = self.runner_name == "k8s-pod"
+            || std::env::var("BURL_NATIVE_WORKER_MODE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "subprocess" | "remote"));
+
         let (tx, mut rx) = mpsc::channel::<NativeRuntimeUpdate>(256);
-        let job_clone = job.clone();
-        let ws_path = handle.path.clone();
-        let provider_override = self
-            .settings
-            .resolve_native_provider(job.model.as_deref())
-            .await;
-        let native_task = tokio::spawn(async move {
-            burl_agent::native::run_native_job_with_config(
-                &job_clone,
-                ws_path,
-                resume_checkpoint,
+
+        let native_task: tokio::task::JoinHandle<Result<()>> = if use_worker_bridge {
+            let routing = match routing_override
+                .or_else(|| detect_native_routing(job.model.as_deref()))
+            {
+                Some(r) => r,
+                None => {
+                    let msg = "Native Rust agent requires a configured Model Provider in Settings or ANTHROPIC_API_KEY / OPENAI_API_KEY / BURL_LLM_BASE_URL".to_string();
+                    self.finalize_structured_run(job_id, Ok(Err(BurlError::Agent(msg))))
+                        .await;
+                    return;
+                }
+            };
+
+            let worker_token = self.generate_worker_token();
+            let token_hash = sha256_hex(worker_token.as_bytes());
+            let (server_cmd_tx, server_cmd_rx) = mpsc::channel::<ServerToWorker>(64);
+            let (finished_tx, finished_rx) = oneshot::channel::<std::result::Result<(), String>>();
+
+            let init_msg = ServerToWorker::Init {
+                job: job.clone(),
+                existing_checkpoint: resume_checkpoint,
                 followup_prompt,
-                provider_override,
-                tx,
-                control,
-            )
-            .await
-        });
+                routing,
+                policy_rules: policy.rules().to_vec(),
+                require_approval: job.require_approval,
+                extra_env: job_extra_env.clone(),
+            };
+
+            // Forward local/cluster HITL control channels (pause, steer, cancel) over WS bridge
+            let mut pause_rx = control.pause_rx;
+            let mut steer_rx = control.steer_rx;
+            let cancel_tok = control.cancel.clone();
+            let approval_tx_bridge = control.approval_tx;
+            let cmd_tx_fwd = server_cmd_tx.clone();
+            let fwd_handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel_tok.cancelled() => {
+                            let _ = cmd_tx_fwd.send(ServerToWorker::Cancel).await;
+                            break;
+                        }
+                        changed = pause_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let paused = *pause_rx.borrow();
+                            let frame = if paused { ServerToWorker::Pause } else { ServerToWorker::Unpause };
+                            if cmd_tx_fwd.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        steered = steer_rx.recv() => {
+                            match steered {
+                                Some(message) => {
+                                    if cmd_tx_fwd.send(ServerToWorker::Steer { message }).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            });
+
+            {
+                let mut sessions = self.worker_sessions.write().await;
+                sessions.insert(
+                    job_id,
+                    WorkerSessionEntry {
+                        token_hash,
+                        pending: Some(WorkerBridgeAttached {
+                            init: init_msg,
+                            update_tx: tx,
+                            approval_tx: approval_tx_bridge,
+                            server_cmd_rx,
+                            finished_tx,
+                        }),
+                    },
+                );
+            }
+
+            let status_note = if self.runner_name == "k8s-pod" {
+                "Native Rust agent worker Pod running".to_string()
+            } else {
+                "Native Rust agent headless worker running".to_string()
+            };
+            let _ = self
+                .transition_status(
+                    job_id,
+                    Some(JobStatus::Provisioning),
+                    JobStatus::Running,
+                    Some(status_note),
+                    None,
+                    None,
+                )
+                .await;
+
+            let mgr = Arc::clone(self);
+            let handle_clone = handle.clone();
+            let extra_env_clone = job_extra_env.clone();
+            let control_url = self.control_plane_url.clone();
+            tokio::spawn(async move {
+                let res = if mgr.runner_name == "k8s-pod" {
+                    let mut env_vars = HashMap::new();
+                    for (k, v) in &extra_env_clone {
+                        if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                            env_vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                    env_vars.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
+                    env_vars.insert("BURL_JOB_ID".to_string(), job_id.to_string());
+                    env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
+                    env_vars.insert(
+                        "BURL_WORKSPACE_DIR".to_string(),
+                        handle_clone.path.display().to_string(),
+                    );
+                    let launch_spec = LaunchSpec {
+                        program: "burl".to_string(),
+                        args: vec!["worker".to_string()],
+                        env: env_vars,
+                        cwd: handle_clone.path.clone(),
+                    };
+                    match mgr.runner.start(&handle_clone, launch_spec).await {
+                        Ok(mut running) => {
+                            let mut diag_tail = String::new();
+                            let drain_task = tokio::spawn(async move {
+                                while let Some(chunk) = running.output_rx.recv().await {
+                                    if diag_tail.len() < 2048 {
+                                        diag_tail.push_str(&chunk.line);
+                                        diag_tail.push('\n');
+                                    }
+                                }
+                                diag_tail
+                            });
+                            let outcome = tokio::select! {
+                                fin = finished_rx => {
+                                    match fin {
+                                        Ok(Ok(())) => Ok(()),
+                                        Ok(Err(e)) => Err(BurlError::Agent(e)),
+                                        Err(_) => Err(BurlError::Agent("worker bridge disconnected before completion".to_string())),
+                                    }
+                                }
+                                exit = running.exit_rx => {
+                                    let diag = drain_task.await.unwrap_or_default();
+                                    match exit {
+                                        Ok(Ok(Some(0))) => Ok(()),
+                                        Ok(Ok(code)) => Err(BurlError::Agent(format!(
+                                            "burl worker Pod exited with code {:?}{}",
+                                            code,
+                                            if diag.trim().is_empty() { String::new() } else { format!(": {}", diag.trim()) }
+                                        ))),
+                                        Ok(Err(e)) => Err(e),
+                                        Err(_) => Err(BurlError::Agent("worker Pod exit monitor dropped".to_string())),
+                                    }
+                                }
+                            };
+                            outcome
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    // Isolated local subprocess worker mode (`BURL_NATIVE_WORKER_MODE=subprocess`)
+                    let exe = std::env::current_exe().map_err(|e| {
+                        BurlError::Agent(format!("failed to locate burl binary: {e}"))
+                    })?;
+                    let mut cmd = tokio::process::Command::new(exe);
+                    cmd.args([
+                        "worker",
+                        "--control-plane-url",
+                        &control_url,
+                        "--job-id",
+                        &job_id.to_string(),
+                        "--workspace",
+                        &handle_clone.path.display().to_string(),
+                    ])
+                    .env("BURL_WORKER_TOKEN", worker_token)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                    let mut child = cmd.spawn().map_err(|e| {
+                        BurlError::Agent(format!("failed to spawn burl worker subprocess: {e}"))
+                    })?;
+                    tokio::select! {
+                        fin = finished_rx => {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                            match fin {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(e)) => Err(BurlError::Agent(e)),
+                                Err(_) => Err(BurlError::Agent("worker bridge disconnected before completion".to_string())),
+                            }
+                        }
+                        status = child.wait() => {
+                            match status {
+                                Ok(st) if st.success() => Ok(()),
+                                Ok(st) => Err(BurlError::Agent(format!("burl worker exited with status {st}"))),
+                                Err(e) => Err(BurlError::Agent(format!("burl worker wait error: {e}"))),
+                            }
+                        }
+                    }
+                };
+                fwd_handle.abort();
+                mgr.worker_sessions.write().await.remove(&job_id);
+                res
+            })
+        } else {
+            let _ = self
+                .transition_status(
+                    job_id,
+                    Some(JobStatus::Provisioning),
+                    JobStatus::Running,
+                    Some("Native Rust agent loop running".to_string()),
+                    None,
+                    None,
+                )
+                .await;
+
+            let job_clone = job.clone();
+            let ws_path = handle.path.clone();
+            tokio::spawn(async move {
+                burl_agent::native::run_native_job_with_routing(
+                    &job_clone,
+                    ws_path,
+                    resume_checkpoint,
+                    followup_prompt,
+                    routing_override,
+                    tx,
+                    control,
+                )
+                .await
+            })
+        };
 
         let mut tool_seq_by_call_id: HashMap<String, i64> = HashMap::new();
         let mut recorded_files: HashSet<(String, Option<String>)> = HashSet::new();
@@ -1827,8 +2102,16 @@ impl JobManager {
         }
 
         let res = native_task.await;
-        reconcile_workspace_git_changes(&self.audit, job, &handle.path, &policy, &recorded_files)
-            .await;
+        if self.runner_name != "k8s-pod" {
+            reconcile_workspace_git_changes(&self.audit, job, &handle.path, &policy, &recorded_files)
+                .await;
+        } else if let Some(ref pvc_root) = self.k8s_pvc_mount_path {
+            let ws_dir = pvc_root.join(workspace_subpath_for_job(job_id));
+            if ws_dir.exists() {
+                reconcile_workspace_git_changes(&self.audit, job, &ws_dir, &policy, &recorded_files)
+                    .await;
+            }
+        }
         self.finalize_structured_run(job_id, res).await;
     }
 
