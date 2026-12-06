@@ -51,6 +51,7 @@ import {
   type AgentPresetInfo,
   type CreateJobRequest,
   type Job,
+  type JobStatus,
   type ServerInfo,
 } from "./types";
 import {
@@ -87,6 +88,16 @@ interface PersistedLayout {
 }
 
 const LAYOUT_STORAGE_KEY = "burl_layout_v1";
+const DESKTOP_ALERTS_STORAGE_KEY = "burl_desktop_notifications";
+const DEFAULT_DOC_TITLE = "Burl — Agentic Coding Control Plane";
+
+function loadDesktopAlertsEnabled(): boolean {
+  try {
+    return localStorage.getItem(DESKTOP_ALERTS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 const DEFAULT_LAYOUT: PersistedLayout = {
   sidebarCollapsed: false,
   splitView: false,
@@ -144,6 +155,12 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>("commands");
   const [openFileReq, setOpenFileReq] = useState<{ path: string; nonce: number } | null>(null);
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0);
+
+  // Phase 7C: Browser Desktop Notifications & unread tab badge
+  const [desktopAlertsEnabled, setDesktopAlertsEnabled] = useState<boolean>(loadDesktopAlertsEnabled);
+  const [unreadAlerts, setUnreadAlerts] = useState(0);
+  const prevJobStatusesRef = useRef<Map<string, JobStatus> | null>(null);
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialLayout.sidebarCollapsed);
@@ -233,6 +250,93 @@ export function App() {
 
   const { jobs, connectionState } = useDashboardStream(authReady);
 
+  const handleDesktopAlertsChange = (enabled: boolean) => {
+    setDesktopAlertsEnabled(enabled);
+    try {
+      localStorage.setItem(DESKTOP_ALERTS_STORAGE_KEY, enabled ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  // Update browser tab title with unread alert badge
+  useEffect(() => {
+    document.title = unreadAlerts > 0 ? `(${unreadAlerts}) Burl` : DEFAULT_DOC_TITLE;
+    return () => {
+      document.title = DEFAULT_DOC_TITLE;
+    };
+  }, [unreadAlerts]);
+
+  // Clear unread badge when user returns to the tab
+  useEffect(() => {
+    const clearUnread = () => {
+      if (!document.hidden) {
+        setUnreadAlerts(0);
+      }
+    };
+    window.addEventListener("focus", clearUnread);
+    document.addEventListener("visibilitychange", clearUnread);
+    return () => {
+      window.removeEventListener("focus", clearUnread);
+      document.removeEventListener("visibilitychange", clearUnread);
+    };
+  }, []);
+
+  // Watch job status transitions to fire browser alerts when tab is in background
+  useEffect(() => {
+    if (jobs.length === 0) return;
+    const prev = prevJobStatusesRef.current;
+    const nextMap = new Map<string, JobStatus>();
+    for (const j of jobs) {
+      nextMap.set(j.id, j.status);
+    }
+
+    if (prev !== null) {
+      let newAlerts = 0;
+      for (const job of jobs) {
+        const oldStatus = prev.get(job.id);
+        if (!oldStatus || oldStatus === job.status) continue;
+        const becameTerminal =
+          isActiveStatus(oldStatus) &&
+          (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled");
+        const needsApproval =
+          oldStatus !== "waiting_for_input" && job.status === "waiting_for_input";
+
+        if ((becameTerminal || needsApproval) && document.hidden) {
+          newAlerts += 1;
+          if (
+            desktopAlertsEnabled &&
+            typeof window !== "undefined" &&
+            "Notification" in window &&
+            Notification.permission === "granted"
+          ) {
+            const heading = needsApproval
+              ? `Approval needed: ${job.title}`
+              : job.status === "succeeded"
+                ? `Job succeeded: ${job.title}`
+                : job.status === "failed"
+                  ? `Job failed: ${job.title}`
+                  : `Job cancelled: ${job.title}`;
+            const notif = new Notification(heading, {
+              body: `${agentDisplayName(job.agent)} · ${repoBasename(job.repo_path)}`,
+              tag: `burl-job-${job.id}-${job.status}`,
+            });
+            notif.onclick = () => {
+              window.focus();
+              setSelectedJobId(job.id);
+              notif.close();
+            };
+          }
+        }
+      }
+      if (newAlerts > 0) {
+        setUnreadAlerts((c) => c + newAlerts);
+      }
+    }
+
+    prevJobStatusesRef.current = nextMap;
+  }, [jobs, desktopAlertsEnabled]);
+
   useEffect(() => {
     if (jobs.length === 0) {
       setSelectedJobId(null);
@@ -262,6 +366,11 @@ export function App() {
         e.preventDefault();
         setPaletteMode("files");
         setPaletteOpen((prev) => (prev && paletteMode === "files" ? false : true));
+      } else if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        setActiveTab("code");
+        setRightPaneTab("code");
+        setSearchFocusNonce((n) => n + 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -480,6 +589,16 @@ export function App() {
         run: () => selectIdeTab("code"),
       },
       {
+        id: "search-workspace",
+        category: "Code",
+        label: "Search Across Workspace (⌘⇧F)",
+        run: () => {
+          setActiveTab("code");
+          setRightPaneTab("code");
+          setSearchFocusNonce((n) => n + 1);
+        },
+      },
+      {
         id: "view-timeline",
         category: "View",
         label: "Switch to Event Timeline",
@@ -621,6 +740,7 @@ export function App() {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <JobEventStream
+          job={selectedJob}
           events={events}
           streamStatus={streamStatus}
           lastSeq={lastSeq || selectedJob.last_seq}
@@ -696,6 +816,7 @@ export function App() {
           key={`code-${selectedJob.id}`}
           jobId={selectedJob.id}
           openFileRequest={openFileReq}
+          searchFocusNonce={searchFocusNonce}
         />
       );
     }
@@ -1282,6 +1403,11 @@ export function App() {
         open={settingsOpen}
         serverInfo={serverInfo}
         templates={templates}
+        desktopAlertsEnabled={desktopAlertsEnabled}
+        onDesktopAlertsChange={handleDesktopAlertsChange}
+        onConfigChanged={() => {
+          void api.agents().then(setAgents).catch(() => {});
+        }}
         onClose={() => setSettingsOpen(false)}
         onResetLayout={handleResetLayout}
         onDeleteTemplate={handleDeleteTemplate}

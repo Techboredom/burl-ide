@@ -314,6 +314,39 @@ impl JobStore {
         }
     }
 
+    pub async fn upsert_setting(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => s.upsert_setting(namespace, key, value_json).await,
+            Self::Postgres(p) => p.upsert_setting(namespace, key, value_json).await,
+        }
+    }
+
+    pub async fn get_setting(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        match self {
+            Self::Sqlite(s) => s.get_setting(namespace, key).await,
+            Self::Postgres(p) => p.get_setting(namespace, key).await,
+        }
+    }
+
+    pub async fn list_settings(&self, namespace: &str) -> Result<Vec<(String, String)>> {
+        match self {
+            Self::Sqlite(s) => s.list_settings(namespace).await,
+            Self::Postgres(p) => p.list_settings(namespace).await,
+        }
+    }
+
+    pub async fn delete_setting(&self, namespace: &str, key: &str) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => s.delete_setting(namespace, key).await,
+            Self::Postgres(p) => p.delete_setting(namespace, key).await,
+        }
+    }
+
     pub async fn mark_interrupted_jobs_with_options(
         &self,
         keep_active_ids: &[Uuid],
@@ -838,6 +871,69 @@ impl SqliteStore {
         }
         Ok(updated)
     }
+
+    pub async fn upsert_setting(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO settings_records (namespace, record_key, value_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(namespace, record_key)
+            DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(namespace)
+        .bind(key)
+        .bind(value_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite upsert_setting failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn get_setting(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT value_json FROM settings_records WHERE namespace = ?1 AND record_key = ?2",
+        )
+        .bind(namespace)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite get_setting failed: {e}")))?;
+        Ok(row.map(|r| r.get("value_json")))
+    }
+
+    pub async fn list_settings(&self, namespace: &str) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT record_key, value_json FROM settings_records WHERE namespace = ?1 ORDER BY record_key ASC",
+        )
+        .bind(namespace)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite list_settings failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("record_key"), r.get("value_json")))
+            .collect())
+    }
+
+    pub async fn delete_setting(&self, namespace: &str, key: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM settings_records WHERE namespace = ?1 AND record_key = ?2",
+        )
+        .bind(namespace)
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite delete_setting failed: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {
@@ -1086,6 +1182,37 @@ mod tests {
         assert_eq!(snap.total_input_tokens, 400);
         assert_eq!(snap.total_output_tokens, 200);
         assert!((snap.total_estimated_cost_usd - 0.20).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_settings_records_crud_works() {
+        let path = test_db_path("settings");
+        let store = SqliteStore::connect(&path).await.unwrap();
+
+        store
+            .upsert_setting("git_credentials", "cred-1", r#"{"host":"github.com"}"#)
+            .await
+            .unwrap();
+        store
+            .upsert_setting("git_credentials", "cred-2", r#"{"host":"gitlab.com"}"#)
+            .await
+            .unwrap();
+        store
+            .upsert_setting("git_credentials", "cred-1", r#"{"host":"github.example"}"#)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.get_setting("git_credentials", "cred-1").await.unwrap().as_deref(),
+            Some(r#"{"host":"github.example"}"#)
+        );
+        let all = store.list_settings("git_credentials").await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(store.delete_setting("git_credentials", "cred-1").await.unwrap());
+        assert!(!store.delete_setting("git_credentials", "cred-1").await.unwrap());
+        assert_eq!(store.list_settings("git_credentials").await.unwrap().len(), 1);
 
         let _ = std::fs::remove_file(&path);
     }

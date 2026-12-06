@@ -1,15 +1,30 @@
 import type {
+  AgentKind,
   AgentPresetInfo,
+  CliConfigFileResponse,
   CreateJobRequest,
+  DiscoveredModel,
   FileContentResponse,
   FileEntry,
   GitActionResponse,
+  GitBranchesResponse,
   GitCreatePrResponse,
+  GitCredentialPublic,
   GitDiffResponse,
+  GitLogResponse,
   GitStatusResponse,
   HealthInfo,
   Job,
+  ModelProviderPublic,
+  ProviderTestResult,
+  RepoSummary,
+  RuntimeConfigPublic,
+  RuntimeTestResult,
   ServerInfo,
+  UpsertGitCredentialRequest,
+  UpsertModelProviderRequest,
+  UpsertRuntimeConfigRequest,
+  WorkspaceSearchResponse,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "burl_auth_token";
@@ -157,6 +172,8 @@ export const api = {
     apiFetch<void>(`/api/v1/jobs/${id}`, {
       method: "DELETE",
     }),
+
+  // --- Workspace Files & Search ---
   listFiles: async (id: string, path = "."): Promise<FileEntry[]> => {
     const q = new URLSearchParams({ path });
     const res = await apiFetch<{ entries: FileEntry[] }>(`/api/v1/jobs/${id}/files?${q}`);
@@ -165,6 +182,10 @@ export const api = {
   fileIndex: async (id: string): Promise<string[]> => {
     const res = await apiFetch<{ files: string[] }>(`/api/v1/jobs/${id}/files/index`);
     return res.files;
+  },
+  searchFiles: (id: string, query: string, limit = 200): Promise<WorkspaceSearchResponse> => {
+    const q = new URLSearchParams({ q: query, limit: String(limit) });
+    return apiFetch<WorkspaceSearchResponse>(`/api/v1/jobs/${id}/files/search?${q}`);
   },
   readFile: (id: string, path: string): Promise<FileContentResponse> => {
     const q = new URLSearchParams({ path });
@@ -175,11 +196,63 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ path, content }),
     }),
+  createDirectory: (id: string, path: string): Promise<{ ok: boolean; path: string }> =>
+    apiFetch<{ ok: boolean; path: string }>(`/api/v1/jobs/${id}/files/mkdir`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  renamePath: (id: string, from: string, to: string): Promise<{ ok: boolean }> =>
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${id}/files/rename`, {
+      method: "POST",
+      body: JSON.stringify({ from, to }),
+    }),
+  deletePath: (id: string, path: string): Promise<{ ok: boolean }> => {
+    const q = new URLSearchParams({ path });
+    return apiFetch<{ ok: boolean }>(`/api/v1/jobs/${id}/file?${q}`, {
+      method: "DELETE",
+    });
+  },
+
+  // --- Git Operations ---
   gitStatus: (id: string): Promise<GitStatusResponse> =>
     apiFetch<GitStatusResponse>(`/api/v1/jobs/${id}/git/status`),
   gitDiff: (id: string, path?: string): Promise<GitDiffResponse> => {
     const q = path ? `?${new URLSearchParams({ path })}` : "";
     return apiFetch<GitDiffResponse>(`/api/v1/jobs/${id}/git/diff${q}`);
+  },
+  gitStage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/stage`, {
+      method: "POST",
+      body: JSON.stringify({ path: path ?? null, all }),
+    }),
+  gitUnstage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/unstage`, {
+      method: "POST",
+      body: JSON.stringify({ path: path ?? null, all }),
+    }),
+  gitDiscard: (id: string, path: string): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/discard`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  gitBranches: (id: string): Promise<GitBranchesResponse> =>
+    apiFetch<GitBranchesResponse>(`/api/v1/jobs/${id}/git/branches`),
+  gitCheckout: (id: string, branch: string, create = false): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/checkout`, {
+      method: "POST",
+      body: JSON.stringify({ branch, create }),
+    }),
+  gitFetch: (id: string): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/fetch`, {
+      method: "POST",
+    }),
+  gitPull: (id: string): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/pull`, {
+      method: "POST",
+    }),
+  gitLog: (id: string, limit = 30): Promise<GitLogResponse> => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    return apiFetch<GitLogResponse>(`/api/v1/jobs/${id}/git/log?${q}`);
   },
   gitCommit: (id: string, message: string, stageAll = true): Promise<GitActionResponse> =>
     apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/commit`, {
@@ -198,4 +271,123 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // --- Managed Repositories ---
+  listRepos: async (): Promise<RepoSummary[]> => {
+    const res = await apiFetch<{ repos: RepoSummary[] }>("/api/v1/repos");
+    return res.repos;
+  },
+  cloneRepo: async (payload: {
+    url: string;
+    name?: string;
+    credential_id?: string;
+  }): Promise<RepoSummary> => {
+    const res = await apiFetch<{ repo: RepoSummary }>("/api/v1/repos/clone", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return res.repo;
+  },
+
+  // --- Settings: Git Credentials ---
+  listGitCredentials: async (): Promise<GitCredentialPublic[]> => {
+    const res = await apiFetch<{ credentials: GitCredentialPublic[] }>(
+      "/api/v1/settings/git-credentials"
+    );
+    return res.credentials;
+  },
+  upsertGitCredential: async (req: UpsertGitCredentialRequest): Promise<GitCredentialPublic> => {
+    const res = await apiFetch<{ credential: GitCredentialPublic }>(
+      "/api/v1/settings/git-credentials",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.credential;
+  },
+  deleteGitCredential: (id: string) =>
+    apiFetch<void>(`/api/v1/settings/git-credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  // --- Settings: Model Providers & Model Discovery ---
+  listProviders: async (): Promise<ModelProviderPublic[]> => {
+    const res = await apiFetch<{ providers: ModelProviderPublic[] }>("/api/v1/settings/providers");
+    return res.providers;
+  },
+  upsertProvider: async (req: UpsertModelProviderRequest): Promise<ModelProviderPublic> => {
+    const res = await apiFetch<{ provider: ModelProviderPublic }>("/api/v1/settings/providers", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.provider;
+  },
+  deleteProvider: (id: string) =>
+    apiFetch<void>(`/api/v1/settings/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  testProvider: async (id: string): Promise<ProviderTestResult> => {
+    const res = await apiFetch<{ result: ProviderTestResult }>(
+      `/api/v1/settings/providers/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    );
+    return res.result;
+  },
+  discoverModels: async (): Promise<DiscoveredModel[]> => {
+    const res = await apiFetch<{ models: DiscoveredModel[] }>("/api/v1/models");
+    return res.models;
+  },
+
+  // --- Settings: External CLI Runtimes & OpenCode/Pi Config ---
+  listRuntimes: async (): Promise<RuntimeConfigPublic[]> => {
+    const res = await apiFetch<{ runtimes: RuntimeConfigPublic[] }>("/api/v1/settings/runtimes");
+    return res.runtimes;
+  },
+  upsertRuntime: async (
+    kind: AgentKind,
+    req: UpsertRuntimeConfigRequest
+  ): Promise<RuntimeConfigPublic> => {
+    const res = await apiFetch<{ runtime: RuntimeConfigPublic }>(
+      `/api/v1/settings/runtimes/${encodeURIComponent(kind)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.runtime;
+  },
+  testRuntime: async (kind: AgentKind): Promise<RuntimeTestResult> => {
+    const res = await apiFetch<{ result: RuntimeTestResult }>(
+      `/api/v1/settings/runtimes/${encodeURIComponent(kind)}/test`,
+      { method: "POST" }
+    );
+    return res.result;
+  },
+  readCliConfig: async (tool: "opencode" | "pi"): Promise<CliConfigFileResponse> => {
+    const res = await apiFetch<{ config: CliConfigFileResponse }>(
+      `/api/v1/settings/cli-config/${tool}`
+    );
+    return res.config;
+  },
+  writeCliConfig: async (
+    tool: "opencode" | "pi",
+    content: string
+  ): Promise<CliConfigFileResponse> => {
+    const res = await apiFetch<{ config: CliConfigFileResponse }>(
+      `/api/v1/settings/cli-config/${tool}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ content }),
+      }
+    );
+    return res.config;
+  },
+  syncCliConfig: async (tool: "opencode" | "pi"): Promise<CliConfigFileResponse> => {
+    const res = await apiFetch<{ config: CliConfigFileResponse }>(
+      `/api/v1/settings/cli-config/${tool}/sync`,
+      { method: "POST" }
+    );
+    return res.config;
+  },
 };

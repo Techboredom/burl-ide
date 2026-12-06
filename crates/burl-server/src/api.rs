@@ -2,17 +2,25 @@ use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
 use crate::pty::{PtyManager, PtySession};
 use crate::ratelimit::IpRateLimiter;
-use crate::workspace::{self, GitCommitRequest, GitCreatePrRequest, WriteFileRequest};
+use crate::repos::{self, CloneRepoRequest};
+use crate::settings::{
+    SettingsService, UpsertGitCredentialRequest, UpsertModelProviderRequest,
+    UpsertRuntimeConfigRequest, WriteCliConfigRequest,
+};
+use crate::workspace::{
+    self, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
+    GitPathRequest, MkdirRequest, RenamePathRequest, WriteFileRequest,
+};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use burl_core::{
-    constant_time_eq, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
+    constant_time_eq, AgentKind, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
     RemoteTerminal, ResumeJobRequest, SteerJobRequest,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
@@ -30,6 +38,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct AppState {
     pub manager: Arc<JobManager>,
+    pub settings: Arc<SettingsService>,
     pub pty: Arc<PtyManager>,
     pub metrics: Arc<Metrics>,
     pub rate_limiter: Arc<IpRateLimiter>,
@@ -78,12 +87,51 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/stream", get(job_stream_ws))
         .route("/jobs/{id}/files", get(list_files))
         .route("/jobs/{id}/files/index", get(list_file_index))
-        .route("/jobs/{id}/file", get(read_file).put(write_file))
+        .route("/jobs/{id}/files/search", get(search_files))
+        .route("/jobs/{id}/files/mkdir", post(mkdir_workspace))
+        .route("/jobs/{id}/files/rename", post(rename_workspace_path))
+        .route(
+            "/jobs/{id}/file",
+            get(read_file).put(write_file).delete(delete_workspace_file),
+        )
         .route("/jobs/{id}/git/status", get(git_status))
         .route("/jobs/{id}/git/diff", get(git_diff))
+        .route("/jobs/{id}/git/stage", post(git_stage))
+        .route("/jobs/{id}/git/unstage", post(git_unstage))
+        .route("/jobs/{id}/git/discard", post(git_discard))
+        .route("/jobs/{id}/git/branches", get(git_branches))
+        .route("/jobs/{id}/git/checkout", post(git_checkout))
+        .route("/jobs/{id}/git/fetch", post(git_fetch))
+        .route("/jobs/{id}/git/pull", post(git_pull))
+        .route("/jobs/{id}/git/log", get(git_log))
         .route("/jobs/{id}/git/commit", post(git_commit))
         .route("/jobs/{id}/git/push", post(git_push))
         .route("/jobs/{id}/git/pr", post(git_create_pr))
+        .route("/repos", get(list_repos))
+        .route("/repos/clone", post(clone_repo))
+        .route("/models", get(discover_models))
+        .route(
+            "/settings/git-credentials",
+            get(list_git_credentials).post(upsert_git_credential),
+        )
+        .route(
+            "/settings/git-credentials/{id}",
+            delete(delete_git_credential),
+        )
+        .route(
+            "/settings/providers",
+            get(list_providers).post(upsert_provider),
+        )
+        .route("/settings/providers/{id}", delete(delete_provider))
+        .route("/settings/providers/{id}/test", post(test_provider))
+        .route("/settings/runtimes", get(list_runtimes))
+        .route("/settings/runtimes/{kind}", put(upsert_runtime))
+        .route("/settings/runtimes/{kind}/test", post(test_runtime))
+        .route(
+            "/settings/cli-config/{tool}",
+            get(read_cli_config).put(write_cli_config),
+        )
+        .route("/settings/cli-config/{tool}/sync", post(sync_cli_config))
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -478,6 +526,7 @@ struct ServerInfoResponse {
     max_jobs: Option<usize>,
     rate_limit_rps: f64,
     k8s_pvc_mounted: bool,
+    encryption_source: &'static str,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -504,6 +553,7 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         max_jobs: state.manager.max_jobs(),
         rate_limit_rps: state.rate_limiter.rps(),
         k8s_pvc_mounted: state.manager.k8s_pvc_mounted(),
+        encryption_source: state.settings.encryption_source(),
     })
 }
 
@@ -519,9 +569,42 @@ async fn test_notifications(
     }
 }
 
-async fn list_agents() -> Json<serde_json::Value> {
+async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let mut presets = burl_agent::list_presets();
+    let runtime_cfgs = state
+        .settings
+        .list_runtime_configs()
+        .await
+        .unwrap_or_default();
+    let native_provider = state.settings.resolve_native_provider(None).await;
+
+    for preset in &mut presets {
+        if preset.kind == AgentKind::Native {
+            if let Some(ref cfg) = native_provider {
+                preset.available = true;
+                preset.resolved_binary = Some(format!("{:?} · {}", cfg.provider, cfg.model));
+            }
+        } else if let Some(rc) = runtime_cfgs.iter().find(|c| c.kind == preset.kind) {
+            if let Some(ref bin) = rc.binary_path {
+                if preset.kind == AgentKind::Acp {
+                    if let Some((prog, args)) = burl_agent::acp::resolve_acp_command(Some(bin)) {
+                        preset.available = true;
+                        preset.resolved_binary = Some(if args.is_empty() {
+                            prog
+                        } else {
+                            format!("{prog} {}", args.join(" "))
+                        });
+                    }
+                } else if let Some(found) = burl_agent::resolve_binary(preset.kind, Some(bin)) {
+                    preset.available = true;
+                    preset.resolved_binary = Some(found.display().to_string());
+                }
+            }
+        }
+    }
+
     Json(serde_json::json!({
-        "agents": burl_agent::list_presets(),
+        "agents": presets,
     }))
 }
 
@@ -762,7 +845,14 @@ async fn git_push(
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     let res = match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(ws) => workspace::git_push(&ws).await?,
+        WorkspaceTarget::Local(ws) => {
+            let origin = workspace::git_remote_origin_url(&ws).await;
+            let auth = state
+                .settings
+                .resolve_git_auth(origin.as_deref(), None)
+                .await?;
+            workspace::git_push_with_auth(&ws, auth.as_ref()).await?
+        }
         WorkspaceTarget::RemoteExec(job_id) => {
             workspace::git_push_remote(state.manager.runner().as_ref(), job_id).await?
         }
@@ -801,6 +891,387 @@ async fn git_create_pr(
         )
         .await;
     Ok(Json(res))
+}
+
+
+// --- Phase 7B: Workspace Search, File CRUD & Expanded Git ---
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "workspace::default_search_limit")]
+    limit: usize,
+}
+
+async fn search_files(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<workspace::WorkspaceSearchResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => {
+            let q = query.q.clone();
+            let limit = query.limit;
+            tokio::task::spawn_blocking(move || workspace::search_workspace(&ws, &q, limit))
+                .await
+                .map_err(|e| BurlError::Runner(format!("workspace search task failed: {e}")))??
+        }
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::search_workspace_remote(
+                state.manager.runner().as_ref(),
+                job_id,
+                &query.q,
+                query.limit,
+            )
+            .await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn mkdir_workspace(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MkdirRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let created = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::create_directory(&ws, &req.path)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::create_directory_remote(state.manager.runner().as_ref(), job_id, &req.path)
+                .await?
+        }
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "path": created })))
+}
+
+async fn rename_workspace_path(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RenamePathRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::rename_path(&ws, &req)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::rename_path_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "from": req.from, "to": req.to })))
+}
+
+async fn delete_workspace_file(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::delete_path(&ws, &query.path)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::delete_path_remote(state.manager.runner().as_ref(), job_id, &query.path)
+                .await?
+        }
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "path": query.path })))
+}
+
+async fn git_stage(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<GitPathRequest>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_stage(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_stage_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn git_unstage(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<GitPathRequest>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_unstage(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_unstage_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn git_discard(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<GitDiscardRequest>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_discard(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_discard_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn git_branches(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<workspace::GitBranchesResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_branches(&ws).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_branches_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn git_checkout(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<GitCheckoutRequest>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_checkout(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_checkout_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
+    state
+        .manager
+        .emit_notice(id, NoticeLevel::Info, format!("Git checkout: {}", res.output))
+        .await;
+    Ok(Json(res))
+}
+
+async fn git_fetch(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => {
+            let origin = workspace::git_remote_origin_url(&ws).await;
+            let auth = state
+                .settings
+                .resolve_git_auth(origin.as_deref(), None)
+                .await?;
+            workspace::git_fetch(&ws, auth.as_ref()).await?
+        }
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_fetch_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+async fn git_pull(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<workspace::GitActionResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => {
+            let origin = workspace::git_remote_origin_url(&ws).await;
+            let auth = state
+                .settings
+                .resolve_git_auth(origin.as_deref(), None)
+                .await?;
+            workspace::git_pull(&ws, auth.as_ref()).await?
+        }
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_pull_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
+    state
+        .manager
+        .emit_notice(id, NoticeLevel::Info, format!("Git pull: {}", res.output))
+        .await;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct GitLogQuery {
+    #[serde(default = "default_git_log_limit")]
+    limit: usize,
+}
+
+fn default_git_log_limit() -> usize {
+    30
+}
+
+async fn git_log(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<GitLogQuery>,
+) -> Result<Json<workspace::GitLogResponse>, ApiError> {
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_log(&ws, query.limit).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_log_remote(state.manager.runner().as_ref(), job_id, query.limit).await?
+        }
+    };
+    Ok(Json(res))
+}
+
+// --- Phase 7B: Managed Repositories ---
+
+async fn list_repos(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let repos = repos::discover_repos(
+        state.manager.repos_dir(),
+        state.manager.allowed_repo_roots(),
+        state.manager.default_repo_path(),
+    )
+    .await;
+    Json(serde_json::json!({ "repos": repos }))
+}
+
+async fn clone_repo(
+    State(state): State<AppState>,
+    Json(req): Json<CloneRepoRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let auth = state
+        .settings
+        .resolve_git_auth(Some(&req.url), req.credential_id.as_deref())
+        .await?;
+    let repo = repos::clone_or_fetch_repo(
+        state.manager.repos_dir(),
+        &req.url,
+        req.name.as_deref(),
+        auth.as_ref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "repo": repo }))))
+}
+
+// --- Phase 7B: Settings (Git Credentials, Model Providers, CLI Runtimes & OpenCode/Pi Config) ---
+
+async fn list_git_credentials(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let credentials = state.settings.list_git_credentials().await?;
+    Ok(Json(serde_json::json!({ "credentials": credentials })))
+}
+
+async fn upsert_git_credential(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertGitCredentialRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let credential = state.settings.upsert_git_credential(req).await?;
+    Ok(Json(serde_json::json!({ "credential": credential })))
+}
+
+async fn delete_git_credential(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.settings.delete_git_credential(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_providers(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let providers = state.settings.list_providers().await?;
+    Ok(Json(serde_json::json!({ "providers": providers })))
+}
+
+async fn upsert_provider(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertModelProviderRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = state.settings.upsert_provider(req).await?;
+    Ok(Json(serde_json::json!({ "provider": provider })))
+}
+
+async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.settings.delete_provider(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let result = state.settings.test_provider(&id).await?;
+    Ok(Json(serde_json::json!({ "result": result })))
+}
+
+async fn discover_models(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let models = state.settings.discover_models().await?;
+    Ok(Json(serde_json::json!({ "models": models })))
+}
+
+fn parse_agent_kind(raw: &str) -> Result<AgentKind, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude-code" => Ok(AgentKind::ClaudeCode),
+        "opencode" => Ok(AgentKind::OpenCode),
+        "pi" => Ok(AgentKind::Pi),
+        "antigravity" => Ok(AgentKind::Antigravity),
+        "acp" => Ok(AgentKind::Acp),
+        "native" => Ok(AgentKind::Native),
+        "custom-shell" => Ok(AgentKind::CustomShell),
+        other => Err(ApiError(BurlError::InvalidRequest(format!(
+            "unknown agent runtime '{other}'"
+        )))),
+    }
+}
+
+async fn list_runtimes(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let runtimes = state.settings.list_runtime_configs().await?;
+    Ok(Json(serde_json::json!({ "runtimes": runtimes })))
+}
+
+async fn upsert_runtime(
+    State(state): State<AppState>,
+    Path(kind_str): Path<String>,
+    Json(req): Json<UpsertRuntimeConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = parse_agent_kind(&kind_str)?;
+    let runtime = state.settings.upsert_runtime_config(kind, req).await?;
+    Ok(Json(serde_json::json!({ "runtime": runtime })))
+}
+
+async fn test_runtime(
+    State(state): State<AppState>,
+    Path(kind_str): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let kind = parse_agent_kind(&kind_str)?;
+    let result = state.settings.test_runtime(kind).await?;
+    Ok(Json(serde_json::json!({ "result": result })))
+}
+
+async fn read_cli_config(
+    State(state): State<AppState>,
+    Path(tool): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.settings.read_cli_config(&tool)?;
+    Ok(Json(serde_json::json!({ "config": config })))
+}
+
+async fn write_cli_config(
+    State(state): State<AppState>,
+    Path(tool): Path<String>,
+    Json(req): Json<WriteCliConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.settings.write_cli_config(&tool, &req.content)?;
+    Ok(Json(serde_json::json!({ "config": config })))
+}
+
+async fn sync_cli_config(
+    State(state): State<AppState>,
+    Path(tool): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.settings.sync_cli_config_from_providers(&tool).await?;
+    Ok(Json(serde_json::json!({ "config": config })))
 }
 
 // --- Attachable Multi-Client PTY Terminal WebSocket ---

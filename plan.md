@@ -224,13 +224,13 @@ pub trait JobRunner: Send + Sync {
   - Added configurable job/event retention policies (`--max-job-age`, `--max-jobs`, `--gc-interval-secs`) and automatic garbage collection for orphaned git worktrees under `<data-dir>/worktrees/`.
   - Exposed Prometheus `/metrics` & `/api/v1/metrics` endpoints (active/queued/terminal jobs, cumulative tokens/USD cost, HTTP/rate-limit counters, connected WebSocket streams, runner errors, schema version) and configurable per-IP token-bucket HTTP rate limiting (`--rate-limit-rps`, `--rate-limit-burst`).
 
-### Phase 7 — Daily-Driver IDE Ergonomics & CLI Client
+### Phase 7 — Daily-Driver IDE Ergonomics & CLI Client (Completed)
 
 *Goal: Round out the end-to-end developer workflow in both the browser IDE and the terminal.*
 
-- **7A — Burl CLI Client (`burl` Subcommands):**
+- **7A — Burl CLI Client (`burl` Subcommands) (Completed):**
   - Extend the `burl` binary beyond `burl serve` with remote client commands (`burl run`, `burl ls`, `burl logs -f`, `burl cancel`, `burl attach`) speaking to the REST/WebSocket API via `BURL_URL` and `BURL_TOKEN` (ready for Phase 9 Personal Access Tokens).
-- **7B — Web IDE Power Tools & Full Git Repo Management:**
+- **7B — Web IDE Power Tools & Full Git Repo Management (Completed):**
   - Add workspace-wide text search (`Cmd/Ctrl+Shift+F`) and file management (**Create / Rename / Delete** files & folders) in `CodeExplorerPane`.
   - Add **Remote Git Cloning & Managed Repo Cache** (`<data-dir>/repos/`) in local mode so users can clone URLs from a dedicated **Clone Repository** UI or paste `https://`/`git@` URLs directly into `NewJobModal` (auto-clone/fetch + isolated `git worktree`), alongside a **Repository Picker** discovering repos under `--allowed-repo-roots`.
   - Add **Git Credential Management (HTTPS Tokens & SSH Keys)** in Settings for private repo clone/fetch/push/PR flows: encrypted-at-rest credentials (`BURL_ENCRYPTION_KEY`, or K8s Secret refs in cluster mode) injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (never persisted into `.git/config` or CLI args, and automatically registered with `SecretRedactor`).
@@ -238,7 +238,7 @@ pub trait JobRunner: Send + Sync {
     - Configure/test **Ollama**, **LM Studio**, **vLLM**, **OpenAI-compatible**, and **Anthropic** endpoints (encrypted-at-rest API keys + `SecretRedactor` registration), plus live model discovery (`/api/tags` & `/v1/models`) powering a searchable **Model Picker** in `NewJobModal`.
     - In-browser configuration for external CLI runtimes (**OpenCode**, **Pi**, **Claude Code**, **Antigravity**, **ACP**): binary path overrides, default models, per-runtime environment variables (base URLs & encrypted provider keys), extra CLI flags, one-click runtime health checks, and a guided **OpenCode / Pi config editor** (read/validate/write `opencode.json` & Pi provider settings or sync them directly from Burl's configured local/cloud endpoints).
   - Expand `GitDiffPane` with per-file **stage/unstage**, **discard changes**, **branch switching**, **`git fetch`/`pull`**, and commit history (`git log`), plus one-click **Export Job Transcript** (Markdown / JSON download).
-- **7C — Long-Run Performance & Browser Alerts:**
+- **7C — Long-Run Performance & Browser Alerts (Completed):**
   - Virtualize `JobEventStream` (or add windowed event paging) so multi-hour runs with thousands of events stay smooth in desktop and mobile browsers.
   - Add opt-in browser **Desktop Notifications** and unread tab-title badges when background jobs complete or pause on an `ApprovalRequested` gate.
 

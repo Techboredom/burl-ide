@@ -1,11 +1,14 @@
 mod api;
 mod assets;
+mod cli;
 mod manager;
 mod metrics;
 mod notify;
 mod pty;
 mod ratelimit;
 mod redact;
+mod repos;
+mod settings;
 mod workspace;
 
 use crate::api::AppState;
@@ -15,6 +18,7 @@ use crate::notify::{NotificationConfig, Notifier};
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
+use crate::settings::{SecretBox, SettingsService};
 use anyhow::{bail, Result};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method};
@@ -52,6 +56,17 @@ struct Cli {
 enum Commands {
     /// Start the Burl server and embedded web UI
     Serve(ServeArgs),
+    /// Launch a new agentic coding job on a Burl server
+    Run(cli::RunArgs),
+    /// List jobs on a Burl server
+    #[command(alias = "list")]
+    Ls(cli::LsArgs),
+    /// Fetch or live-stream (`-f`) logs & structured events for a job
+    Logs(cli::LogsArgs),
+    /// Cancel a queued or running job
+    Cancel(cli::CancelArgs),
+    /// Attach an interactive terminal to a job's PTY or Kubernetes Pod shell
+    Attach(cli::AttachArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -94,6 +109,11 @@ struct ServeArgs {
     /// Bearer token required to access the API and WebSocket streams
     #[arg(long, env = "BURL_TOKEN")]
     token: Option<String>,
+
+    /// Optional encryption master key for stored Git credentials, provider API keys, and runtime secrets
+    /// (defaults to an auto-generated 0600 key at `<data-dir>/.burl-master.key`)
+    #[arg(long, env = "BURL_ENCRYPTION_KEY")]
+    encryption_key: Option<String>,
 
     /// Trusted identity HTTP header set by an auth proxy (e.g. Tailscale-User-Login, Cf-Access-Authenticated-User-Email)
     #[arg(long, env = "BURL_TRUSTED_AUTH_HEADER")]
@@ -304,21 +324,29 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new(
-                "burl_server=info,burl_runner_local=info,burl_runner_k8s=info,tower_http=info",
-            )
-        }))
-        .init();
-
     let cli = Cli::parse();
-    let args = match cli.command {
-        Some(Commands::Serve(a)) => a,
-        None => ServeArgs::parse_from(["serve"]),
-    };
-
-    run_server(args).await
+    match cli.command {
+        Some(Commands::Run(a)) => cli::cmd_run(a).await,
+        Some(Commands::Ls(a)) => cli::cmd_ls(a).await,
+        Some(Commands::Logs(a)) => cli::cmd_logs(a).await,
+        Some(Commands::Cancel(a)) => cli::cmd_cancel(a).await,
+        Some(Commands::Attach(a)) => cli::cmd_attach(a).await,
+        other => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    EnvFilter::new(
+                        "burl_server=info,burl_runner_local=info,burl_runner_k8s=info,tower_http=info",
+                    )
+                }))
+                .init();
+            let args = match other {
+                Some(Commands::Serve(a)) => a,
+                None => ServeArgs::parse_from(["serve"]),
+                _ => unreachable!(),
+            };
+            run_server(args).await
+        }
+    }
 }
 
 async fn run_server(args: ServeArgs) -> Result<()> {
@@ -442,8 +470,14 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let encryption_key = args
+        .encryption_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let runtime_secrets: Vec<String> = [
         token.clone(),
+        encryption_key.clone(),
         webhook_url.clone(),
         webhook_secret.clone(),
         database_url_clean.clone(),
@@ -453,6 +487,12 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     .flatten()
     .collect();
     let redactor = Arc::new(SecretRedactor::new(runtime_secrets));
+
+    let secret_box = SecretBox::from_env_or_data_dir(encryption_key.as_deref(), &args.data_dir)?;
+    let settings = Arc::new(
+        SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor)).await?,
+    );
+    let repos_dir = args.data_dir.join("repos");
 
     let notifier = Notifier::new(
         NotificationConfig {
@@ -506,7 +546,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             local_runner,
             k8s_pvc_mount_path: k8s_pvc_mount_path.clone(),
             default_repo_path: default_repo.clone(),
+            repos_dir: repos_dir.clone(),
             allowed_repo_roots,
+            settings: Arc::clone(&settings),
             max_concurrent_jobs: args.max_concurrent_jobs,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
@@ -547,6 +589,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     let state = AppState {
         manager: Arc::clone(&manager),
+        settings: Arc::clone(&settings),
         pty: Arc::clone(&pty),
         metrics,
         rate_limiter,

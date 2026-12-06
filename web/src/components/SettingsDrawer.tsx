@@ -1,30 +1,116 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  AlertCircle,
   Bell,
   Bookmark,
   CheckCircle2,
+  Cpu,
+  FileCode2,
+  KeyRound,
   LayoutGrid,
+  Loader2,
+  Pencil,
   Play,
+  Plus,
+  RefreshCw,
   RotateCcw,
+  Save,
   Settings,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { ServerInfo } from "../types";
+import type {
+  AgentKind,
+  CliConfigFileResponse,
+  GitCredentialKind,
+  GitCredentialPublic,
+  ModelProviderKind,
+  ModelProviderPublic,
+  ProviderTestResult,
+  RuntimeConfigPublic,
+  RuntimeTestResult,
+  ServerInfo,
+} from "../types";
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { BurlLockup } from "./BurlBrand";
+
+type SettingsTab = "general" | "providers" | "runtimes" | "git-auth";
 
 interface Props {
   open: boolean;
   serverInfo: ServerInfo | null;
   templates: JobTemplate[];
+  desktopAlertsEnabled: boolean;
+  onDesktopAlertsChange: (enabled: boolean) => void;
+  onConfigChanged: () => void;
   onClose: () => void;
   onResetLayout: () => void;
   onDeleteTemplate: (id: string) => void;
   onResetTemplates: () => void;
   onLaunchTemplate: (tpl: JobTemplate) => void;
 }
+
+const PROVIDER_PRESETS: Array<{
+  kind: ModelProviderKind;
+  label: string;
+  defaultName: string;
+  defaultUrl: string;
+  placeholderModel: string;
+  needsKey: boolean;
+}> = [
+  {
+    kind: "ollama",
+    label: "Ollama",
+    defaultName: "Local Ollama",
+    defaultUrl: "http://127.0.0.1:11434",
+    placeholderModel: "qwen2.5-coder:32b",
+    needsKey: false,
+  },
+  {
+    kind: "lm-studio",
+    label: "LM Studio",
+    defaultName: "LM Studio",
+    defaultUrl: "http://127.0.0.1:1234/v1",
+    placeholderModel: "qwen2.5-coder-14b-instruct",
+    needsKey: false,
+  },
+  {
+    kind: "vllm",
+    label: "vLLM",
+    defaultName: "vLLM Server",
+    defaultUrl: "http://127.0.0.1:8000/v1",
+    placeholderModel: "Qwen/Qwen2.5-Coder-32B-Instruct",
+    needsKey: false,
+  },
+  {
+    kind: "openai-compatible",
+    label: "OpenAI-Compat",
+    defaultName: "OpenAI / OpenRouter",
+    defaultUrl: "https://api.openai.com/v1",
+    placeholderModel: "gpt-4o",
+    needsKey: true,
+  },
+  {
+    kind: "anthropic",
+    label: "Anthropic",
+    defaultName: "Anthropic",
+    defaultUrl: "https://api.anthropic.com",
+    placeholderModel: "claude-sonnet-4-20250514",
+    needsKey: true,
+  },
+];
+
+const RUNTIME_KINDS: Array<{ kind: AgentKind; label: string }> = [
+  { kind: "opencode", label: "OpenCode" },
+  { kind: "pi", label: "Pi" },
+  { kind: "claude-code", label: "Claude Code" },
+  { kind: "antigravity", label: "Antigravity" },
+  { kind: "acp", label: "ACP" },
+];
 
 function formatDurationShort(secs: number): string {
   if (secs % 86400 === 0 && secs >= 86400) return `${secs / 86400}d`;
@@ -44,20 +130,198 @@ function formatRetention(maxAgeSecs?: number | null, maxJobs?: number | null): s
   return parts.length > 0 ? parts.join(" · ") : "unlimited";
 }
 
+function parseKeyValueLines(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function formatKeyValueLines(map: Record<string, string>): string {
+  return Object.entries(map)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+function parseExtraArgs(raw: string): string[] {
+  return raw
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function SettingsDrawer({
   open,
   serverInfo,
   templates,
+  desktopAlertsEnabled,
+  onDesktopAlertsChange,
+  onConfigChanged,
   onClose,
   onResetLayout,
   onDeleteTemplate,
   onResetTemplates,
   onLaunchTemplate,
 }: Props) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+
+  // General tab state
   const [testingNotify, setTestingNotify] = useState(false);
   const [notifyMsg, setNotifyMsg] = useState<string | null>(null);
   const [notifyErr, setNotifyErr] = useState<string | null>(null);
   const [layoutResetDone, setLayoutResetDone] = useState(false);
+  const [browserPerm, setBrowserPerm] = useState<string>(() =>
+    typeof window !== "undefined" && "Notification" in window
+      ? Notification.permission
+      : "unsupported"
+  );
+
+  // Providers tab state
+  const [providers, setProviders] = useState<ModelProviderPublic[]>([]);
+  const [providersLoading, setProvidersLoading] = useState(false);
+  const [providerErr, setProviderErr] = useState<string | null>(null);
+  const [providerMsg, setProviderMsg] = useState<string | null>(null);
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
+  const [provKind, setProvKind] = useState<ModelProviderKind>("ollama");
+  const [provName, setProvName] = useState("Local Ollama");
+  const [provUrl, setProvUrl] = useState("http://127.0.0.1:11434");
+  const [provModel, setProvModel] = useState("");
+  const [provKey, setProvKey] = useState("");
+  const [provDefault, setProvDefault] = useState(false);
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [providerTests, setProviderTests] = useState<Record<string, ProviderTestResult>>({});
+
+  // Runtimes + CLI Config tab state
+  const [runtimes, setRuntimes] = useState<RuntimeConfigPublic[]>([]);
+  const [selectedRuntime, setSelectedRuntime] = useState<AgentKind>("opencode");
+  const [rtBinary, setRtBinary] = useState("");
+  const [rtModel, setRtModel] = useState("");
+  const [rtArgs, setRtArgs] = useState("");
+  const [rtEnvText, setRtEnvText] = useState("");
+  const [rtNewSecretsText, setRtNewSecretsText] = useState("");
+  const [rtSecretKeys, setRtSecretKeys] = useState<string[]>([]);
+  const [rtRemoveSecretKeys, setRtRemoveSecretKeys] = useState<string[]>([]);
+  const [rtSaving, setRtSaving] = useState(false);
+  const [rtTesting, setRtTesting] = useState(false);
+  const [rtTestResult, setRtTestResult] = useState<RuntimeTestResult | null>(null);
+  const [rtMsg, setRtMsg] = useState<string | null>(null);
+  const [rtErr, setRtErr] = useState<string | null>(null);
+
+  const [cliTool, setCliTool] = useState<"opencode" | "pi">("opencode");
+  const [cliConfig, setCliConfig] = useState<CliConfigFileResponse | null>(null);
+  const [cliDraft, setCliDraft] = useState("");
+  const [cliLoading, setCliLoading] = useState(false);
+  const [cliSaving, setCliSaving] = useState(false);
+  const [cliSyncing, setCliSyncing] = useState(false);
+  const [cliMsg, setCliMsg] = useState<string | null>(null);
+  const [cliErr, setCliErr] = useState<string | null>(null);
+
+  // Git Auth tab state
+  const [credentials, setCredentials] = useState<GitCredentialPublic[]>([]);
+  const [credsLoading, setCredsLoading] = useState(false);
+  const [credName, setCredName] = useState("");
+  const [credHost, setCredHost] = useState("github.com");
+  const [credKind, setCredKind] = useState<GitCredentialKind>("https_token");
+  const [credUsername, setCredUsername] = useState("");
+  const [credSecret, setCredSecret] = useState("");
+  const [savingCred, setSavingCred] = useState(false);
+  const [credMsg, setCredMsg] = useState<string | null>(null);
+  const [credErr, setCredErr] = useState<string | null>(null);
+
+  const hydrateRuntimeForm = useCallback(
+    (kind: AgentKind, list: RuntimeConfigPublic[]) => {
+      const cfg = list.find((r) => r.kind === kind);
+      setRtBinary(cfg?.binary_path ?? "");
+      setRtModel(cfg?.default_model ?? "");
+      setRtArgs((cfg?.extra_args ?? []).join(" "));
+      setRtEnvText(formatKeyValueLines(cfg?.env_vars ?? {}));
+      setRtSecretKeys(cfg?.secret_env_keys ?? []);
+      setRtRemoveSecretKeys([]);
+      setRtNewSecretsText("");
+      setRtTestResult(null);
+      setRtMsg(null);
+      setRtErr(null);
+    },
+    []
+  );
+
+  const loadProviders = useCallback(async () => {
+    setProvidersLoading(true);
+    setProviderErr(null);
+    try {
+      const list = await api.listProviders();
+      setProviders(list);
+    } catch (err) {
+      setProviderErr(err instanceof Error ? err.message : "Failed to load providers");
+    } finally {
+      setProvidersLoading(false);
+    }
+  }, []);
+
+  const loadRuntimes = useCallback(
+    async (keepKind?: AgentKind) => {
+      try {
+        const list = await api.listRuntimes();
+        setRuntimes(list);
+        hydrateRuntimeForm(keepKind ?? selectedRuntime, list);
+      } catch (err) {
+        setRtErr(err instanceof Error ? err.message : "Failed to load runtimes");
+      }
+    },
+    [hydrateRuntimeForm, selectedRuntime]
+  );
+
+  const loadCliConfig = useCallback(async (tool: "opencode" | "pi") => {
+    setCliLoading(true);
+    setCliErr(null);
+    setCliMsg(null);
+    try {
+      const cfg = await api.readCliConfig(tool);
+      setCliConfig(cfg);
+      setCliDraft(cfg.content);
+    } catch (err) {
+      setCliErr(err instanceof Error ? err.message : "Failed to read config file");
+    } finally {
+      setCliLoading(false);
+    }
+  }, []);
+
+  const loadCredentials = useCallback(async () => {
+    setCredsLoading(true);
+    setCredErr(null);
+    try {
+      const list = await api.listGitCredentials();
+      setCredentials(list);
+    } catch (err) {
+      setCredErr(err instanceof Error ? err.message : "Failed to load credentials");
+    } finally {
+      setCredsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    if (typeof window !== "undefined" && "Notification" in window) {
+      setBrowserPerm(Notification.permission);
+    }
+    if (activeTab === "providers") {
+      void loadProviders();
+    } else if (activeTab === "runtimes") {
+      void loadRuntimes(selectedRuntime);
+      void loadCliConfig(cliTool);
+    } else if (activeTab === "git-auth") {
+      void loadCredentials();
+    }
+  }, [open, activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!open) return null;
 
@@ -75,11 +339,252 @@ export function SettingsDrawer({
     }
   };
 
+  const handleToggleDesktopAlerts = async () => {
+    if (desktopAlertsEnabled) {
+      onDesktopAlertsChange(false);
+      return;
+    }
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setBrowserPerm("unsupported");
+      return;
+    }
+    if (Notification.permission === "granted") {
+      setBrowserPerm("granted");
+      onDesktopAlertsChange(true);
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setBrowserPerm(perm);
+      onDesktopAlertsChange(perm === "granted");
+    } catch {
+      setBrowserPerm("denied");
+      onDesktopAlertsChange(false);
+    }
+  };
+
   const handleResetLayout = () => {
     onResetLayout();
     setLayoutResetDone(true);
     window.setTimeout(() => setLayoutResetDone(false), 1800);
   };
+
+  const selectProviderPreset = (kind: ModelProviderKind) => {
+    const prevPreset = PROVIDER_PRESETS.find((p) => p.kind === provKind);
+    const nextPreset = PROVIDER_PRESETS.find((p) => p.kind === kind);
+    setProvKind(kind);
+    if (!nextPreset) return;
+    if (!editingProviderId) {
+      if (!provName.trim() || (prevPreset && provName === prevPreset.defaultName)) {
+        setProvName(nextPreset.defaultName);
+      }
+      if (!provUrl.trim() || (prevPreset && provUrl === prevPreset.defaultUrl)) {
+        setProvUrl(nextPreset.defaultUrl);
+      }
+    }
+  };
+
+  const resetProviderForm = () => {
+    setEditingProviderId(null);
+    setProvKind("ollama");
+    setProvName("Local Ollama");
+    setProvUrl("http://127.0.0.1:11434");
+    setProvModel("");
+    setProvKey("");
+    setProvDefault(false);
+  };
+
+  const startEditProvider = (p: ModelProviderPublic) => {
+    setEditingProviderId(p.id);
+    setProvKind(p.kind);
+    setProvName(p.name);
+    setProvUrl(p.base_url);
+    setProvModel(p.default_model ?? "");
+    setProvKey("");
+    setProvDefault(p.is_default);
+    setProviderErr(null);
+    setProviderMsg(null);
+  };
+
+  const handleSaveProvider = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingProvider(true);
+    setProviderErr(null);
+    setProviderMsg(null);
+    try {
+      const saved = await api.upsertProvider({
+        id: editingProviderId ?? undefined,
+        name: provName.trim(),
+        kind: provKind,
+        base_url: provUrl.trim(),
+        default_model: provModel.trim() || undefined,
+        api_key: provKey.trim() || undefined,
+        is_default: provDefault,
+      });
+      setProviderMsg(
+        editingProviderId ? `Updated "${saved.name}"` : `Added provider "${saved.name}"`
+      );
+      resetProviderForm();
+      await loadProviders();
+      onConfigChanged();
+    } catch (err) {
+      setProviderErr(err instanceof Error ? err.message : "Failed to save provider");
+    } finally {
+      setSavingProvider(false);
+    }
+  };
+
+  const handleDeleteProvider = async (id: string) => {
+    setProviderErr(null);
+    setProviderMsg(null);
+    try {
+      await api.deleteProvider(id);
+      if (editingProviderId === id) resetProviderForm();
+      await loadProviders();
+      onConfigChanged();
+    } catch (err) {
+      setProviderErr(err instanceof Error ? err.message : "Failed to delete provider");
+    }
+  };
+
+  const handleTestProvider = async (id: string) => {
+    setTestingProviderId(id);
+    setProviderErr(null);
+    try {
+      const res = await api.testProvider(id);
+      setProviderTests((prev) => ({ ...prev, [id]: res }));
+    } catch (err) {
+      setProviderErr(err instanceof Error ? err.message : "Provider connection test failed");
+    } finally {
+      setTestingProviderId(null);
+    }
+  };
+
+  const handleSelectRuntimeKind = (kind: AgentKind) => {
+    setSelectedRuntime(kind);
+    hydrateRuntimeForm(kind, runtimes);
+  };
+
+  const handleSaveRuntime = async (e: FormEvent) => {
+    e.preventDefault();
+    setRtSaving(true);
+    setRtErr(null);
+    setRtMsg(null);
+    try {
+      await api.upsertRuntime(selectedRuntime, {
+        binary_path: rtBinary.trim() || null,
+        default_model: rtModel.trim() || null,
+        extra_args: parseExtraArgs(rtArgs),
+        env_vars: parseKeyValueLines(rtEnvText),
+        secret_env_vars: parseKeyValueLines(rtNewSecretsText),
+        remove_secret_keys: rtRemoveSecretKeys,
+      });
+      await loadRuntimes(selectedRuntime);
+      setRtMsg(`Saved ${selectedRuntime} runtime settings`);
+      onConfigChanged();
+    } catch (err) {
+      setRtErr(err instanceof Error ? err.message : "Failed to save runtime settings");
+    } finally {
+      setRtSaving(false);
+    }
+  };
+
+  const handleTestRuntime = async () => {
+    setRtTesting(true);
+    setRtErr(null);
+    try {
+      const res = await api.testRuntime(selectedRuntime);
+      setRtTestResult(res);
+    } catch (err) {
+      setRtErr(err instanceof Error ? err.message : "Runtime health check failed");
+    } finally {
+      setRtTesting(false);
+    }
+  };
+
+  const handleSelectCliTool = (tool: "opencode" | "pi") => {
+    setCliTool(tool);
+    void loadCliConfig(tool);
+  };
+
+  const handleSaveCliConfig = async () => {
+    setCliSaving(true);
+    setCliErr(null);
+    setCliMsg(null);
+    try {
+      const saved = await api.writeCliConfig(cliTool, cliDraft);
+      setCliConfig(saved);
+      setCliDraft(saved.content);
+      setCliMsg(`Saved ${saved.path}`);
+    } catch (err) {
+      setCliErr(err instanceof Error ? err.message : "Failed to save CLI config");
+    } finally {
+      setCliSaving(false);
+    }
+  };
+
+  const handleSyncCliConfig = async () => {
+    setCliSyncing(true);
+    setCliErr(null);
+    setCliMsg(null);
+    try {
+      const synced = await api.syncCliConfig(cliTool);
+      setCliConfig(synced);
+      setCliDraft(synced.content);
+      setCliMsg(`Synced Burl model providers into ${synced.path}`);
+    } catch (err) {
+      setCliErr(err instanceof Error ? err.message : "Failed to sync CLI config");
+    } finally {
+      setCliSyncing(false);
+    }
+  };
+
+  const handleSaveCredential = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingCred(true);
+    setCredErr(null);
+    setCredMsg(null);
+    try {
+      const saved = await api.upsertGitCredential({
+        name: credName.trim(),
+        host: credHost.trim() || "*",
+        kind: credKind,
+        username: credKind === "https_token" ? credUsername.trim() || undefined : undefined,
+        secret: credSecret.trim(),
+      });
+      setCredMsg(`Saved encrypted credential "${saved.name}" for ${saved.host}`);
+      setCredName("");
+      setCredUsername("");
+      setCredSecret("");
+      await loadCredentials();
+    } catch (err) {
+      setCredErr(err instanceof Error ? err.message : "Failed to save git credential");
+    } finally {
+      setSavingCred(false);
+    }
+  };
+
+  const handleDeleteCredential = async (id: string) => {
+    setCredErr(null);
+    setCredMsg(null);
+    try {
+      await api.deleteGitCredential(id);
+      await loadCredentials();
+    } catch (err) {
+      setCredErr(err instanceof Error ? err.message : "Failed to delete credential");
+    }
+  };
+
+  let cliJsonError: string | null = null;
+  if (cliDraft.trim()) {
+    try {
+      JSON.parse(cliDraft);
+    } catch (err) {
+      cliJsonError = err instanceof Error ? err.message : "Invalid JSON";
+    }
+  }
+
+  const activePreset = PROVIDER_PRESETS.find((p) => p.kind === provKind) ?? PROVIDER_PRESETS[0];
 
   return (
     <div
@@ -87,14 +592,14 @@ export function SettingsDrawer({
       onClick={onClose}
     >
       <div
-        className="flex h-full w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
+        className="flex h-full w-full max-w-xl flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Settings className="h-4 w-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-zinc-100">Settings & Templates</h2>
+            <h2 className="text-sm font-semibold text-zinc-100">Settings & Configuration</h2>
           </div>
           <button
             type="button"
@@ -105,227 +610,1135 @@ export function SettingsDrawer({
           </button>
         </div>
 
+        {/* Navigation Tabs */}
+        <div className="grid grid-cols-4 gap-1 border-b border-zinc-800 bg-zinc-950/60 px-4 py-2 text-xs">
+          {(
+            [
+              ["general", "General", Settings],
+              ["providers", "Providers", Cpu],
+              ["runtimes", "CLI Runtimes", Terminal],
+              ["git-auth", "Git Auth", KeyRound],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 font-medium transition ${
+                activeTab === id
+                  ? "bg-zinc-800 text-amber-300 shadow-xs"
+                  : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
+          ))}
+        </div>
+
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
-          {/* Runtime & Guardrails */}
-          {serverInfo && (
-            <section className="space-y-2.5">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Server Runtime & Guardrails
-              </h3>
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs space-y-1.5 font-mono">
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Runner</span>
-                  <span className="text-zinc-200">{serverInfo.runner}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Store</span>
-                  <span className="text-zinc-200">
-                    {serverInfo.store}
-                    {serverInfo.schema_version != null ? ` (v${serverInfo.schema_version})` : ""}
+          {/* ================= GENERAL TAB ================= */}
+          {activeTab === "general" && (
+            <>
+              {/* Runtime & Guardrails */}
+              {serverInfo && (
+                <section className="space-y-2.5">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Server Runtime & Guardrails
+                  </h3>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs space-y-1.5 font-mono">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Runner</span>
+                      <span className="text-zinc-200">{serverInfo.runner}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Store</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.store}
+                        {serverInfo.schema_version != null ? ` (v${serverInfo.schema_version})` : ""}
+                      </span>
+                    </div>
+                    {serverInfo.runner === "k8s-pod" && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">K8s Shared PVC</span>
+                        <span
+                          className={
+                            serverInfo.k8s_pvc_mounted ? "text-emerald-400" : "text-zinc-400"
+                          }
+                        >
+                          {serverInfo.k8s_pvc_mounted ? "mounted" : "pod-exec fallback"}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Max Concurrency</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.max_concurrent_jobs === 0
+                          ? "unlimited"
+                          : `${serverInfo.max_concurrent_jobs} jobs`}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Default Turn Budget</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.default_max_turns
+                          ? `${serverInfo.default_max_turns} turns`
+                          : "none"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Default Cost Budget</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.default_max_cost_usd
+                          ? `$${serverInfo.default_max_cost_usd.toFixed(2)}`
+                          : "none"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Job Retention</span>
+                      <span className="text-zinc-200">
+                        {formatRetention(serverInfo.max_job_age_secs, serverInfo.max_jobs)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">API Rate Limit</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.rate_limit_rps && serverInfo.rate_limit_rps > 0
+                          ? `${serverInfo.rate_limit_rps} req/s`
+                          : "disabled"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-4">
+                      <span className="text-zinc-500 shrink-0">Secrets Key</span>
+                      <span className="truncate text-emerald-400" title={serverInfo.encryption_source}>
+                        {serverInfo.encryption_source ?? "AES-256-GCM"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Secret Redaction</span>
+                      <span className="text-emerald-400">active</span>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {/* Phase 7C: Browser Desktop Alerts */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Browser Desktop Alerts
+                  </h3>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      desktopAlertsEnabled && browserPerm === "granted"
+                        ? "bg-emerald-950/80 text-emerald-300"
+                        : browserPerm === "denied"
+                          ? "bg-rose-950/80 text-rose-300"
+                          : "bg-zinc-800 text-zinc-400"
+                    }`}
+                  >
+                    {browserPerm === "unsupported"
+                      ? "Unsupported"
+                      : browserPerm === "denied"
+                        ? "Blocked by browser"
+                        : desktopAlertsEnabled
+                          ? "Enabled"
+                          : "Off"}
                   </span>
                 </div>
-                {serverInfo.runner === "k8s-pod" && (
-                  <div className="flex justify-between">
-                    <span className="text-zinc-500">K8s Shared PVC</span>
-                    <span
-                      className={
-                        serverInfo.k8s_pvc_mounted ? "text-emerald-400" : "text-zinc-400"
-                      }
+                <p className="text-xs text-zinc-400">
+                  Show a native desktop notification and unread tab badge{" "}
+                  <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-300">
+                    (N) Burl
+                  </code>{" "}
+                  when a background job finishes, fails, or pauses for approval.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={browserPerm === "unsupported"}
+                    onClick={() => void handleToggleDesktopAlerts()}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
+                      desktopAlertsEnabled
+                        ? "border-emerald-700/70 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-900/60"
+                        : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                    }`}
+                  >
+                    <Bell className="h-3.5 w-3.5 text-amber-400" />
+                    {desktopAlertsEnabled
+                      ? "Disable Desktop Notifications"
+                      : "Enable Desktop Notifications"}
+                  </button>
+                  {desktopAlertsEnabled && browserPerm === "granted" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        new Notification("Burl — Test Alert", {
+                          body: "Desktop notifications are active for background jobs.",
+                        });
+                      }}
+                      className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
                     >
-                      {serverInfo.k8s_pvc_mounted ? "mounted" : "pod-exec fallback"}
+                      Preview
+                    </button>
+                  )}
+                </div>
+              </section>
+
+              {/* Outbound Notifications Test */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Outbound Webhook & Slack
+                  </h3>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      serverInfo?.notifications_enabled
+                        ? "bg-emerald-950/80 text-emerald-300"
+                        : "bg-zinc-800 text-zinc-400"
+                    }`}
+                  >
+                    {serverInfo?.notifications_enabled ? "Configured" : "Not configured"}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Send a test ping to your configured Webhook (
+                  <code className="font-mono text-[11px] text-zinc-300">BURL_WEBHOOK_URL</code>) or
+                  Slack (
+                  <code className="font-mono text-[11px] text-zinc-300">
+                    BURL_SLACK_WEBHOOK_URL
+                  </code>
+                  ) channel.
+                </p>
+                <button
+                  type="button"
+                  disabled={testingNotify || !serverInfo?.notifications_enabled}
+                  onClick={() => void handleTestNotify()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                >
+                  <Bell className="h-3.5 w-3.5 text-amber-400" />
+                  {testingNotify ? "Sending test ping…" : "Send Test Notification"}
+                </button>
+                {notifyMsg && (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {notifyMsg}
+                  </p>
+                )}
+                {notifyErr && <p className="text-xs text-rose-400">{notifyErr}</p>}
+              </section>
+
+              {/* Saved Job Templates */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <Bookmark className="h-3.5 w-3.5 text-amber-400" />
+                    Saved Job Templates ({templates.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={onResetTemplates}
+                    className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                    title={`Restore ${DEFAULT_TEMPLATES.length} built-in templates`}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Restore defaults
+                  </button>
+                </div>
+
+                {templates.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                    No templates saved. Click “Save as Template” inside the New Job modal to save
+                    your favorite prompts.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {templates.map((tpl) => (
+                      <div
+                        key={tpl.id}
+                        className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-semibold text-zinc-100">
+                              {tpl.name}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                              <span className="text-amber-300/90">{tpl.agent}</span>
+                              {tpl.max_turns && <span>· {tpl.max_turns}t</span>}
+                              {tpl.max_cost_usd && <span>· ${tpl.max_cost_usd.toFixed(2)}</span>}
+                              {tpl.require_approval && <span>· approval gate</span>}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onLaunchTemplate(tpl);
+                              }}
+                              className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
+                              title="Open New Job modal with this template"
+                            >
+                              <Play className="h-3 w-3" />
+                              Use
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteTemplate(tpl.id)}
+                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-300"
+                              title="Delete template"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <p className="line-clamp-2 font-mono text-[11px] text-zinc-400">
+                          {tpl.prompt}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* IDE Layout Preferences */}
+              <section className="space-y-2.5">
+                <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <LayoutGrid className="h-3.5 w-3.5 text-amber-400" />
+                  IDE Layout & Shortcuts
+                </h3>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs text-zinc-400 space-y-1">
+                  <div className="flex justify-between">
+                    <span>Quick File Finder</span>
+                    <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                      ⌘P / Ctrl+P
+                    </kbd>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Command Palette</span>
+                    <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                      ⌘K / Ctrl+K
+                    </kbd>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Workspace Text Search</span>
+                    <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                      ⌘⇧F / Ctrl+Shift+F
+                    </kbd>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Save Active File</span>
+                    <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
+                      ⌘S / Ctrl+S
+                    </kbd>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResetLayout}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {layoutResetDone ? "Layout reset!" : "Reset Split Ratio & Sidebar"}
+                </button>
+              </section>
+            </>
+          )}
+
+          {/* ================= PROVIDERS TAB ================= */}
+          {activeTab === "providers" && (
+            <>
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Configured Model Providers
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-500">
+                      Connect local Ollama / LM Studio / vLLM or cloud OpenAI & Anthropic
+                      endpoints. Used by the Native Rust agent and live Model Picker.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadProviders()}
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    title="Refresh providers"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${providersLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+
+                {providers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                    No model providers configured yet. Add Ollama, LM Studio, vLLM, OpenAI, or
+                    Anthropic below.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {providers.map((p) => {
+                      const testRes = providerTests[p.id];
+                      const isTesting = testingProviderId === p.id;
+                      return (
+                        <div
+                          key={p.id}
+                          className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold text-zinc-100">
+                                  {p.name}
+                                </span>
+                                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                                  {p.kind}
+                                </span>
+                                {p.is_default && (
+                                  <span className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                    Default
+                                  </span>
+                                )}
+                                {p.has_api_key && (
+                                  <span className="inline-flex items-center gap-0.5 rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                    <ShieldCheck className="h-2.5 w-2.5 text-emerald-400" />
+                                    Key stored
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1 truncate font-mono text-[11px] text-zinc-400">
+                                {p.base_url}
+                                {p.default_model ? ` · ${p.default_model}` : ""}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isTesting}
+                                onClick={() => void handleTestProvider(p.id)}
+                                className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                              >
+                                {isTesting ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3 w-3 text-amber-400" />
+                                )}
+                                Test
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startEditProvider(p)}
+                                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                                title="Edit provider"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteProvider(p.id)}
+                                className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-300"
+                                title="Delete provider"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {testRes && (
+                            <div
+                              className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                                testRes.ok
+                                  ? "border-emerald-900/60 bg-emerald-950/30 text-emerald-300"
+                                  : "border-rose-900/60 bg-rose-950/30 text-rose-300"
+                              }`}
+                            >
+                              {testRes.ok ? (
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between">
+                                    <span>
+                                      Reachable ({testRes.latency_ms}ms) · {testRes.models.length}{" "}
+                                      model{testRes.models.length === 1 ? "" : "s"} discovered
+                                    </span>
+                                  </div>
+                                  {testRes.models.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {testRes.models.slice(0, 8).map((m) => (
+                                        <span
+                                          key={m}
+                                          className="rounded bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
+                                        >
+                                          {m}
+                                        </span>
+                                      ))}
+                                      {testRes.models.length > 8 && (
+                                        <span className="text-[10px] text-zinc-400">
+                                          +{testRes.models.length - 8} more
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span>Connection failed: {testRes.error}</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Add / Edit Provider Form */}
+              <form
+                onSubmit={handleSaveProvider}
+                className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-zinc-100">
+                    {editingProviderId ? "Edit Model Provider" : "Add Model Provider"}
+                  </h4>
+                  {editingProviderId && (
+                    <button
+                      type="button"
+                      onClick={resetProviderForm}
+                      className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      Cancel edit
+                    </button>
+                  )}
+                </div>
+
+                {/* Kind presets */}
+                <div className="flex flex-wrap gap-1">
+                  {PROVIDER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.kind}
+                      type="button"
+                      onClick={() => selectProviderPreset(preset.kind)}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                        provKind === preset.kind
+                          ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Display Name</span>
+                    <input
+                      type="text"
+                      required
+                      value={provName}
+                      onChange={(e) => setProvName(e.target.value)}
+                      placeholder={activePreset.defaultName}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Default Model (optional)</span>
+                    <input
+                      type="text"
+                      value={provModel}
+                      onChange={(e) => setProvModel(e.target.value)}
+                      placeholder={activePreset.placeholderModel}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Base URL</span>
+                  <input
+                    type="text"
+                    required
+                    value={provUrl}
+                    onChange={(e) => setProvUrl(e.target.value)}
+                    placeholder={activePreset.defaultUrl}
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">
+                    API Key {activePreset.needsKey ? "(encrypted at rest)" : "(optional for local)"}
+                  </span>
+                  <input
+                    type="password"
+                    value={provKey}
+                    onChange={(e) => setProvKey(e.target.value)}
+                    placeholder={
+                      editingProviderId
+                        ? "Leave blank to keep existing key"
+                        : activePreset.needsKey
+                          ? "sk-..."
+                          : "Not required for local Ollama / LM Studio"
+                    }
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={provDefault}
+                    onChange={(e) => setProvDefault(e.target.checked)}
+                    className="rounded border-zinc-700 bg-zinc-900 accent-amber-500"
+                  />
+                  Set as default provider for the Native Rust Agent
+                </label>
+
+                {providerMsg && (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {providerMsg}
+                  </p>
+                )}
+                {providerErr && (
+                  <p className="flex items-center gap-1.5 text-xs text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {providerErr}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingProvider}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {savingProvider
+                    ? "Saving…"
+                    : editingProviderId
+                      ? "Update Provider"
+                      : "Save Provider"}
+                </button>
+              </form>
+            </>
+          )}
+
+          {/* ================= CLI RUNTIMES TAB ================= */}
+          {activeTab === "runtimes" && (
+            <>
+              <section className="space-y-3">
+                <div>
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    External CLI Runtime Overrides
+                  </h3>
+                  <p className="mt-0.5 text-xs text-zinc-500">
+                    Configure binary path, default model, extra CLI flags, and environment
+                    variables injected whenever Burl spawns an external agent.
+                  </p>
+                </div>
+
+                {/* Tool selector pills */}
+                <div className="flex flex-wrap gap-1">
+                  {RUNTIME_KINDS.map(({ kind, label }) => {
+                    const configured = runtimes.some(
+                      (r) =>
+                        r.kind === kind &&
+                        (r.binary_path ||
+                          r.default_model ||
+                          r.extra_args.length > 0 ||
+                          Object.keys(r.env_vars).length > 0 ||
+                          r.secret_env_keys.length > 0)
+                    );
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => handleSelectRuntimeKind(kind)}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                          selectedRuntime === kind
+                            ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                            : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {label}
+                        {configured && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <form
+                  onSubmit={handleSaveRuntime}
+                  className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
+                >
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-zinc-400">Binary Path Override</span>
+                      <input
+                        type="text"
+                        value={rtBinary}
+                        onChange={(e) => setRtBinary(e.target.value)}
+                        placeholder={`Auto-detect (${selectedRuntime})`}
+                        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-zinc-400">Default Model</span>
+                      <input
+                        type="text"
+                        value={rtModel}
+                        onChange={(e) => setRtModel(e.target.value)}
+                        placeholder="e.g. ollama/qwen2.5-coder:32b"
+                        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">
+                      Extra CLI Arguments (space-separated)
+                    </span>
+                    <input
+                      type="text"
+                      value={rtArgs}
+                      onChange={(e) => setRtArgs(e.target.value)}
+                      placeholder="e.g. --verbose --no-telemetry"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">
+                      Environment Variables (one KEY=VALUE per line)
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={rtEnvText}
+                      onChange={(e) => setRtEnvText(e.target.value)}
+                      placeholder={"OLLAMA_HOST=http://127.0.0.1:11434\nOPENAI_BASE_URL=http://127.0.0.1:1234/v1"}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] text-zinc-400">
+                      Encrypted Secret Env Vars (AES-256-GCM, never shown again)
+                    </span>
+                    {rtSecretKeys.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {rtSecretKeys.map((key) => {
+                          const markedRemove = rtRemoveSecretKeys.includes(key);
+                          return (
+                            <span
+                              key={key}
+                              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] ${
+                                markedRemove
+                                  ? "border-rose-800 bg-rose-950/40 text-rose-300 line-through"
+                                  : "border-zinc-700 bg-zinc-900 text-emerald-300"
+                              }`}
+                            >
+                              <ShieldCheck className="h-2.5 w-2.5" />
+                              {key}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRtRemoveSecretKeys((prev) =>
+                                    prev.includes(key)
+                                      ? prev.filter((k) => k !== key)
+                                      : [...prev, key]
+                                  )
+                                }
+                                className="ml-0.5 text-zinc-400 hover:text-rose-300"
+                                title={markedRemove ? "Keep secret" : "Remove on save"}
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <textarea
+                      rows={2}
+                      value={rtNewSecretsText}
+                      onChange={(e) => setRtNewSecretsText(e.target.value)}
+                      placeholder="Add new secret env vars (KEY=VALUE per line, e.g. ANTHROPIC_API_KEY=sk-...)"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </div>
+
+                  {rtMsg && (
+                    <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      {rtMsg}
+                    </p>
+                  )}
+                  {rtErr && (
+                    <p className="flex items-center gap-1.5 text-xs text-rose-400">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      {rtErr}
+                    </p>
+                  )}
+
+                  {rtTestResult && (
+                    <div
+                      className={`rounded-md border px-2.5 py-2 font-mono text-[11px] ${
+                        rtTestResult.ok
+                          ? "border-emerald-900/60 bg-emerald-950/30 text-emerald-300"
+                          : "border-rose-900/60 bg-rose-950/30 text-rose-300"
+                      }`}
+                    >
+                      {rtTestResult.ok ? (
+                        <div>
+                          <div>Binary: {rtTestResult.binary}</div>
+                          {rtTestResult.version_output && (
+                            <div className="mt-0.5 text-zinc-300">
+                              {rtTestResult.version_output}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div>{rtTestResult.error ?? "Binary check failed"}</div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={rtSaving}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {rtSaving ? "Saving…" : "Save Runtime"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rtTesting}
+                      onClick={() => void handleTestRuntime()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      {rtTesting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Terminal className="h-3.5 w-3.5 text-amber-400" />
+                      )}
+                      Test Binary (--version)
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* Guided OpenCode / Pi Config File Editor */}
+              <section className="space-y-3 border-t border-zinc-800 pt-5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <FileCode2 className="h-3.5 w-3.5 text-amber-400" />
+                      Guided OpenCode & Pi Config Editor
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-500">
+                      Edit host JSON config files directly in the browser, or sync your Burl Model
+                      Providers into them in one click.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1 text-xs">
+                    {(
+                      [
+                        ["opencode", "OpenCode"],
+                        ["pi", "Pi"],
+                      ] as const
+                    ).map(([tool, label]) => (
+                      <button
+                        key={tool}
+                        type="button"
+                        onClick={() => handleSelectCliTool(tool)}
+                        className={`rounded-md px-2.5 py-1 font-medium transition ${
+                          cliTool === tool
+                            ? "bg-zinc-800 text-amber-300"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={cliSyncing}
+                    onClick={() => void handleSyncCliConfig()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    {cliSyncing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    Sync from Burl Providers
+                  </button>
+                </div>
+
+                {cliConfig && (
+                  <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                    <span className="truncate" title={cliConfig.path}>
+                      {cliConfig.path}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                        cliConfig.exists
+                          ? "bg-emerald-950/70 text-emerald-300"
+                          : "bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {cliConfig.exists ? "exists" : "not created yet"}
                     </span>
                   </div>
                 )}
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Max Concurrency</span>
-                  <span className="text-zinc-200">
-                    {serverInfo.max_concurrent_jobs === 0
-                      ? "unlimited"
-                      : `${serverInfo.max_concurrent_jobs} jobs`}
-                  </span>
+
+                <textarea
+                  rows={10}
+                  value={cliDraft}
+                  onChange={(e) => setCliDraft(e.target.value)}
+                  spellCheck={false}
+                  disabled={cliLoading}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 focus:border-amber-500/70 focus:outline-none"
+                />
+
+                {cliJsonError && (
+                  <p className="flex items-center gap-1.5 text-xs text-amber-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    JSON syntax: {cliJsonError}
+                  </p>
+                )}
+                {cliMsg && (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {cliMsg}
+                  </p>
+                )}
+                {cliErr && (
+                  <p className="flex items-center gap-1.5 text-xs text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {cliErr}
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cliSaving || Boolean(cliJsonError)}
+                    onClick={() => void handleSaveCliConfig()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {cliSaving ? "Saving…" : "Save Config JSON"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cliLoading}
+                    onClick={() => void loadCliConfig(cliTool)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${cliLoading ? "animate-spin" : ""}`} />
+                    Reload
+                  </button>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Default Turn Budget</span>
-                  <span className="text-zinc-200">
-                    {serverInfo.default_max_turns ? `${serverInfo.default_max_turns} turns` : "none"}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Default Cost Budget</span>
-                  <span className="text-zinc-200">
-                    {serverInfo.default_max_cost_usd
-                      ? `$${serverInfo.default_max_cost_usd.toFixed(2)}`
-                      : "none"}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Job Retention</span>
-                  <span className="text-zinc-200">
-                    {formatRetention(serverInfo.max_job_age_secs, serverInfo.max_jobs)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">API Rate Limit</span>
-                  <span className="text-zinc-200">
-                    {serverInfo.rate_limit_rps && serverInfo.rate_limit_rps > 0
-                      ? `${serverInfo.rate_limit_rps} req/s`
-                      : "disabled"}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-500">Secret Redaction</span>
-                  <span className="text-emerald-400">active</span>
-                </div>
-              </div>
-            </section>
+              </section>
+            </>
           )}
 
-          {/* Outbound Notifications Test */}
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Outbound Notifications
-              </h3>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                  serverInfo?.notifications_enabled
-                    ? "bg-emerald-950/80 text-emerald-300"
-                    : "bg-zinc-800 text-zinc-400"
-                }`}
-              >
-                {serverInfo?.notifications_enabled ? "Configured" : "Not configured"}
-              </span>
-            </div>
-            <p className="text-xs text-zinc-400">
-              Send a test ping to your configured Webhook (`BURL_WEBHOOK_URL`) or Slack
-              (`BURL_SLACK_WEBHOOK_URL`) channel.
-            </p>
-            <button
-              type="button"
-              disabled={testingNotify || !serverInfo?.notifications_enabled}
-              onClick={() => void handleTestNotify()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
-            >
-              <Bell className="h-3.5 w-3.5 text-amber-400" />
-              {testingNotify ? "Sending test ping…" : "Send Test Notification"}
-            </button>
-            {notifyMsg && (
-              <p className="flex items-center gap-1.5 text-xs text-emerald-400">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                {notifyMsg}
-              </p>
-            )}
-            {notifyErr && <p className="text-xs text-rose-400">{notifyErr}</p>}
-          </section>
-
-          {/* Saved Job Templates */}
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                <Bookmark className="h-3.5 w-3.5 text-amber-400" />
-                Saved Job Templates ({templates.length})
-              </h3>
-              <button
-                type="button"
-                onClick={onResetTemplates}
-                className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
-                title={`Restore ${DEFAULT_TEMPLATES.length} built-in templates`}
-              >
-                <RotateCcw className="h-3 w-3" />
-                Restore defaults
-              </button>
-            </div>
-
-            {templates.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
-                No templates saved. Click “Save as Template” inside the New Job modal to save your
-                favorite prompts.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {templates.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-1.5"
+          {/* ================= GIT AUTH TAB ================= */}
+          {activeTab === "git-auth" && (
+            <>
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Git Credentials (HTTPS PATs & SSH Keys)
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-500">
+                      Encrypted at rest with AES-256-GCM and injected ephemerally via{" "}
+                      <code className="font-mono text-[11px] text-zinc-300">GIT_ASKPASS</code> or{" "}
+                      <code className="font-mono text-[11px] text-zinc-300">GIT_SSH_COMMAND</code>{" "}
+                      during clone, fetch, pull, and push.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadCredentials()}
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    title="Refresh credentials"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-zinc-100">
-                          {tpl.name}
+                    <RefreshCw className={`h-3.5 w-3.5 ${credsLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+
+                {credentials.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                    No Git credentials saved. Add a GitHub/GitLab personal access token or SSH
+                    private key below for private repositories.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {credentials.map((cred) => (
+                      <div
+                        key={cred.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-semibold text-zinc-100">{cred.name}</span>
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              {cred.kind === "https_token" ? "HTTPS PAT" : "SSH Key"}
+                            </span>
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                              <ShieldCheck className="h-2.5 w-2.5" />
+                              Encrypted
+                            </span>
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] text-zinc-400">
+                            host: {cred.host}
+                            {cred.username ? ` · user: ${cred.username}` : ""}
+                          </div>
                         </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
-                          <span className="text-amber-300/90">{tpl.agent}</span>
-                          {tpl.max_turns && <span>· {tpl.max_turns}t</span>}
-                          {tpl.max_cost_usd && <span>· ${tpl.max_cost_usd.toFixed(2)}</span>}
-                          {tpl.require_approval && <span>· approval gate</span>}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => {
-                            onClose();
-                            onLaunchTemplate(tpl);
-                          }}
-                          className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
-                          title="Open New Job modal with this template"
-                        >
-                          <Play className="h-3 w-3" />
-                          Use
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteTemplate(tpl.id)}
-                          className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-300"
-                          title="Delete template"
+                          onClick={() => void handleDeleteCredential(cred.id)}
+                          className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-rose-300"
+                          title="Delete credential"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                    </div>
-                    <p className="line-clamp-2 font-mono text-[11px] text-zinc-400">{tpl.prompt}</p>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
-          </section>
+                )}
+              </section>
 
-          {/* IDE Layout Preferences */}
-          <section className="space-y-2.5">
-            <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              <LayoutGrid className="h-3.5 w-3.5 text-amber-400" />
-              IDE Layout & Shortcuts
-            </h3>
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs text-zinc-400 space-y-1">
-              <div className="flex justify-between">
-                <span>Quick File Finder</span>
-                <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                  ⌘P / Ctrl+P
-                </kbd>
-              </div>
-              <div className="flex justify-between">
-                <span>Command Palette</span>
-                <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                  ⌘K / Ctrl+K
-                </kbd>
-              </div>
-              <div className="flex justify-between">
-                <span>Save Active File</span>
-                <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">
-                  ⌘S / Ctrl+S
-                </kbd>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleResetLayout}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {layoutResetDone ? "Layout reset!" : "Reset Split Ratio & Sidebar"}
-            </button>
-          </section>
+              <form
+                onSubmit={handleSaveCredential}
+                className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
+              >
+                <h4 className="text-xs font-semibold text-zinc-100">Add Git Credential</h4>
+
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ["https_token", "HTTPS Personal Access Token"],
+                      ["ssh_key", "SSH Private Key (PEM)"],
+                    ] as const
+                  ).map(([kind, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => setCredKind(kind)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                        credKind === kind
+                          ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Label</span>
+                    <input
+                      type="text"
+                      required
+                      value={credName}
+                      onChange={(e) => setCredName(e.target.value)}
+                      placeholder={credKind === "https_token" ? "GitHub Work PAT" : "Deploy SSH Key"}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">Host (or * for any)</span>
+                    <input
+                      type="text"
+                      required
+                      value={credHost}
+                      onChange={(e) => setCredHost(e.target.value)}
+                      placeholder="github.com"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                {credKind === "https_token" && (
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-zinc-400">
+                      Username (optional, defaults to x-access-token)
+                    </span>
+                    <input
+                      type="text"
+                      value={credUsername}
+                      onChange={(e) => setCredUsername(e.target.value)}
+                      placeholder="x-access-token"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  </label>
+                )}
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">
+                    {credKind === "https_token"
+                      ? "Personal Access Token"
+                      : "SSH Private Key (-----BEGIN OPENSSH PRIVATE KEY-----)"}
+                  </span>
+                  {credKind === "https_token" ? (
+                    <input
+                      type="password"
+                      required
+                      value={credSecret}
+                      onChange={(e) => setCredSecret(e.target.value)}
+                      placeholder="ghp_... or glpat-..."
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  ) : (
+                    <textarea
+                      rows={5}
+                      required
+                      value={credSecret}
+                      onChange={(e) => setCredSecret(e.target.value)}
+                      placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    />
+                  )}
+                </label>
+
+                {credMsg && (
+                  <p className="flex items-center gap-1.5 text-xs text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    {credMsg}
+                  </p>
+                )}
+                {credErr && (
+                  <p className="flex items-center gap-1.5 text-xs text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {credErr}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingCred}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {savingCred ? "Encrypting & Saving…" : "Save Credential"}
+                </button>
+              </form>
+            </>
+          )}
         </div>
 
         {/* Brand Footer */}

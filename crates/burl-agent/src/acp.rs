@@ -51,14 +51,28 @@ pub async fn run_acp_job(
     job: &Job,
     workspace_dir: PathBuf,
     event_tx: mpsc::Sender<EventPayload>,
+    control: AgentControl,
+) -> Result<()> {
+    run_acp_job_with_config(job, workspace_dir, None, &[], &std::collections::BTreeMap::new(), event_tx, control).await
+}
+
+pub async fn run_acp_job_with_config(
+    job: &Job,
+    workspace_dir: PathBuf,
+    binary_override: Option<&str>,
+    extra_args: &[String],
+    extra_env: &std::collections::BTreeMap<String, String>,
+    event_tx: mpsc::Sender<EventPayload>,
     mut control: AgentControl,
 ) -> Result<()> {
-    let (program, args) = resolve_acp_command(job.command_override.as_deref()).ok_or_else(|| {
+    let cmd_override = job.command_override.as_deref().or(binary_override);
+    let (program, mut args) = resolve_acp_command(cmd_override).ok_or_else(|| {
         BurlError::Agent(
             "No ACP-capable agent CLI found (install `agy` or `opencode`, or set command_override / BURL_ACP_CMD)"
                 .to_string(),
         )
     })?;
+    args.extend(extra_args.iter().cloned());
 
     let _ = event_tx
         .send(EventPayload::SystemNotice {
@@ -75,6 +89,11 @@ pub async fn run_acp_job(
     let mut std_cmd = std::process::Command::new(&program);
     for secret_key in CONTROL_PLANE_SECRET_ENVS {
         std_cmd.env_remove(secret_key);
+    }
+    for (k, v) in extra_env {
+        if !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+            std_cmd.env(k, v);
+        }
     }
     std_cmd
         .args(&args)

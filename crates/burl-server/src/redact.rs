@@ -1,6 +1,7 @@
 use burl_core::EventPayload;
 use regex::Regex;
 use serde_json::Value;
+use std::sync::RwLock;
 
 struct RedactRule {
     regex: Regex,
@@ -11,7 +12,7 @@ struct RedactRule {
 /// URL passwords, PEM private keys) as well as exact server runtime secrets before
 /// events are stored in SQLite/Postgres or broadcast over WebSockets.
 pub struct SecretRedactor {
-    exact_secrets: Vec<String>,
+    exact_secrets: RwLock<Vec<String>>,
     rules: Vec<RedactRule>,
 }
 
@@ -29,6 +30,7 @@ impl SecretRedactor {
             "BURL_WEBHOOK_URL",
             "BURL_WEBHOOK_SECRET",
             "BURL_DATABASE_URL",
+            "BURL_ENCRYPTION_KEY",
             "POSTGRES_PASSWORD",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -107,8 +109,22 @@ impl SecretRedactor {
         ];
 
         Self {
-            exact_secrets,
+            exact_secrets: RwLock::new(exact_secrets),
             rules,
+        }
+    }
+
+    /// Dynamically registers an additional exact secret (e.g., from Settings UI) for redaction.
+    pub fn register_secret(&self, secret: &str) {
+        let trimmed = secret.trim();
+        if trimmed.len() < 8 {
+            return;
+        }
+        if let Ok(mut guard) = self.exact_secrets.write() {
+            if !guard.iter().any(|s| s == trimmed) {
+                guard.push(trimmed.to_string());
+                guard.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            }
         }
     }
 
@@ -118,9 +134,11 @@ impl SecretRedactor {
         }
 
         let mut out = input.to_string();
-        for secret in &self.exact_secrets {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), "[REDACTED:SECRET]");
+        if let Ok(secrets) = self.exact_secrets.read() {
+            for secret in secrets.iter() {
+                if out.contains(secret.as_str()) {
+                    out = out.replace(secret.as_str(), "[REDACTED:SECRET]");
+                }
             }
         }
 

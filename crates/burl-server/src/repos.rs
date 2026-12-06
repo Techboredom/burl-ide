@@ -1,0 +1,320 @@
+use crate::settings::GitAuthEnv;
+use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSummary {
+    pub name: String,
+    pub path: String,
+    pub remote_url: Option<String>,
+    pub branch: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloneRepoRequest {
+    pub url: String,
+    pub name: Option<String>,
+    pub credential_id: Option<String>,
+}
+
+pub fn is_remote_git_url(repo: &str) -> bool {
+    let trimmed = repo.trim();
+    !trimmed.starts_with('-')
+        && (trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("ssh://")
+            || trimmed.starts_with("git@"))
+}
+
+pub fn derive_repo_slug(url: &str, custom_name: Option<&str>) -> Result<String> {
+    let raw = if let Some(custom) = custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+        custom.to_string()
+    } else {
+        let trimmed = url.trim().trim_end_matches('/');
+        let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+        // Extract `<owner>/<repo>` or final path segment from https:// or git@host:owner/repo
+        let path_part = if let Some(rest) = without_git
+            .strip_prefix("https://")
+            .or_else(|| without_git.strip_prefix("http://"))
+            .or_else(|| without_git.strip_prefix("ssh://"))
+        {
+            rest.split_once('/').map(|(_, p)| p).unwrap_or(rest)
+        } else if let Some((_, p)) = without_git.split_once(':') {
+            p
+        } else {
+            without_git
+        };
+        let parts: Vec<&str> = path_part
+            .split('/')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            format!("{}-{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            parts.last().copied().unwrap_or("repo").to_string()
+        }
+    };
+
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean = sanitized.trim_matches(|c| c == '.' || c == '-').to_string();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err(BurlError::InvalidRequest(format!(
+            "unable to derive safe directory name from '{raw}'"
+        )));
+    }
+    Ok(clean)
+}
+
+fn sanitized_git() -> Command {
+    let mut cmd = Command::new("git");
+    for secret_key in CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(secret_key);
+    }
+    cmd
+}
+
+async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
+    if !path.join(".git").exists() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_string();
+
+    let branch = sanitized_git()
+        .arg("-C")
+        .arg(&canonical)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let remote_url = sanitized_git()
+        .arg("-C")
+        .arg(&canonical)
+        .args(["remote", "get-url", "origin"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Some(RepoSummary {
+        name,
+        path: canonical.display().to_string(),
+        remote_url,
+        branch,
+        source: source.to_string(),
+    })
+}
+
+fn collect_git_dirs(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if out.len() >= 120 || !root.exists() {
+        return;
+    }
+    if root.join(".git").exists() {
+        out.push(root.to_path_buf());
+        return;
+    }
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.')
+            || matches!(
+                name_s.as_ref(),
+                "node_modules" | "target" | "dist" | "build" | ".burl-data"
+            )
+        {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            collect_git_dirs(&p, max_depth - 1, out);
+        }
+    }
+}
+
+/// Discovers cached repos under `<data-dir>/repos/` as well as local repositories
+/// under `allowed_roots` (or `default_repo`'s parent directory).
+pub async fn discover_repos(
+    repos_dir: &Path,
+    allowed_roots: &[PathBuf],
+    default_repo: &Path,
+) -> Vec<RepoSummary> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut results = Vec::new();
+
+    // 1. Managed cloned repos under `<data-dir>/repos/`
+    let mut cached_paths = Vec::new();
+    collect_git_dirs(repos_dir, 1, &mut cached_paths);
+    for p in cached_paths {
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if seen.insert(canon.clone()) {
+            if let Some(summary) = inspect_local_repo(&canon, "cached").await {
+                results.push(summary);
+            }
+        }
+    }
+
+    // 2. Default repository itself
+    if default_repo.exists() {
+        let canon =
+            std::fs::canonicalize(default_repo).unwrap_or_else(|_| default_repo.to_path_buf());
+        if seen.insert(canon.clone()) {
+            if let Some(summary) = inspect_local_repo(&canon, "local").await {
+                results.push(summary);
+            }
+        }
+    }
+
+    // 3. Repositories under `--allowed-repo-roots` (or default_repo parent if unrestricted)
+    let mut local_paths = Vec::new();
+    if !allowed_roots.is_empty() {
+        for root in allowed_roots {
+            collect_git_dirs(root, 2, &mut local_paths);
+        }
+    } else if let Some(parent) = default_repo.parent() {
+        collect_git_dirs(parent, 1, &mut local_paths);
+    }
+
+    for p in local_paths {
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if seen.insert(canon.clone()) {
+            if let Some(summary) = inspect_local_repo(&canon, "local").await {
+                results.push(summary);
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    results
+}
+
+/// Clones a remote Git URL into `<repos_dir>/<slug>`, or fetches updates if already cloned.
+pub async fn clone_or_fetch_repo(
+    repos_dir: &Path,
+    url: &str,
+    custom_name: Option<&str>,
+    auth_env: Option<&GitAuthEnv>,
+) -> Result<RepoSummary> {
+    let trimmed = url.trim();
+    if !is_remote_git_url(trimmed) {
+        return Err(BurlError::InvalidRequest(format!(
+            "remote repository URL must start with https://, http://, ssh://, or git@ (got '{trimmed}')"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(BurlError::InvalidRequest(
+            "repository URL contains invalid whitespace or control characters".to_string(),
+        ));
+    }
+
+    std::fs::create_dir_all(repos_dir)?;
+    let slug = derive_repo_slug(trimmed, custom_name)?;
+    let target = repos_dir.join(&slug);
+
+    if target.join(".git").exists() {
+        let mut cmd = sanitized_git();
+        cmd.arg("-C")
+            .arg(&target)
+            .args(["fetch", "--all", "--prune"]);
+        if let Some(auth) = auth_env {
+            auth.apply_to(&mut cmd);
+        } else {
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        let out = cmd.output().await?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(BurlError::Runner(format!(
+                "git fetch failed for '{slug}': {err}"
+            )));
+        }
+    } else {
+        if target.exists() {
+            return Err(BurlError::InvalidState(format!(
+                "target directory '{}' already exists and is not a git repository",
+                target.display()
+            )));
+        }
+        let mut cmd = sanitized_git();
+        cmd.args(["clone", "--", trimmed]).arg(&target);
+        if let Some(auth) = auth_env {
+            auth.apply_to(&mut cmd);
+        } else {
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        let out = cmd.output().await?;
+        if !out.status.success() {
+            let _ = std::fs::remove_dir_all(&target);
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(BurlError::Runner(format!(
+                "git clone failed for '{trimmed}': {err}"
+            )));
+        }
+    }
+
+    inspect_local_repo(&target, "cached").await.ok_or_else(|| {
+        BurlError::Runner(format!(
+            "cloned repository at '{}' is missing .git metadata",
+            target.display()
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_safe_repo_slugs_from_remote_urls() {
+        assert_eq!(
+            derive_repo_slug("https://github.com/acme/burl-demo.git", None).unwrap(),
+            "acme-burl-demo"
+        );
+        assert_eq!(
+            derive_repo_slug("git@github.com:org/platform.git", None).unwrap(),
+            "org-platform"
+        );
+        assert_eq!(
+            derive_repo_slug("https://github.com/acme/burl.git", Some("my custom/name")).unwrap(),
+            "my-custom-name"
+        );
+        assert!(derive_repo_slug("https://github.com/a/b", Some("..")).is_err());
+    }
+}

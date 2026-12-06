@@ -1,3 +1,4 @@
+use crate::settings::GitAuthEnv;
 use burl_agent::tools::resolve_jailed_path;
 use burl_core::{
     validate_git_ref_name, BurlError, ExecOutput, JobRunner, Result, CONTROL_PLANE_SECRET_ENVS,
@@ -1073,7 +1074,10 @@ pub async fn git_commit_remote(
     })
 }
 
-pub async fn git_push(workspace: &Path) -> Result<GitActionResponse> {
+pub async fn git_push_with_auth(
+    workspace: &Path,
+    auth: Option<&GitAuthEnv>,
+) -> Result<GitActionResponse> {
     if !is_git_workspace(workspace).await {
         return Err(BurlError::InvalidState(
             "workspace is not a git repository".to_string(),
@@ -1097,12 +1101,16 @@ pub async fn git_push(workspace: &Path) -> Result<GitActionResponse> {
     }
     validate_git_ref_name(&branch)?;
 
-    let out = sanitized_cmd("git")
-        .arg("-C")
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C")
         .arg(workspace)
-        .args(["push", "-u", "origin", "--", &branch])
-        .output()
-        .await?;
+        .args(["push", "-u", "origin", "--", &branch]);
+    if let Some(a) = auth {
+        a.apply_to(&mut cmd);
+    } else {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    let out = cmd.output().await?;
 
     let combined = format!(
         "{}{}",
@@ -1333,6 +1341,1142 @@ pub async fn git_create_pr_remote(
     })
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 7B — Workspace-Wide Text Search, File Management & Expanded Git
+// ---------------------------------------------------------------------------
+
+const MAX_SEARCH_MATCHES_DEFAULT: usize = 200;
+const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB per file during search
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceSearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceSearchResponse {
+    pub query: String,
+    pub matches: Vec<WorkspaceSearchMatch>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MkdirRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenamePathRequest {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitPathRequest {
+    pub path: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitDiscardRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitCheckoutRequest {
+    pub branch: String,
+    #[serde(default)]
+    pub create: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitBranchesResponse {
+    pub is_git_repo: bool,
+    pub current: Option<String>,
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitLogEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitLogResponse {
+    pub is_git_repo: bool,
+    pub commits: Vec<GitLogEntry>,
+}
+
+fn is_protected_git_path(rel: &str) -> bool {
+    let norm = rel.trim().replace('\\', "/");
+    let clean = norm.trim_start_matches("./").trim_end_matches('/');
+    clean.is_empty() || clean == "." || clean == ".git" || clean.starts_with(".git/")
+}
+
+pub fn search_workspace(
+    workspace: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<WorkspaceSearchResponse> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(WorkspaceSearchResponse {
+            query: String::new(),
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let max_matches = limit.clamp(1, 500);
+    let needle = q.to_lowercase();
+
+    let canonical_root =
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut stack = vec![canonical_root.clone()];
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    while let Some(dir) = stack.pop() {
+        if matches.len() >= max_matches {
+            truncated = true;
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_entries: Vec<_> = entries.flatten().collect();
+        dir_entries.sort_by_key(|e| e.file_name());
+
+        for item in dir_entries {
+            if matches.len() >= max_matches {
+                truncated = true;
+                break;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let Some((is_dir, is_file, size)) = entry_stays_in_root(&canonical_root, &item) else {
+                continue;
+            };
+            let path = item.path();
+            if is_dir {
+                if matches!(
+                    name.as_str(),
+                    "node_modules"
+                        | "target"
+                        | ".burl-data"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if is_file && size <= MAX_SEARCH_FILE_BYTES {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                if bytes.iter().take(4096).any(|&b| b == 0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let Ok(rel) = path.strip_prefix(&canonical_root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_lowercase().contains(&needle) {
+                        let snippet: String = line.trim().chars().take(240).collect();
+                        matches.push(WorkspaceSearchMatch {
+                            path: rel_str.clone(),
+                            line: idx + 1,
+                            text: snippet,
+                        });
+                        if matches.len() >= max_matches {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(WorkspaceSearchResponse {
+        query: q.to_string(),
+        matches,
+        truncated,
+    })
+}
+
+pub async fn search_workspace_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    query: &str,
+    limit: usize,
+) -> Result<WorkspaceSearchResponse> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(WorkspaceSearchResponse {
+            query: String::new(),
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let max_matches = limit.clamp(1, 500);
+    let script = format!(
+        "cd {REMOTE_WORKSPACE_ROOT} && grep -rnIF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.burl-data -- \"$1\" . 2>/dev/null | head -n {}",
+        max_matches + 1
+    );
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script,
+            "_".to_string(),
+            q.to_string(),
+        ],
+        None,
+    )
+    .await?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for line in stdout.lines() {
+        if matches.len() >= max_matches {
+            truncated = true;
+            break;
+        }
+        let mut parts = line.splitn(3, ':');
+        let Some(raw_path) = parts.next() else {
+            continue;
+        };
+        let Some(line_num_str) = parts.next() else {
+            continue;
+        };
+        let Some(text) = parts.next() else {
+            continue;
+        };
+        let Ok(line_num) = line_num_str.parse::<usize>() else {
+            continue;
+        };
+        let clean_path = raw_path.strip_prefix("./").unwrap_or(raw_path).to_string();
+        matches.push(WorkspaceSearchMatch {
+            path: clean_path,
+            line: line_num,
+            text: text.trim().chars().take(240).collect(),
+        });
+    }
+
+    Ok(WorkspaceSearchResponse {
+        query: q.to_string(),
+        matches,
+        truncated,
+    })
+}
+
+pub fn create_directory(workspace: &Path, rel_path: &str) -> Result<String> {
+    if is_protected_git_path(rel_path) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to create workspace root or .git directory".to_string(),
+        ));
+    }
+    let target = resolve_jailed_path(workspace, rel_path)?;
+    std::fs::create_dir_all(&target)?;
+    Ok(rel_path.trim().to_string())
+}
+
+pub async fn create_directory_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    rel_path: &str,
+) -> Result<String> {
+    let clean = validate_remote_rel_path(rel_path, false)?;
+    if is_protected_git_path(&clean) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to create workspace root or .git directory".to_string(),
+        ));
+    }
+    let full = remote_full_path(&clean);
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec!["mkdir".to_string(), "-p".to_string(), "--".to_string(), full],
+        None,
+    )
+    .await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(clean)
+}
+
+pub fn rename_path(workspace: &Path, req: &RenamePathRequest) -> Result<()> {
+    if is_protected_git_path(&req.from) || is_protected_git_path(&req.to) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to rename workspace root or .git metadata".to_string(),
+        ));
+    }
+    let from = resolve_jailed_path(workspace, &req.from)?;
+    let to = resolve_jailed_path(workspace, &req.to)?;
+    if !from.exists() {
+        return Err(BurlError::InvalidRequest(format!(
+            "source path '{}' does not exist",
+            req.from
+        )));
+    }
+    if to.exists() {
+        return Err(BurlError::InvalidState(format!(
+            "destination path '{}' already exists",
+            req.to
+        )));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&from, &to)?;
+    Ok(())
+}
+
+pub async fn rename_path_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    req: &RenamePathRequest,
+) -> Result<()> {
+    let from_clean = validate_remote_rel_path(&req.from, false)?;
+    let to_clean = validate_remote_rel_path(&req.to, false)?;
+    if is_protected_git_path(&from_clean) || is_protected_git_path(&to_clean) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to rename workspace root or .git metadata".to_string(),
+        ));
+    }
+    let from_full = remote_full_path(&from_clean);
+    let to_full = remote_full_path(&to_clean);
+    let script = "src=\"$1\"; dst=\"$2\"; if [ ! -e \"$src\" ]; then echo 'source does not exist' >&2; exit 2; fi; if [ -e \"$dst\" ]; then echo 'destination already exists' >&2; exit 3; fi; mkdir -p -- \"$(dirname -- \"$dst\")\" && mv -- \"$src\" \"$dst\"";
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+            "_".to_string(),
+            from_full,
+            to_full,
+        ],
+        None,
+    )
+    .await?;
+    if out.exit_code != 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(BurlError::InvalidRequest(if stderr.is_empty() {
+            "rename failed".to_string()
+        } else {
+            stderr
+        }));
+    }
+    Ok(())
+}
+
+pub fn delete_path(workspace: &Path, rel_path: &str) -> Result<()> {
+    if is_protected_git_path(rel_path) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to delete workspace root or .git metadata".to_string(),
+        ));
+    }
+    let canonical_root =
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let target = resolve_jailed_path(workspace, rel_path)?;
+    if target == canonical_root {
+        return Err(BurlError::InvalidRequest(
+            "refusing to delete workspace root".to_string(),
+        ));
+    }
+    if !target.exists() {
+        return Err(BurlError::InvalidRequest(format!(
+            "path '{rel_path}' does not exist"
+        )));
+    }
+    let meta = std::fs::symlink_metadata(&target)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(&target)?;
+    } else {
+        std::fs::remove_file(&target)?;
+    }
+    Ok(())
+}
+
+pub async fn delete_path_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    rel_path: &str,
+) -> Result<()> {
+    let clean = validate_remote_rel_path(rel_path, false)?;
+    if is_protected_git_path(&clean) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to delete workspace root or .git metadata".to_string(),
+        ));
+    }
+    let full = remote_full_path(&clean);
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec!["rm".to_string(), "-rf".to_string(), "--".to_string(), full],
+        None,
+    )
+    .await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn git_remote_origin_url(workspace: &Path) -> Option<String> {
+    let out = sanitized_cmd("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["remote", "get-url", "origin"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+pub async fn git_stage(workspace: &Path, req: &GitPathRequest) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C").arg(workspace).arg("add");
+    if req.all {
+        cmd.arg("-A");
+    } else if let Some(path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = resolve_jailed_path(workspace, path)?;
+        cmd.arg("--").arg(path);
+    } else {
+        return Err(BurlError::InvalidRequest(
+            "specify either 'path' or 'all: true'".to_string(),
+        ));
+    }
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: "staged".to_string(),
+    })
+}
+
+pub async fn git_stage_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    req: &GitPathRequest,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut args = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        REMOTE_WORKSPACE_ROOT.to_string(),
+        "add".to_string(),
+    ];
+    if req.all {
+        args.push("-A".to_string());
+    } else if let Some(path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = validate_remote_rel_path(path, false)?;
+        args.push("--".to_string());
+        args.push(clean);
+    } else {
+        return Err(BurlError::InvalidRequest(
+            "specify either 'path' or 'all: true'".to_string(),
+        ));
+    }
+    let out = run_remote_exec(runner, job_id, args, None).await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: "staged".to_string(),
+    })
+}
+
+pub async fn git_unstage(workspace: &Path, req: &GitPathRequest) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C").arg(workspace).args(["reset", "HEAD"]);
+    if !req.all {
+        if let Some(path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = resolve_jailed_path(workspace, path)?;
+            cmd.arg("--").arg(path);
+        } else {
+            return Err(BurlError::InvalidRequest(
+                "specify either 'path' or 'all: true'".to_string(),
+            ));
+        }
+    }
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        // Fallback for unborn HEAD (initial commit): `git rm --cached`
+        let mut fallback = sanitized_cmd("git");
+        fallback.arg("-C").arg(workspace).args(["rm", "--cached", "-q", "-r"]);
+        if req.all {
+            fallback.arg(".");
+        } else if let Some(path) = req.path.as_deref() {
+            fallback.arg("--").arg(path.trim());
+        }
+        let fb = fallback.output().await?;
+        if !fb.status.success() {
+            return Err(BurlError::Runner(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: "unstaged".to_string(),
+    })
+}
+
+pub async fn git_unstage_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    req: &GitPathRequest,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut args = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        REMOTE_WORKSPACE_ROOT.to_string(),
+        "reset".to_string(),
+        "HEAD".to_string(),
+    ];
+    if !req.all {
+        if let Some(path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = validate_remote_rel_path(path, false)?;
+            args.push("--".to_string());
+            args.push(clean);
+        } else {
+            return Err(BurlError::InvalidRequest(
+                "specify either 'path' or 'all: true'".to_string(),
+            ));
+        }
+    }
+    let out = run_remote_exec(runner, job_id, args, None).await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: "unstaged".to_string(),
+    })
+}
+
+pub async fn git_discard(workspace: &Path, req: &GitDiscardRequest) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let path = req.path.trim();
+    if is_protected_git_path(path) {
+        return Err(BurlError::InvalidRequest(
+            "invalid path to discard".to_string(),
+        ));
+    }
+    let full = resolve_jailed_path(workspace, path)?;
+
+    // Check if file is tracked in git
+    let tracked = sanitized_cmd("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["ls-files", "--error-unmatch", "--", path])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if tracked {
+        let out = sanitized_cmd("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(["checkout", "HEAD", "--", path])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(BurlError::Runner(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+    } else if full.exists() {
+        if full.is_dir() {
+            std::fs::remove_dir_all(&full)?;
+        } else {
+            std::fs::remove_file(&full)?;
+        }
+    }
+
+    Ok(GitActionResponse {
+        ok: true,
+        output: format!("discarded changes in {path}"),
+    })
+}
+
+pub async fn git_discard_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    req: &GitDiscardRequest,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let clean = validate_remote_rel_path(&req.path, false)?;
+    if is_protected_git_path(&clean) {
+        return Err(BurlError::InvalidRequest(
+            "invalid path to discard".to_string(),
+        ));
+    }
+    let script = format!(
+        "cd {REMOTE_WORKSPACE_ROOT} && if git ls-files --error-unmatch -- \"$1\" >/dev/null 2>&1; then git checkout HEAD -- \"$1\"; else rm -rf -- \"$1\"; fi"
+    );
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script,
+            "_".to_string(),
+            clean.clone(),
+        ],
+        None,
+    )
+    .await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: format!("discarded changes in {clean}"),
+    })
+}
+
+pub async fn git_branches(workspace: &Path) -> Result<GitBranchesResponse> {
+    if !is_git_workspace(workspace).await {
+        return Ok(GitBranchesResponse {
+            is_git_repo: false,
+            current: None,
+            branches: Vec::new(),
+        });
+    }
+    let cur_out = sanitized_cmd("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .await?;
+    let current = cur_out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&cur_out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let list_out = sanitized_cmd("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+        .await?;
+    let mut branches: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    branches.sort();
+    branches.dedup();
+
+    Ok(GitBranchesResponse {
+        is_git_repo: true,
+        current,
+        branches,
+    })
+}
+
+pub async fn git_branches_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+) -> Result<GitBranchesResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Ok(GitBranchesResponse {
+            is_git_repo: false,
+            current: None,
+            branches: Vec::new(),
+        });
+    }
+    let cur_out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            REMOTE_WORKSPACE_ROOT.to_string(),
+            "rev-parse".to_string(),
+            "--abbrev-ref".to_string(),
+            "HEAD".to_string(),
+        ],
+        None,
+    )
+    .await?;
+    let current = (cur_out.exit_code == 0)
+        .then(|| String::from_utf8_lossy(&cur_out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let list_out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            REMOTE_WORKSPACE_ROOT.to_string(),
+            "branch".to_string(),
+            "--format=%(refname:short)".to_string(),
+        ],
+        None,
+    )
+    .await?;
+    let mut branches: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    branches.sort();
+    branches.dedup();
+
+    Ok(GitBranchesResponse {
+        is_git_repo: true,
+        current,
+        branches,
+    })
+}
+
+pub async fn git_checkout(
+    workspace: &Path,
+    req: &GitCheckoutRequest,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let branch = req.branch.trim();
+    validate_git_ref_name(branch)?;
+
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C").arg(workspace).arg("checkout");
+    if req.create {
+        cmd.arg("-b");
+    }
+    cmd.arg(branch);
+    let out = cmd.output().await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            format!("git checkout '{branch}' failed")
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            format!("Switched to branch '{branch}'")
+        } else {
+            combined
+        },
+    })
+}
+
+pub async fn git_checkout_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    req: &GitCheckoutRequest,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let branch = req.branch.trim();
+    validate_git_ref_name(branch)?;
+
+    let mut args = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        REMOTE_WORKSPACE_ROOT.to_string(),
+        "checkout".to_string(),
+    ];
+    if req.create {
+        args.push("-b".to_string());
+    }
+    args.push(branch.to_string());
+    let out = run_remote_exec(runner, job_id, args, None).await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            format!("git checkout '{branch}' failed")
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            format!("Switched to branch '{branch}'")
+        } else {
+            combined
+        },
+    })
+}
+
+pub async fn git_fetch(
+    workspace: &Path,
+    auth: Option<&GitAuthEnv>,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C")
+        .arg(workspace)
+        .args(["fetch", "--all", "--prune"]);
+    if let Some(a) = auth {
+        a.apply_to(&mut cmd);
+    } else {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    let out = cmd.output().await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            "git fetch failed".to_string()
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            "Fetched remote updates".to_string()
+        } else {
+            combined
+        },
+    })
+}
+
+pub async fn git_fetch_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            REMOTE_WORKSPACE_ROOT.to_string(),
+            "fetch".to_string(),
+            "--all".to_string(),
+            "--prune".to_string(),
+        ],
+        None,
+    )
+    .await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            "git fetch failed".to_string()
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            "Fetched remote updates".to_string()
+        } else {
+            combined
+        },
+    })
+}
+
+pub async fn git_pull(
+    workspace: &Path,
+    auth: Option<&GitAuthEnv>,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace(workspace).await {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let mut cmd = sanitized_cmd("git");
+    cmd.arg("-C").arg(workspace).args(["pull", "--ff-only"]);
+    if let Some(a) = auth {
+        a.apply_to(&mut cmd);
+    } else {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    let out = cmd.output().await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            "git pull failed".to_string()
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            "Already up to date".to_string()
+        } else {
+            combined
+        },
+    })
+}
+
+pub async fn git_pull_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+) -> Result<GitActionResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository".to_string(),
+        ));
+    }
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            REMOTE_WORKSPACE_ROOT.to_string(),
+            "pull".to_string(),
+            "--ff-only".to_string(),
+        ],
+        None,
+    )
+    .await?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(if combined.is_empty() {
+            "git pull failed".to_string()
+        } else {
+            combined
+        }));
+    }
+    Ok(GitActionResponse {
+        ok: true,
+        output: if combined.is_empty() {
+            "Already up to date".to_string()
+        } else {
+            combined
+        },
+    })
+}
+
+fn parse_git_log_lines(stdout: &str) -> Vec<GitLogEntry> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(5, '\x1f');
+            let hash = parts.next()?.trim().to_string();
+            let short_hash = parts.next()?.trim().to_string();
+            let author = parts.next()?.trim().to_string();
+            let date = parts.next()?.trim().to_string();
+            let subject = parts.next()?.trim().to_string();
+            if hash.is_empty() {
+                return None;
+            }
+            Some(GitLogEntry {
+                hash,
+                short_hash,
+                author,
+                date,
+                subject,
+            })
+        })
+        .collect()
+}
+
+pub async fn git_log(workspace: &Path, limit: usize) -> Result<GitLogResponse> {
+    if !is_git_workspace(workspace).await {
+        return Ok(GitLogResponse {
+            is_git_repo: false,
+            commits: Vec::new(),
+        });
+    }
+    let count = limit.clamp(1, 100);
+    let out = sanitized_cmd("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "log",
+            &format!("-n{count}"),
+            "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+        ])
+        .output()
+        .await?;
+
+    let commits = if out.status.success() {
+        parse_git_log_lines(&String::from_utf8_lossy(&out.stdout))
+    } else {
+        Vec::new()
+    };
+
+    Ok(GitLogResponse {
+        is_git_repo: true,
+        commits,
+    })
+}
+
+pub async fn git_log_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    limit: usize,
+) -> Result<GitLogResponse> {
+    if !is_git_workspace_remote(runner, job_id).await? {
+        return Ok(GitLogResponse {
+            is_git_repo: false,
+            commits: Vec::new(),
+        });
+    }
+    let count = limit.clamp(1, 100);
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec![
+            "git".to_string(),
+            "-C".to_string(),
+            REMOTE_WORKSPACE_ROOT.to_string(),
+            "log".to_string(),
+            format!("-n{count}"),
+            "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s".to_string(),
+        ],
+        None,
+    )
+    .await?;
+
+    let commits = if out.exit_code == 0 {
+        parse_git_log_lines(&String::from_utf8_lossy(&out.stdout))
+    } else {
+        Vec::new()
+    };
+
+    Ok(GitLogResponse {
+        is_git_repo: true,
+        commits,
+    })
+}
+
+pub fn default_search_limit() -> usize {
+    MAX_SEARCH_MATCHES_DEFAULT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +2508,46 @@ mod tests {
         assert_eq!(files[2].path, "new_file.txt");
         assert_eq!(files[2].status, "??");
         assert_eq!(files[3].path, "new.rs");
+    }
+
+    #[test]
+    fn workspace_search_and_file_crud_work_safely() {
+        let dir = std::env::temp_dir().join(format!("burl-ws-7b-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        create_directory(&dir, "src/nested").unwrap();
+        write_workspace_file(
+            &dir,
+            &WriteFileRequest {
+                path: "src/nested/hello.rs".to_string(),
+                content: "fn main() {\n    println!(\"Hello Burl 7B\");\n}\n".to_string(),
+            },
+        )
+        .unwrap();
+
+        let res = search_workspace(&dir, "burl 7b", 50).unwrap();
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!(res.matches[0].path, "src/nested/hello.rs");
+        assert_eq!(res.matches[0].line, 2);
+
+        rename_path(
+            &dir,
+            &RenamePathRequest {
+                from: "src/nested/hello.rs".to_string(),
+                to: "src/nested/renamed.rs".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(!dir.join("src/nested/hello.rs").exists());
+        assert!(dir.join("src/nested/renamed.rs").exists());
+
+        // Refuses deleting .git or root
+        assert!(delete_path(&dir, ".git").is_err());
+        assert!(delete_path(&dir, ".").is_err());
+
+        delete_path(&dir, "src/nested/renamed.rs").unwrap();
+        assert!(!dir.join("src/nested/renamed.rs").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

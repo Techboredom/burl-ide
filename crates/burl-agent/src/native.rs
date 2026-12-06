@@ -172,14 +172,40 @@ pub async fn run_native_job(
     existing_checkpoint: Option<String>,
     followup_prompt: Option<String>,
     update_tx: mpsc::Sender<NativeRuntimeUpdate>,
+    control: AgentControl,
+) -> Result<()> {
+    run_native_job_with_config(
+        job,
+        workspace_dir,
+        existing_checkpoint,
+        followup_prompt,
+        None,
+        update_tx,
+        control,
+    )
+    .await
+}
+
+/// Runs (or resumes) the built-in Rust coding agent loop using an explicit provider config
+/// (e.g. configured via Burl Settings UI) or falling back to environment auto-detection.
+pub async fn run_native_job_with_config(
+    job: &Job,
+    workspace_dir: PathBuf,
+    existing_checkpoint: Option<String>,
+    followup_prompt: Option<String>,
+    provider_override: Option<NativeProviderConfig>,
+    update_tx: mpsc::Sender<NativeRuntimeUpdate>,
     mut control: AgentControl,
 ) -> Result<()> {
-    let config = detect_native_provider(job.model.as_deref()).ok_or_else(|| {
-        BurlError::Agent(
-            "Native Rust agent requires ANTHROPIC_API_KEY, OPENAI_API_KEY, or BURL_LLM_BASE_URL"
-                .to_string(),
-        )
-    })?;
+    let config = match provider_override {
+        Some(cfg) => cfg,
+        None => detect_native_provider(job.model.as_deref()).ok_or_else(|| {
+            BurlError::Agent(
+                "Native Rust agent requires a configured Model Provider in Settings or ANTHROPIC_API_KEY / OPENAI_API_KEY / BURL_LLM_BASE_URL"
+                    .to_string(),
+            )
+        })?,
+    };
 
     let mut checkpoint = match existing_checkpoint {
         Some(raw) => {

@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
+  ChevronDown,
   Columns2,
+  Download,
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
+  History,
+  Minus,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Rows3,
   Upload,
 } from "lucide-react";
 import { api } from "../api";
-import type { GitStatusResponse } from "../types";
+import type { GitLogEntry, GitStatusResponse } from "../types";
 
 interface Props {
   jobId: string;
@@ -19,6 +25,7 @@ interface Props {
 }
 
 type DiffLayout = "unified" | "split";
+type SidebarView = "changes" | "history";
 
 interface DiffLine {
   kind: "meta" | "hunk" | "add" | "del" | "ctx";
@@ -95,7 +102,6 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
       i += 1;
       continue;
     }
-    // Pair consecutive deletions with additions side-by-side
     const dels: DiffLine[] = [];
     const adds: DiffLine[] = [];
     while (i < parsed.length && parsed[i].kind === "del") {
@@ -116,15 +122,26 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
 
 export function GitDiffPane({ jobId, jobTitle }: Props) {
   const [status, setStatus] = useState<GitStatusResponse | null>(null);
+  const [branches, setBranches] = useState<string[]>([]);
+  const [commits, setCommits] = useState<GitLogEntry[]>([]);
+  const [sidebarView, setSidebarView] = useState<SidebarView>("changes");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [diffText, setDiffText] = useState("");
   const [layout, setLayout] = useState<DiffLayout>("unified");
   const [loading, setLoading] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
+  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [prUrl, setPrUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Branch switcher panel
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  const [newBranchName, setNewBranchName] = useState("");
+
+  // Inline discard confirmation
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
 
   // Create PR inline panel
   const [prOpen, setPrOpen] = useState(false);
@@ -138,8 +155,14 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
       setLoading(true);
       setError(null);
       try {
-        const st = await api.gitStatus(jobId);
+        const [st, br, logRes] = await Promise.all([
+          api.gitStatus(jobId),
+          api.gitBranches(jobId).catch(() => null),
+          api.gitLog(jobId, 30).catch(() => null),
+        ]);
         setStatus(st);
+        if (br?.is_git_repo) setBranches(br.branches);
+        if (logRes?.is_git_repo) setCommits(logRes.commits);
         if (st.is_git_repo) {
           const target = fileOverride === undefined ? selectedFile : fileOverride;
           const d = await api.gitDiff(jobId, target ?? undefined);
@@ -161,6 +184,8 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     setNotice(null);
     setPrUrl(null);
     setPrOpen(false);
+    setBranchMenuOpen(false);
+    setConfirmDiscardPath(null);
     setPrTitle(jobTitle ?? "");
     void loadGit(null);
   }, [jobId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -170,6 +195,32 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     void loadGit(filePath);
   };
 
+  const stagedCount = useMemo(
+    () => status?.files.filter((f) => f.staged).length ?? 0,
+    [status]
+  );
+
+  const runGitAction = async (
+    action: () => Promise<{ output: string }>,
+    fallbackMsg: string,
+    refreshAfter = true
+  ) => {
+    setBusyAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await action();
+      setNotice(res.output || fallbackMsg);
+      if (refreshAfter) {
+        await loadGit();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : fallbackMsg);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleCommit = async (e: FormEvent) => {
     e.preventDefault();
     if (!commitMsg.trim()) return;
@@ -177,11 +228,11 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     setError(null);
     setNotice(null);
     try {
-      const res = await api.gitCommit(jobId, commitMsg.trim(), true);
+      const res = await api.gitCommit(jobId, commitMsg.trim(), stageAllOnCommit);
       setCommitMsg("");
       setNotice(res.output || "Committed changes");
-      await loadGit(null);
       setSelectedFile(null);
+      await loadGit(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Git commit failed");
     } finally {
@@ -189,18 +240,40 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     }
   };
 
-  const handlePush = async () => {
+  const handleCheckout = async (branch: string, create = false) => {
+    const clean = branch.trim();
+    if (!clean) return;
+    setBranchMenuOpen(false);
+    setNewBranchName("");
+    await runGitAction(
+      () => api.gitCheckout(jobId, clean, create),
+      `Switched to ${clean}`
+    );
+  };
+
+  const handleStageToggle = async (filePath: string, isStaged: boolean) => {
     setBusyAction(true);
     setError(null);
-    setNotice(null);
     try {
-      const res = await api.gitPush(jobId);
-      setNotice(res.output || "Pushed branch to origin");
+      if (isStaged) {
+        await api.gitUnstage(jobId, filePath, false);
+      } else {
+        await api.gitStage(jobId, filePath, false);
+      }
+      await loadGit();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Git push failed");
+      setError(err instanceof Error ? err.message : "Failed to update staging");
     } finally {
       setBusyAction(false);
     }
+  };
+
+  const handleDiscard = async (filePath: string) => {
+    setConfirmDiscardPath(null);
+    await runGitAction(
+      () => api.gitDiscard(jobId, filePath),
+      `Discarded changes in ${filePath}`
+    );
   };
 
   const handleCreatePr = async (e: FormEvent) => {
@@ -219,7 +292,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
       });
       setPrOpen(false);
       setPrUrl(isSafeHttpUrl(res.url) ? res.url : null);
-      setNotice(res.url ? `Pull request created` : res.output || "Pull request created");
+      setNotice(res.url ? "Pull request created" : res.output || "Pull request created");
     } catch (err) {
       setError(err instanceof Error ? err.message : "PR creation failed");
     } finally {
@@ -247,19 +320,59 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col sm:flex-row bg-zinc-950">
-      {/* Changed Files & Commit Sidebar */}
-      <div className="flex h-56 sm:h-auto sm:w-72 shrink-0 flex-col border-b sm:border-b-0 sm:border-r border-zinc-800/80 bg-zinc-900/40">
-        <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <GitBranch className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-            <span className="truncate font-mono text-xs text-zinc-200">
-              {status?.branch ?? "git"}
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
+      {/* Changed Files & Git Controls Sidebar */}
+      <div className="flex h-64 sm:h-auto sm:w-76 shrink-0 flex-col border-b sm:border-b-0 sm:border-r border-zinc-800/80 bg-zinc-900/40">
+        {/* Branch Switcher & Sync Bar */}
+        <div className="border-b border-zinc-800/80 px-2.5 py-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-1">
             <button
               type="button"
-              onClick={() => void handlePush()}
+              onClick={() => setBranchMenuOpen((v) => !v)}
+              className="flex min-w-0 items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-left hover:border-zinc-700"
+              title="Switch or create branch"
+            >
+              <GitBranch className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span className="truncate font-mono text-xs text-zinc-200">
+                {status?.branch ?? "git"}
+              </span>
+              <ChevronDown className="h-3 w-3 shrink-0 text-zinc-500" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void loadGit()}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              title="Refresh git status"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void runGitAction(() => api.gitFetch(jobId), "Fetched remote updates")}
+              disabled={busyAction}
+              className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
+              title="git fetch --all --prune"
+            >
+              Fetch
+            </button>
+            <button
+              type="button"
+              onClick={() => void runGitAction(() => api.gitPull(jobId), "Pulled updates")}
+              disabled={busyAction}
+              className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
+              title="git pull --ff-only"
+            >
+              <Download className="h-3 w-3" />
+              Pull
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void runGitAction(() => api.gitPush(jobId), "Pushed branch to origin", false)
+              }
               disabled={busyAction}
               className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
               title="Push branch to origin"
@@ -281,16 +394,59 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
               <GitPullRequest className="h-3 w-3" />
               PR
             </button>
-            <button
-              type="button"
-              onClick={() => void loadGit()}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              title="Refresh git status"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            </button>
           </div>
         </div>
+
+        {/* Branch Switcher Drawer */}
+        {branchMenuOpen && (
+          <div className="border-b border-sky-500/30 bg-zinc-950/90 p-2.5 space-y-2">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-400">
+              Switch or Create Branch
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCheckout(newBranchName, true);
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={newBranchName}
+                onChange={(e) => setNewBranchName(e.target.value)}
+                placeholder="feat/new-branch"
+                className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-100 placeholder-zinc-500 focus:border-sky-500/60 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={busyAction || !newBranchName.trim()}
+                className="rounded bg-sky-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+              >
+                Create
+              </button>
+            </form>
+            {branches.length > 0 && (
+              <div className="max-h-32 overflow-y-auto space-y-0.5">
+                {branches.map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    disabled={busyAction || b === status?.branch}
+                    onClick={() => void handleCheckout(b, false)}
+                    className={`flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] ${
+                      b === status?.branch
+                        ? "bg-sky-500/15 text-sky-300"
+                        : "text-zinc-300 hover:bg-zinc-800"
+                    }`}
+                  >
+                    <span className="truncate">{b}</span>
+                    {b === status?.branch && <span className="text-[9px] uppercase">current</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Inline Create PR Form */}
         {prOpen && (
@@ -353,75 +509,236 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
           </form>
         )}
 
-        {/* Commit Box */}
-        <form onSubmit={handleCommit} className="border-b border-zinc-800/80 p-2.5 space-y-2">
-          <input
-            type="text"
-            value={commitMsg}
-            onChange={(e) => setCommitMsg(e.target.value)}
-            placeholder="Commit message (stages all)…"
-            className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={busyAction || !commitMsg.trim() || status?.clean}
-            className="flex w-full items-center justify-center gap-1.5 rounded-md bg-amber-500 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
-          >
-            <GitCommitHorizontal className="h-3.5 w-3.5" />
-            Stage All & Commit
-          </button>
-        </form>
-
-        {/* Changed Files List */}
-        <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-          <button
-            type="button"
-            onClick={() => selectFile(null)}
-            className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
-              selectedFile === null
-                ? "bg-amber-500/15 text-amber-200"
-                : "text-zinc-300 hover:bg-zinc-800/60"
-            }`}
-          >
-            <span className="font-medium">All changes</span>
-            <span className="font-mono text-[11px] text-zinc-500">
-              {status?.files.length ?? 0}
-            </span>
-          </button>
-
-          {status?.files.map((f) => (
+        {/* Sidebar View Toggle (Changes / History) */}
+        <div className="flex items-center justify-between border-b border-zinc-800/80 px-2.5 py-1.5">
+          <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
             <button
-              key={f.path}
               type="button"
-              onClick={() => selectFile(f.path)}
-              className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs ${
-                selectedFile === f.path
-                  ? "bg-amber-500/15 text-amber-200"
-                  : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+              onClick={() => setSidebarView("changes")}
+              className={`rounded px-2 py-0.5 font-medium ${
+                sidebarView === "changes"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-300"
               }`}
             >
-              <span className="truncate font-mono text-[11.5px]">{f.path}</span>
-              <span
-                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                  f.status === "??" || f.status.includes("A")
-                    ? "bg-emerald-950/80 text-emerald-300"
-                    : f.status.includes("D")
-                      ? "bg-rose-950/80 text-rose-300"
-                      : "bg-amber-950/80 text-amber-300"
-                }`}
-              >
-                {f.status}
-              </span>
+              Changes ({status?.files.length ?? 0})
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setSidebarView("history")}
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium ${
+                sidebarView === "history"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <History className="h-3 w-3" />
+              History
+            </button>
+          </div>
 
-          {status?.clean && (
-            <div className="flex items-center gap-1.5 px-2.5 py-4 text-xs text-emerald-400/80">
-              <CheckCircle2 className="h-4 w-4" />
-              Working tree clean
+          {sidebarView === "changes" && status && !status.clean && (
+            <div className="flex items-center gap-1 text-[10px]">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() =>
+                  void runGitAction(() => api.gitStage(jobId, undefined, true), "Staged all")
+                }
+                className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-emerald-300"
+                title="Stage all files"
+              >
+                +All
+              </button>
+              {stagedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() =>
+                    void runGitAction(() => api.gitUnstage(jobId, undefined, true), "Unstaged all")
+                  }
+                  className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-amber-300"
+                  title="Unstage all files"
+                >
+                  -All
+                </button>
+              )}
             </div>
           )}
         </div>
+
+        {sidebarView === "changes" ? (
+          <>
+            {/* Commit Box */}
+            <form onSubmit={handleCommit} className="border-b border-zinc-800/80 p-2.5 space-y-2">
+              <input
+                type="text"
+                value={commitMsg}
+                onChange={(e) => setCommitMsg(e.target.value)}
+                placeholder={
+                  stageAllOnCommit
+                    ? "Commit message (stages all)…"
+                    : `Commit message (${stagedCount} staged)…`
+                }
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                  <input
+                    type="checkbox"
+                    checked={stageAllOnCommit}
+                    onChange={(e) => setStageAllOnCommit(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  Stage all
+                </label>
+                <button
+                  type="submit"
+                  disabled={
+                    busyAction ||
+                    !commitMsg.trim() ||
+                    status?.clean ||
+                    (!stageAllOnCommit && stagedCount === 0)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+                >
+                  <GitCommitHorizontal className="h-3.5 w-3.5" />
+                  Commit
+                </button>
+              </div>
+            </form>
+
+            {/* Changed Files List */}
+            <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+              <button
+                type="button"
+                onClick={() => selectFile(null)}
+                className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs ${
+                  selectedFile === null
+                    ? "bg-amber-500/15 text-amber-200"
+                    : "text-zinc-300 hover:bg-zinc-800/60"
+                }`}
+              >
+                <span className="font-medium">All changes</span>
+                <span className="font-mono text-[11px] text-zinc-500">
+                  {status?.files.length ?? 0}
+                </span>
+              </button>
+
+              {status?.files.map((f) => {
+                const isConfirmDiscard = confirmDiscardPath === f.path;
+                return (
+                  <div
+                    key={f.path}
+                    onClick={() => selectFile(f.path)}
+                    className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded px-2 py-1.5 text-left text-xs ${
+                      selectedFile === f.path
+                        ? "bg-amber-500/15 text-amber-200"
+                        : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {f.staged && (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
+                          title="Staged"
+                        />
+                      )}
+                      <span className="truncate font-mono text-[11.5px]">{f.path}</span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <div className="hidden items-center gap-0.5 group-hover:flex">
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleStageToggle(f.path, f.staged);
+                          }}
+                          className="rounded p-0.5 text-zinc-300 hover:bg-zinc-700"
+                          title={f.staged ? "Unstage file" : "Stage file"}
+                        >
+                          {f.staged ? <Minus className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                        </button>
+                        {isConfirmDiscard ? (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDiscard(f.path);
+                            }}
+                            className="rounded bg-rose-600 px-1 py-0.5 text-[9px] font-semibold text-white hover:bg-rose-500"
+                            title="Confirm discard changes"
+                          >
+                            Discard?
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDiscardPath(f.path);
+                            }}
+                            className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-rose-300"
+                            title="Discard changes"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          f.status === "??" || f.status.includes("A")
+                            ? "bg-emerald-950/80 text-emerald-300"
+                            : f.status.includes("D")
+                              ? "bg-rose-950/80 text-rose-300"
+                              : "bg-amber-950/80 text-amber-300"
+                        }`}
+                      >
+                        {f.status}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {status?.clean && (
+                <div className="flex items-center gap-1.5 px-2.5 py-4 text-xs text-emerald-400/80">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Working tree clean
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          /* Commit History (`git log`) */
+          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+            {commits.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs text-zinc-500">No commits found.</p>
+            ) : (
+              commits.map((c) => (
+                <div
+                  key={c.hash}
+                  className="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-2 space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-amber-300">
+                      {c.short_hash}
+                    </span>
+                    <span className="truncate text-[10px] text-zinc-500">
+                      {c.date.slice(0, 10)}
+                    </span>
+                  </div>
+                  <p className="line-clamp-2 text-xs text-zinc-200">{c.subject}</p>
+                  <div className="truncate text-[10px] text-zinc-500">{c.author}</div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
       </div>
 
       {/* Diff Viewer */}

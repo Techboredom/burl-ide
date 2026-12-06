@@ -1,6 +1,25 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Bookmark, CheckCircle2, Play, ShieldAlert, Sparkles, X, XCircle } from "lucide-react";
-import type { AgentKind, AgentPresetInfo, CreateJobRequest } from "../types";
+import {
+  Bookmark,
+  CheckCircle2,
+  FolderGit2,
+  GitBranchPlus,
+  Loader2,
+  Play,
+  ShieldAlert,
+  Sparkles,
+  X,
+  XCircle,
+} from "lucide-react";
+import { api } from "../api";
+import type {
+  AgentKind,
+  AgentPresetInfo,
+  CreateJobRequest,
+  DiscoveredModel,
+  GitCredentialPublic,
+  RepoSummary,
+} from "../types";
 import type { JobTemplate } from "../utils/templates";
 import { BurlMark } from "./BurlBrand";
 
@@ -46,6 +65,17 @@ export function NewJobModal({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Phase 7B: Discovered repos, inline clone panel, and live discovered models
+  const [repos, setRepos] = useState<RepoSummary[]>([]);
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
+  const [gitCreds, setGitCreds] = useState<GitCredentialPublic[]>([]);
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState("");
+  const [cloneName, setCloneName] = useState("");
+  const [cloneCredId, setCloneCredId] = useState("");
+  const [cloning, setCloning] = useState(false);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+
   const applyTemplate = (tpl: JobTemplate) => {
     setAgent(tpl.agent);
     setTitle(tpl.name);
@@ -62,10 +92,54 @@ export function NewJobModal({
     }
   }, [open, initialTemplate]);
 
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void Promise.all([
+      api.listRepos().catch(() => []),
+      api.discoverModels().catch(() => []),
+      api.listGitCredentials().catch(() => []),
+    ]).then(([repoList, modelList, credList]) => {
+      if (cancelled) return;
+      setRepos(repoList);
+      setDiscoveredModels(modelList);
+      setGitCreds(credList);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const selectedPreset = agents.find((a) => a.kind === agent);
   const supportsHitl = agent === "native" || agent === "acp";
+
+  const handleCloneRepo = async () => {
+    const trimmed = cloneUrl.trim();
+    if (!trimmed) return;
+    setCloning(true);
+    setCloneError(null);
+    try {
+      const cloned = await api.cloneRepo({
+        url: trimmed,
+        name: cloneName.trim() || undefined,
+        credential_id: cloneCredId || undefined,
+      });
+      setRepoPath(cloned.path);
+      setCloneUrl("");
+      setCloneName("");
+      setCloneOpen(false);
+      setSavedNotice(`Cloned & selected "${cloned.name}"`);
+      window.setTimeout(() => setSavedNotice(null), 2600);
+      const refreshed = await api.listRepos().catch(() => repos);
+      setRepos(refreshed);
+    } catch (err) {
+      setCloneError(err instanceof Error ? err.message : "Failed to clone repository");
+    } finally {
+      setCloning(false);
+    }
+  };
 
   const handleSaveAsTemplate = () => {
     if (!prompt.trim()) {
@@ -165,7 +239,9 @@ export function NewJobModal({
         : "Binary Path Override";
 
   const modelPlaceholder =
-    agent === "native" ? "anthropic/... or openai/... or ollama/..." : "default";
+    agent === "native"
+      ? discoveredModels[0]?.qualified_id ?? "ollama/qwen2.5-coder or claude-sonnet-4"
+      : "default";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
@@ -253,7 +329,7 @@ export function NewJobModal({
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500">
                           <XCircle className="h-3 w-3" />
-                          {preset.kind === "native" ? "Set API key" : "Not on PATH"}
+                          {preset.kind === "native" ? "Add provider" : "Not on PATH"}
                         </span>
                       )}
                     </div>
@@ -269,7 +345,7 @@ export function NewJobModal({
             </div>
           </div>
 
-          {/* Title & Repo */}
+          {/* Title & Repository Picker + Clone */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-medium text-zinc-400">
@@ -284,18 +360,118 @@ export function NewJobModal({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-400">
-                Repository / Directory Path
-              </label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-xs font-medium text-zinc-400">
+                  Repository Path or Git URL
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCloneOpen((v) => !v);
+                    setCloneError(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300"
+                >
+                  <GitBranchPlus className="h-3 w-3" />
+                  {cloneOpen ? "Hide Clone" : "Clone URL"}
+                </button>
+              </div>
               <input
                 type="text"
+                list="burl-discovered-repos"
                 value={repoPath}
                 onChange={(e) => setRepoPath(e.target.value)}
                 placeholder={defaultRepoPath}
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
+              <datalist id="burl-discovered-repos">
+                {repos.map((r) => (
+                  <option key={r.path} value={r.path}>
+                    {r.name} ({r.source}
+                    {r.branch ? ` · ${r.branch}` : ""})
+                  </option>
+                ))}
+              </datalist>
+              {repos.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {repos.slice(0, 4).map((r) => (
+                    <button
+                      key={r.path}
+                      type="button"
+                      onClick={() => setRepoPath(r.path)}
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
+                        repoPath === r.path
+                          ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                      }`}
+                      title={r.path}
+                    >
+                      <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
+                      <span className="max-w-[110px] truncate">{r.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
+
+          {/* Inline Clone Repository Panel */}
+          {cloneOpen && (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-950/15 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                  Clone Remote Git Repository into Burl Cache
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCloneOpen(false)}
+                  className="text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <input
+                  type="text"
+                  value={cloneUrl}
+                  onChange={(e) => setCloneUrl(e.target.value)}
+                  placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
+                  className="sm:col-span-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-sky-500/60 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={cloneName}
+                  onChange={(e) => setCloneName(e.target.value)}
+                  placeholder="folder name (optional)"
+                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-sky-500/60 focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <select
+                  value={cloneCredId}
+                  onChange={(e) => setCloneCredId(e.target.value)}
+                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 focus:border-sky-500/60 focus:outline-none"
+                >
+                  <option value="">Auto-match saved Git credential by host</option>
+                  {gitCreds.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.host} · {c.kind === "ssh_key" ? "SSH" : "HTTPS"})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={cloning || !cloneUrl.trim()}
+                  onClick={() => void handleCloneRepo()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+                >
+                  {cloning && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {cloning ? "Cloning…" : "Clone & Select"}
+                </button>
+              </div>
+              {cloneError && <p className="text-xs text-rose-400">{cloneError}</p>}
+            </div>
+          )}
 
           {/* Branch & Model / Binary Override */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -314,15 +490,26 @@ export function NewJobModal({
             {selectedPreset?.supports_model && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-zinc-400">
-                  Model <span className="text-zinc-600">(optional)</span>
+                  Model{" "}
+                  <span className="text-zinc-600">
+                    ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"})
+                  </span>
                 </label>
                 <input
                   type="text"
+                  list="burl-discovered-models"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   placeholder={modelPlaceholder}
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
                 />
+                <datalist id="burl-discovered-models">
+                  {discoveredModels.map((m) => (
+                    <option key={`${m.provider_id}-${m.id}`} value={m.qualified_id}>
+                      {m.provider_name} · {m.id}
+                    </option>
+                  ))}
+                </datalist>
               </div>
             )}
             {agent !== "native" && (

@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -225,6 +225,34 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 3, name = "0003_guardrails_and_indexes", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&4) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 4 failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS settings_records (
+                namespace TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (namespace, record_key)
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 4 (settings_records) failed: {e}")))?;
+
+        record_sqlite_migration(&mut tx, 4, "0004_settings_records").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 4 failed: {e}")))?;
+        info!(version = 4, name = "0004_settings_records", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -379,6 +407,25 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 3, "0003_guardrails_and_indexes").await?;
         info!(version = 3, name = "0003_guardrails_and_indexes", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&4) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS settings_records (
+                namespace TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (namespace, record_key)
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres migration 4 (settings_records) failed: {e}")))?;
+        record_pg_migration(&mut tx, 4, "0004_settings_records").await?;
+        info!(version = 4, name = "0004_settings_records", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

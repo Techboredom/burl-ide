@@ -772,6 +772,69 @@ impl PostgresStore {
         }
         Ok(updated)
     }
+
+    pub async fn upsert_setting(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO settings_records (namespace, record_key, value_json, updated_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (namespace, record_key)
+            DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at
+            "#,
+        )
+        .bind(namespace)
+        .bind(key)
+        .bind(value_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg upsert_setting failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn get_setting(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT value_json FROM settings_records WHERE namespace = $1 AND record_key = $2",
+        )
+        .bind(namespace)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg get_setting failed: {e}")))?;
+        Ok(row.map(|r| r.get("value_json")))
+    }
+
+    pub async fn list_settings(&self, namespace: &str) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT record_key, value_json FROM settings_records WHERE namespace = $1 ORDER BY record_key ASC",
+        )
+        .bind(namespace)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg list_settings failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("record_key"), r.get("value_json")))
+            .collect())
+    }
+
+    pub async fn delete_setting(&self, namespace: &str, key: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM settings_records WHERE namespace = $1 AND record_key = $2",
+        )
+        .bind(namespace)
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg delete_setting failed: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
 }
 
 fn parse_dt(raw: &str) -> Result<DateTime<Utc>> {

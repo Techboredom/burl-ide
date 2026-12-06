@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Circle,
   Compass,
+  Download,
   Info,
   ListChecks,
   Loader2,
@@ -23,11 +24,12 @@ import {
   XCircle,
 } from "lucide-react";
 import type { StreamStatus } from "../hooks/useJobStream";
-import type { JobEvent, PlanEntry } from "../types";
+import type { Job, JobEvent, PlanEntry } from "../types";
 import { formatCost, formatTimeShort, formatTokens } from "../utils/format";
 import { MarkdownContent } from "./MarkdownContent";
 
 interface Props {
+  job?: Job;
   events: JobEvent[];
   streamStatus: StreamStatus;
   lastSeq: number;
@@ -176,7 +178,101 @@ function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): Timel
   return items;
 }
 
+const DEFAULT_WINDOW_SIZE = 300;
+
+function downloadFile(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function buildMarkdownTranscript(job: Job | undefined, items: TimelineItem[]): string {
+  const lines: string[] = [];
+  lines.push(`# ${job ? job.title : "Burl Job Transcript"}`);
+  lines.push("");
+  if (job) {
+    lines.push(`- **Job ID:** \`${job.id}\``);
+    lines.push(`- **Agent:** \`${job.agent}\`${job.model ? ` (\`${job.model}\`)` : ""}`);
+    lines.push(`- **Status:** \`${job.status}\``);
+    lines.push(`- **Repository:** \`${job.repo_path}\``);
+    if (job.worktree_branch) lines.push(`- **Branch:** \`${job.worktree_branch}\``);
+    lines.push(`- **Created:** ${job.created_at}`);
+    lines.push("");
+    lines.push("## Prompt");
+    lines.push("");
+    lines.push(job.prompt);
+    lines.push("");
+  }
+  lines.push("## Timeline");
+  lines.push("");
+  for (const item of items) {
+    if (item.type === "streamed_message") {
+      lines.push(`### ${item.role} (#${item.firstSeq}–${item.lastSeq})`);
+      lines.push("");
+      lines.push(item.text);
+      lines.push("");
+      continue;
+    }
+    const ev = item.event;
+    const p = ev.payload;
+    switch (p.kind) {
+      case "agent_message":
+        lines.push(`### ${p.role} (#${ev.seq})`);
+        lines.push("");
+        lines.push(p.text);
+        lines.push("");
+        break;
+      case "thinking":
+        lines.push(`> **Thinking (#${ev.seq}):** ${p.text.replace(/\n/g, "\n> ")}`);
+        lines.push("");
+        break;
+      case "tool_call_started":
+        lines.push(`- **Tool Call** \`${p.tool}\` (#${ev.seq}): \`${JSON.stringify(p.input)}\``);
+        break;
+      case "tool_call_finished":
+        lines.push(
+          `- **Tool Result** \`${p.tool ?? "tool"}\` (${p.is_error ? "error" : "ok"}, #${ev.seq}):`
+        );
+        if (p.output) {
+          lines.push("");
+          lines.push("```text");
+          lines.push(p.output);
+          lines.push("```");
+        }
+        break;
+      case "status_changed":
+        lines.push(`- **Status:** \`${p.to}\`${p.message ? ` — ${p.message}` : ""}`);
+        break;
+      case "steering_injected":
+        lines.push(`- **Steering:** ${p.message}`);
+        break;
+      case "approval_requested":
+        lines.push(`- **Approval Requested** (\`${p.tool}\`): ${p.title}`);
+        break;
+      case "approval_resolved":
+        lines.push(`- **Approval ${p.approved ? "Approved" : "Denied"}**${p.note ? `: ${p.note}` : ""}`);
+        break;
+      case "system_notice":
+        lines.push(`- **Notice [${p.level}]:** ${p.message}`);
+        break;
+      case "raw_output":
+        lines.push(`    [${p.stream}] ${p.text}`);
+        break;
+      default:
+        break;
+    }
+  }
+  return lines.join("\n");
+}
+
 export function JobEventStream({
+  job,
   events,
   streamStatus,
   lastSeq,
@@ -186,7 +282,12 @@ export function JobEventStream({
   const [query, setQuery] = useState("");
   const [hideRaw, setHideRaw] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [visibleLimit, setVisibleLimit] = useState(DEFAULT_WINDOW_SIZE);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setVisibleLimit(DEFAULT_WINDOW_SIZE);
+  }, [job?.id]);
 
   const resolvedApprovals = useMemo(() => {
     const map = new Map<string, ApprovalResolution>();
@@ -265,6 +366,24 @@ export function JobEventStream({
     });
   }, [timelineItems, query, hideRaw]);
 
+  const hiddenCount = Math.max(0, filteredItems.length - visibleLimit);
+  const visibleItems = useMemo(
+    () => (hiddenCount > 0 ? filteredItems.slice(hiddenCount) : filteredItems),
+    [filteredItems, hiddenCount]
+  );
+
+  const exportSlug = job ? `burl-${job.id.slice(0, 8)}` : "burl-transcript";
+
+  const handleExportMarkdown = () => {
+    const md = buildMarkdownTranscript(job, timelineItems);
+    downloadFile(`${exportSlug}.md`, md, "text/markdown;charset=utf-8");
+  };
+
+  const handleExportJson = () => {
+    const payload = JSON.stringify({ job: job ?? null, events }, null, 2);
+    downloadFile(`${exportSlug}.json`, payload, "application/json;charset=utf-8");
+  };
+
   useEffect(() => {
     if (!autoScroll) return;
     const el = scrollRef.current;
@@ -318,10 +437,31 @@ export function JobEventStream({
           </button>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-zinc-400">
+        <div className="flex items-center gap-2 text-xs text-zinc-400">
           <span className="font-mono text-[11px] text-zinc-500">
             {filteredItems.length} events · seq #{lastSeq}
           </span>
+          {events.length > 0 && (
+            <div className="inline-flex items-center rounded-md border border-zinc-800 bg-zinc-950/70 text-[10px]">
+              <button
+                type="button"
+                onClick={handleExportMarkdown}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-amber-300"
+                title="Download Markdown transcript"
+              >
+                <Download className="h-3 w-3" />
+                MD
+              </button>
+              <button
+                type="button"
+                onClick={handleExportJson}
+                className="border-l border-zinc-800 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-amber-300"
+                title="Download raw JSON event log"
+              >
+                JSON
+              </button>
+            </div>
+          )}
           <StreamPill status={streamStatus} />
         </div>
       </div>
@@ -341,7 +481,33 @@ export function JobEventStream({
               </p>
             </div>
           ) : (
-            filteredItems.map((item) =>
+            <>
+              {hiddenCount > 0 && (
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-2 font-sans text-xs text-zinc-400">
+                  <span>
+                    Showing latest <strong className="text-zinc-200">{visibleItems.length}</strong>{" "}
+                    of <strong className="text-zinc-200">{filteredItems.length}</strong> timeline
+                    items ({hiddenCount} earlier hidden for performance)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit((v) => v + DEFAULT_WINDOW_SIZE)}
+                      className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                    >
+                      Load {Math.min(DEFAULT_WINDOW_SIZE, hiddenCount)} earlier
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(filteredItems.length)}
+                      className="rounded border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    >
+                      Show all
+                    </button>
+                  </div>
+                </div>
+              )}
+              {visibleItems.map((item) =>
               item.type === "streamed_message" ? (
                 <StreamedMessageCard
                   key={item.key}
@@ -360,7 +526,8 @@ export function JobEventStream({
                   onResolveApproval={onResolveApproval}
                 />
               )
-            )
+            )}
+            </>
           )}
         </div>
 

@@ -1,0 +1,1565 @@
+use crate::redact::SecretRedactor;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig};
+use burl_agent::resolve_binary;
+use burl_core::{AgentKind, BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_store::JobStore;
+use chrono::{DateTime, Utc};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tracing::warn;
+use uuid::Uuid;
+
+const NS_GIT_CREDENTIALS: &str = "git_credentials";
+const NS_MODEL_PROVIDERS: &str = "model_providers";
+const NS_RUNTIME_CONFIGS: &str = "runtime_configs";
+
+/// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
+pub struct SecretBox {
+    key: LessSafeKey,
+    rng: SystemRandom,
+    source_label: &'static str,
+}
+
+impl SecretBox {
+    pub fn from_env_or_data_dir(explicit_key: Option<&str>, data_dir: &Path) -> Result<Self> {
+        let (key_bytes, source_label) = if let Some(raw) =
+            explicit_key.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let d = digest(&SHA256, raw.as_bytes());
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(d.as_ref());
+            (arr, "env")
+        } else {
+            let key_path = data_dir.join(".burl-master.key");
+            let raw = if key_path.exists() {
+                std::fs::read_to_string(&key_path)
+                    .map_err(|e| BurlError::Store(format!("failed to read master key: {e}")))?
+            } else {
+                std::fs::create_dir_all(data_dir)?;
+                let rng = SystemRandom::new();
+                let mut bytes = [0u8; 32];
+                rng.fill(&mut bytes).map_err(|_| {
+                    BurlError::Store("failed to generate encryption master key".to_string())
+                })?;
+                let encoded = BASE64.encode(bytes);
+                write_restricted_file(&key_path, encoded.as_bytes(), 0o600)?;
+                encoded
+            };
+            let d = digest(&SHA256, raw.trim().as_bytes());
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(d.as_ref());
+            (arr, "data-dir-keyfile")
+        };
+
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| BurlError::Store("failed to initialize AES-256-GCM key".to_string()))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+            rng: SystemRandom::new(),
+            source_label,
+        })
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        self.source_label
+    }
+
+    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| BurlError::Store("RNG failure generating nonce".to_string()))?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut in_out = plaintext.as_bytes().to_vec();
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .map_err(|_| BurlError::Store("failed to encrypt secret".to_string()))?;
+
+        let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&in_out);
+        Ok(format!("v1:{}", BASE64.encode(combined)))
+    }
+
+    pub fn decrypt(&self, encoded: &str) -> Result<String> {
+        let rest = encoded.strip_prefix("v1:").ok_or_else(|| {
+            BurlError::Store("unsupported encrypted secret format".to_string())
+        })?;
+        let mut raw = BASE64
+            .decode(rest)
+            .map_err(|e| BurlError::Store(format!("corrupt base64 secret: {e}")))?;
+        if raw.len() <= NONCE_LEN {
+            return Err(BurlError::Store(
+                "encrypted secret payload too short".to_string(),
+            ));
+        }
+        let nonce_bytes: [u8; NONCE_LEN] = raw[..NONCE_LEN]
+            .try_into()
+            .map_err(|_| BurlError::Store("invalid nonce length".to_string()))?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let plaintext = self
+            .key
+            .open_in_place(nonce, Aad::empty(), &mut raw[NONCE_LEN..])
+            .map_err(|_| {
+                BurlError::Store(
+                    "failed to decrypt stored secret (check BURL_ENCRYPTION_KEY)".to_string(),
+                )
+            })?;
+        String::from_utf8(plaintext.to_vec())
+            .map_err(|e| BurlError::Store(format!("decrypted secret is not valid UTF-8: {e}")))
+    }
+}
+
+fn write_restricted_file(path: &Path, content: &[u8], _mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(_mode)
+            .open(path)?;
+        file.write_all(content)?;
+        file.flush()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Git Credentials (HTTPS PATs & SSH Keys)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitCredentialKind {
+    HttpsToken,
+    SshKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitCredentialStored {
+    id: String,
+    name: String,
+    host: String,
+    kind: GitCredentialKind,
+    username: Option<String>,
+    secret_enc: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCredentialPublic {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub kind: GitCredentialKind,
+    pub username: Option<String>,
+    pub has_secret: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertGitCredentialRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub host: String,
+    pub kind: GitCredentialKind,
+    pub username: Option<String>,
+    pub secret: Option<String>,
+}
+
+/// RAII temporary credential files (`GIT_ASKPASS` script or `0600` SSH key) automatically cleaned up on drop.
+pub struct GitAuthEnv {
+    envs: Vec<(String, String)>,
+    temp_files: Vec<PathBuf>,
+}
+
+impl GitAuthEnv {
+    pub fn apply_to(&self, cmd: &mut Command) {
+        for (k, v) in &self.envs {
+            cmd.env(k, v);
+        }
+    }
+}
+
+impl Drop for GitAuthEnv {
+    fn drop(&mut self) {
+        for p in &self.temp_files {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn extract_git_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+    {
+        let authority = rest.split('/').next()?;
+        let host_port = authority.rsplit('@').next()?;
+        let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+            bracketed.split(']').next()?
+        } else {
+            host_port.split(':').next()?
+        };
+        let clean = host.trim().to_ascii_lowercase();
+        return (!clean.is_empty()).then_some(clean);
+    }
+
+    // SCP-like SSH syntax: `git@github.com:org/repo.git`
+    if let Some((_, after_at)) = trimmed.split_once('@') {
+        if let Some((host, _)) = after_at.split_once(':') {
+            let clean = host.trim().to_ascii_lowercase();
+            return (!clean.is_empty()).then_some(clean);
+        }
+    }
+    None
+}
+
+fn is_ssh_git_url(url: &str) -> bool {
+    let t = url.trim();
+    t.starts_with("ssh://") || (t.contains('@') && t.contains(':') && !t.starts_with("http"))
+}
+
+fn posix_shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+// ---------------------------------------------------------------------------
+// Model Providers & Live Discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelProviderKind {
+    Ollama,
+    LmStudio,
+    Vllm,
+    OpenaiCompatible,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelProviderStored {
+    id: String,
+    name: String,
+    kind: ModelProviderKind,
+    base_url: String,
+    api_key_enc: Option<String>,
+    default_model: Option<String>,
+    is_default: bool,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProviderPublic {
+    pub id: String,
+    pub name: String,
+    pub kind: ModelProviderKind,
+    pub base_url: String,
+    pub default_model: Option<String>,
+    pub has_api_key: bool,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertModelProviderRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: ModelProviderKind,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub provider_kind: ModelProviderKind,
+    pub qualified_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// External CLI Runtime Configs & Guided OpenCode / Pi Config Files
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuntimeConfigStored {
+    kind: AgentKind,
+    binary_path: Option<String>,
+    default_model: Option<String>,
+    #[serde(default)]
+    extra_args: Vec<String>,
+    #[serde(default)]
+    env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    secret_env_enc: BTreeMap<String, String>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigPublic {
+    pub kind: AgentKind,
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub extra_args: Vec<String>,
+    pub env_vars: BTreeMap<String, String>,
+    pub secret_env_keys: Vec<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertRuntimeConfigRequest {
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secret_env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove_secret_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedRuntimeConfig {
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub extra_args: Vec<String>,
+    pub env_vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeTestResult {
+    pub ok: bool,
+    pub kind: AgentKind,
+    pub binary: Option<String>,
+    pub version_output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CliConfigFileResponse {
+    pub tool: String,
+    pub path: String,
+    pub exists: bool,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WriteCliConfigRequest {
+    pub content: String,
+}
+
+// ---------------------------------------------------------------------------
+// SettingsService
+// ---------------------------------------------------------------------------
+
+pub struct SettingsService {
+    store: JobStore,
+    secret_box: SecretBox,
+    redactor: Arc<SecretRedactor>,
+    http: reqwest::Client,
+}
+
+impl SettingsService {
+    pub async fn new(
+        store: JobStore,
+        secret_box: SecretBox,
+        redactor: Arc<SecretRedactor>,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| BurlError::Store(format!("settings http client failed: {e}")))?;
+
+        let svc = Self {
+            store,
+            secret_box,
+            redactor,
+            http,
+        };
+        svc.register_all_secrets_into_redactor().await;
+        Ok(svc)
+    }
+
+    pub fn encryption_source(&self) -> &'static str {
+        self.secret_box.source_label()
+    }
+
+    /// Loads all stored secrets on startup and registers them into `SecretRedactor`
+    /// so they can never leak into logs, timelines, checkpoints, or webhooks.
+    async fn register_all_secrets_into_redactor(&self) {
+        if let Ok(rows) = self.store.list_settings(NS_GIT_CREDENTIALS).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&json_str) {
+                    if let Ok(plain) = self.secret_box.decrypt(&rec.secret_enc) {
+                        self.redactor.register_secret(&plain);
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_MODEL_PROVIDERS).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<ModelProviderStored>(&json_str) {
+                    if let Some(enc) = rec.api_key_enc.as_deref() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_RUNTIME_CONFIGS).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<RuntimeConfigStored>(&json_str) {
+                    for enc in rec.secret_env_enc.values() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Git Credentials ----
+
+    pub async fn list_git_credentials(&self) -> Result<Vec<GitCredentialPublic>> {
+        let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
+        let mut out = Vec::new();
+        for (_, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&raw) {
+                out.push(GitCredentialPublic {
+                    id: rec.id,
+                    name: rec.name,
+                    host: rec.host,
+                    kind: rec.kind,
+                    username: rec.username,
+                    has_secret: !rec.secret_enc.is_empty(),
+                    created_at: rec.created_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    pub async fn upsert_git_credential(
+        &self,
+        req: UpsertGitCredentialRequest,
+    ) -> Result<GitCredentialPublic> {
+        let name = req.name.trim().to_string();
+        let host = req.host.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "credential name cannot be empty".to_string(),
+            ));
+        }
+        if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
+            return Err(BurlError::InvalidRequest(
+                "credential host must be a hostname (e.g. github.com) or '*'".to_string(),
+            ));
+        }
+
+        let id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let existing = match self.store.get_setting(NS_GIT_CREDENTIALS, &id).await? {
+            Some(raw) => serde_json::from_str::<GitCredentialStored>(&raw).ok(),
+            None => None,
+        };
+
+        let secret_enc = match req
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(plain) => {
+                self.redactor.register_secret(plain);
+                self.secret_box.encrypt(plain)?
+            }
+            None => existing
+                .as_ref()
+                .map(|e| e.secret_enc.clone())
+                .ok_or_else(|| {
+                    BurlError::InvalidRequest("secret token or SSH key is required".to_string())
+                })?,
+        };
+
+        let rec = GitCredentialStored {
+            id: id.clone(),
+            name,
+            host,
+            kind: req.kind,
+            username: req
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            secret_enc,
+            created_at: existing.map(|e| e.created_at).unwrap_or_else(Utc::now),
+        };
+
+        let json_str = serde_json::to_string(&rec)
+            .map_err(|e| BurlError::Store(format!("serialize git credential failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_GIT_CREDENTIALS, &id, &json_str)
+            .await?;
+
+        Ok(GitCredentialPublic {
+            id: rec.id,
+            name: rec.name,
+            host: rec.host,
+            kind: rec.kind,
+            username: rec.username,
+            has_secret: true,
+            created_at: rec.created_at,
+        })
+    }
+
+    pub async fn delete_git_credential(&self, id: &str) -> Result<bool> {
+        self.store.delete_setting(NS_GIT_CREDENTIALS, id).await
+    }
+
+    /// Resolves a matching Git credential for `remote_url` (or explicit `credential_id`)
+    /// and prepares ephemeral `GIT_ASKPASS` or `GIT_SSH_COMMAND` environment variables.
+    pub async fn resolve_git_auth(
+        &self,
+        remote_url: Option<&str>,
+        credential_id: Option<&str>,
+    ) -> Result<Option<GitAuthEnv>> {
+        let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
+        let creds: Vec<GitCredentialStored> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+        if creds.is_empty() {
+            return Ok(None);
+        }
+
+        let selected = if let Some(cid) = credential_id.map(str::trim).filter(|s| !s.is_empty()) {
+            creds.into_iter().find(|c| c.id == cid)
+        } else if let Some(url) = remote_url {
+            let host = extract_git_host(url);
+            let want_kind = if is_ssh_git_url(url) {
+                GitCredentialKind::SshKey
+            } else {
+                GitCredentialKind::HttpsToken
+            };
+            // Prefer exact host match + matching kind, then wildcard `*` + matching kind
+            creds
+                .iter()
+                .find(|c| c.kind == want_kind && host.as_deref().is_some_and(|h| c.host == h))
+                .or_else(|| creds.iter().find(|c| c.kind == want_kind && c.host == "*"))
+                .cloned()
+        } else {
+            None
+        };
+
+        let Some(cred) = selected else {
+            return Ok(None);
+        };
+
+        let secret = self.secret_box.decrypt(&cred.secret_enc)?;
+        self.redactor.register_secret(&secret);
+        let nonce = Uuid::new_v4();
+
+        match cred.kind {
+            GitCredentialKind::HttpsToken => {
+                let username = cred
+                    .username
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("x-access-token");
+                let askpass_path = std::env::temp_dir().join(format!("burl-askpass-{nonce}.sh"));
+                let script = format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  *[Uu]sername*) printf '%s\\n' {} ;;\n  *) printf '%s\\n' {} ;;\nesac\n",
+                    posix_shell_quote(username),
+                    posix_shell_quote(&secret),
+                );
+                write_restricted_file(&askpass_path, script.as_bytes(), 0o700)?;
+                Ok(Some(GitAuthEnv {
+                    envs: vec![
+                        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+                        (
+                            "GIT_ASKPASS".to_string(),
+                            askpass_path.display().to_string(),
+                        ),
+                    ],
+                    temp_files: vec![askpass_path],
+                }))
+            }
+            GitCredentialKind::SshKey => {
+                let key_path = std::env::temp_dir().join(format!("burl-sshkey-{nonce}"));
+                let mut key_body = secret;
+                if !key_body.ends_with('\n') {
+                    key_body.push('\n');
+                }
+                write_restricted_file(&key_path, key_body.as_bytes(), 0o600)?;
+                let ssh_cmd = format!(
+                    "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                    posix_shell_quote(&key_path.display().to_string())
+                );
+                Ok(Some(GitAuthEnv {
+                    envs: vec![
+                        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+                        ("GIT_SSH_COMMAND".to_string(), ssh_cmd),
+                    ],
+                    temp_files: vec![key_path],
+                }))
+            }
+        }
+    }
+
+    // ---- Model Providers ----
+
+    pub async fn list_providers(&self) -> Result<Vec<ModelProviderPublic>> {
+        let rows = self.store.list_settings(NS_MODEL_PROVIDERS).await?;
+        let mut out = Vec::new();
+        for (_, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<ModelProviderStored>(&raw) {
+                out.push(ModelProviderPublic {
+                    id: rec.id,
+                    name: rec.name,
+                    kind: rec.kind,
+                    base_url: rec.base_url,
+                    default_model: rec.default_model,
+                    has_api_key: rec.api_key_enc.is_some(),
+                    is_default: rec.is_default,
+                    created_at: rec.created_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    pub async fn upsert_provider(
+        &self,
+        req: UpsertModelProviderRequest,
+    ) -> Result<ModelProviderPublic> {
+        let name = req.name.trim().to_string();
+        let base_url = req.base_url.trim().trim_end_matches('/').to_string();
+        if name.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "provider name cannot be empty".to_string(),
+            ));
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(BurlError::InvalidRequest(
+                "provider base_url must start with http:// or https://".to_string(),
+            ));
+        }
+
+        let id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let existing = match self.store.get_setting(NS_MODEL_PROVIDERS, &id).await? {
+            Some(raw) => serde_json::from_str::<ModelProviderStored>(&raw).ok(),
+            None => None,
+        };
+
+        let api_key_enc = match req.api_key.as_deref().map(str::trim) {
+            Some("") => existing.as_ref().and_then(|e| e.api_key_enc.clone()),
+            Some(plain) => {
+                self.redactor.register_secret(plain);
+                Some(self.secret_box.encrypt(plain)?)
+            }
+            None => existing.as_ref().and_then(|e| e.api_key_enc.clone()),
+        };
+
+        // If marked as default, unset previous defaults cleanly
+        if req.is_default {
+            for (other_id, raw) in self.store.list_settings(NS_MODEL_PROVIDERS).await? {
+                if other_id == id {
+                    continue;
+                }
+                if let Ok(mut other) = serde_json::from_str::<ModelProviderStored>(&raw) {
+                    if other.is_default {
+                        other.is_default = false;
+                        if let Ok(encoded) = serde_json::to_string(&other) {
+                            let _ = self
+                                .store
+                                .upsert_setting(NS_MODEL_PROVIDERS, &other_id, &encoded)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let rec = ModelProviderStored {
+            id: id.clone(),
+            name,
+            kind: req.kind,
+            base_url,
+            api_key_enc,
+            default_model: req
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            is_default: req.is_default,
+            created_at: existing.map(|e| e.created_at).unwrap_or_else(Utc::now),
+        };
+
+        let json_str = serde_json::to_string(&rec)
+            .map_err(|e| BurlError::Store(format!("serialize provider failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_MODEL_PROVIDERS, &id, &json_str)
+            .await?;
+
+        Ok(ModelProviderPublic {
+            id: rec.id,
+            name: rec.name,
+            kind: rec.kind,
+            base_url: rec.base_url,
+            default_model: rec.default_model,
+            has_api_key: rec.api_key_enc.is_some(),
+            is_default: rec.is_default,
+            created_at: rec.created_at,
+        })
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> Result<bool> {
+        self.store.delete_setting(NS_MODEL_PROVIDERS, id).await
+    }
+
+    async fn fetch_provider_models(
+        &self,
+        rec: &ModelProviderStored,
+    ) -> std::result::Result<Vec<String>, String> {
+        let api_key = match rec.api_key_enc.as_deref() {
+            Some(enc) => self.secret_box.decrypt(enc).ok(),
+            None => None,
+        };
+
+        if rec.kind == ModelProviderKind::Ollama {
+            let root = rec
+                .base_url
+                .trim_end_matches('/')
+                .strip_suffix("/v1")
+                .unwrap_or(rec.base_url.trim_end_matches('/'));
+            let tags_url = format!("{root}/api/tags");
+            if let Ok(resp) = self.http.get(&tags_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                            let models: Vec<String> = arr
+                                .iter()
+                                .filter_map(|m| {
+                                    m.get("name")
+                                        .or_else(|| m.get("model"))
+                                        .and_then(|v| v.as_str())
+                                        .map(ToString::to_string)
+                                })
+                                .collect();
+                            return Ok(models);
+                        }
+                    }
+                }
+            }
+        }
+
+        let models_url = if rec.kind == ModelProviderKind::Anthropic {
+            format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
+        } else if rec.base_url.trim_end_matches('/').ends_with("/v1") {
+            format!("{}/models", rec.base_url.trim_end_matches('/'))
+        } else {
+            format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
+        };
+
+        let mut req = self.http.get(&models_url);
+        if rec.kind == ModelProviderKind::Anthropic {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(k) = api_key.as_deref() {
+                req = req.header("x-api-key", k);
+            }
+        } else if let Some(k) = api_key.as_deref() {
+            req = req.bearer_auth(k);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("connection failed ({models_url}): {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "HTTP {} from {}: {}",
+                status.as_u16(),
+                models_url,
+                txt.chars().take(180).collect::<String>()
+            ));
+        }
+
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid JSON from {models_url}: {e}"))?;
+        let mut models: Vec<String> = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        models.dedup();
+        Ok(models)
+    }
+
+    pub async fn test_provider(&self, id: &str) -> Result<ProviderTestResult> {
+        let Some(raw) = self.store.get_setting(NS_MODEL_PROVIDERS, id).await? else {
+            return Err(BurlError::InvalidRequest(format!(
+                "provider '{id}' not found"
+            )));
+        };
+        let rec: ModelProviderStored = serde_json::from_str(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt provider record: {e}")))?;
+
+        let started = Instant::now();
+        match self.fetch_provider_models(&rec).await {
+            Ok(models) => Ok(ProviderTestResult {
+                ok: true,
+                latency_ms: started.elapsed().as_millis() as u64,
+                models,
+                error: None,
+            }),
+            Err(err) => Ok(ProviderTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                models: Vec::new(),
+                error: Some(err),
+            }),
+        }
+    }
+
+    pub async fn discover_models(&self) -> Result<Vec<DiscoveredModel>> {
+        let rows = self.store.list_settings(NS_MODEL_PROVIDERS).await?;
+        let mut out = Vec::new();
+
+        for (_, raw) in rows {
+            let Ok(rec) = serde_json::from_str::<ModelProviderStored>(&raw) else {
+                continue;
+            };
+            let prefix = match rec.kind {
+                ModelProviderKind::Ollama => "ollama",
+                ModelProviderKind::Anthropic => "anthropic",
+                _ => rec.id.as_str(),
+            };
+
+            match self.fetch_provider_models(&rec).await {
+                Ok(models) if !models.is_empty() => {
+                    for m in models.into_iter().take(60) {
+                        out.push(DiscoveredModel {
+                            qualified_id: format!("{prefix}/{m}"),
+                            id: m,
+                            provider_id: rec.id.clone(),
+                            provider_name: rec.name.clone(),
+                            provider_kind: rec.kind,
+                        });
+                    }
+                }
+                _ => {
+                    if let Some(def) = rec.default_model.clone() {
+                        out.push(DiscoveredModel {
+                            qualified_id: format!("{prefix}/{def}"),
+                            id: def,
+                            provider_id: rec.id.clone(),
+                            provider_name: rec.name.clone(),
+                            provider_kind: rec.kind,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves the `NativeProviderConfig` for the Native Rust Agent by checking
+    /// UI-configured providers first, then falling back to server environment variables.
+    pub async fn resolve_native_provider(
+        &self,
+        requested_model: Option<&str>,
+    ) -> Option<NativeProviderConfig> {
+        let req = requested_model.map(str::trim).filter(|s| !s.is_empty());
+        let rows = self
+            .store
+            .list_settings(NS_MODEL_PROVIDERS)
+            .await
+            .unwrap_or_default();
+        let providers: Vec<ModelProviderStored> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+
+        let to_native = |rec: &ModelProviderStored, model_override: Option<&str>| {
+            let api_key = rec
+                .api_key_enc
+                .as_deref()
+                .and_then(|enc| self.secret_box.decrypt(enc).ok())
+                .unwrap_or_else(|| {
+                    if rec.kind == ModelProviderKind::Ollama {
+                        "ollama".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            let (provider, base_url) = match rec.kind {
+                ModelProviderKind::Anthropic => (LlmProvider::Anthropic, rec.base_url.clone()),
+                _ => {
+                    let clean = rec.base_url.trim_end_matches('/');
+                    let normalized = if clean.ends_with("/v1") {
+                        clean.to_string()
+                    } else {
+                        format!("{clean}/v1")
+                    };
+                    (LlmProvider::OpenAiCompatible, normalized)
+                }
+            };
+            let model = model_override
+                .map(ToString::to_string)
+                .or_else(|| rec.default_model.clone())
+                .unwrap_or_else(|| match rec.kind {
+                    ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
+                    ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
+                    _ => "gpt-4o-mini".to_string(),
+                });
+            NativeProviderConfig {
+                provider,
+                base_url,
+                api_key,
+                model,
+            }
+        };
+
+        if let Some(m) = req {
+            // 1. Match explicit `<provider_id>/<model>`
+            if let Some((prefix, rest)) = m.split_once('/') {
+                if let Some(rec) = providers.iter().find(|p| p.id == prefix) {
+                    return Some(to_native(rec, Some(rest)));
+                }
+                if prefix == "ollama" {
+                    if let Some(rec) = providers
+                        .iter()
+                        .find(|p| p.kind == ModelProviderKind::Ollama)
+                    {
+                        return Some(to_native(rec, Some(rest)));
+                    }
+                }
+                if prefix == "anthropic" {
+                    if let Some(rec) = providers
+                        .iter()
+                        .find(|p| p.kind == ModelProviderKind::Anthropic)
+                    {
+                        return Some(to_native(rec, Some(rest)));
+                    }
+                }
+                if prefix == "openai" {
+                    if let Some(rec) = providers.iter().find(|p| {
+                        matches!(
+                            p.kind,
+                            ModelProviderKind::OpenaiCompatible
+                                | ModelProviderKind::LmStudio
+                                | ModelProviderKind::Vllm
+                        )
+                    }) {
+                        return Some(to_native(rec, Some(rest)));
+                    }
+                }
+            }
+        }
+
+        // 2. Use configured default provider (or first configured provider)
+        if let Some(rec) = providers
+            .iter()
+            .find(|p| p.is_default)
+            .or_else(|| providers.first())
+        {
+            return Some(to_native(rec, req));
+        }
+
+        // 3. Fall back to process environment variables
+        detect_native_provider(req)
+    }
+
+
+    // ---- External CLI Runtime Configs ----
+
+    pub async fn list_runtime_configs(&self) -> Result<Vec<RuntimeConfigPublic>> {
+        let rows = self.store.list_settings(NS_RUNTIME_CONFIGS).await?;
+        let mut by_kind: BTreeMap<String, RuntimeConfigStored> = BTreeMap::new();
+        for (k, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<RuntimeConfigStored>(&raw) {
+                by_kind.insert(k, rec);
+            }
+        }
+
+        let mut out = Vec::new();
+        for kind in [
+            AgentKind::ClaudeCode,
+            AgentKind::OpenCode,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+            AgentKind::Acp,
+        ] {
+            if let Some(rec) = by_kind.remove(kind.as_str()) {
+                out.push(RuntimeConfigPublic {
+                    kind,
+                    binary_path: rec.binary_path,
+                    default_model: rec.default_model,
+                    extra_args: rec.extra_args,
+                    env_vars: rec.env_vars,
+                    secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
+                    updated_at: Some(rec.updated_at),
+                });
+            } else {
+                out.push(RuntimeConfigPublic {
+                    kind,
+                    binary_path: None,
+                    default_model: None,
+                    extra_args: Vec::new(),
+                    env_vars: BTreeMap::new(),
+                    secret_env_keys: Vec::new(),
+                    updated_at: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_runtime_config(
+        &self,
+        kind: AgentKind,
+        req: UpsertRuntimeConfigRequest,
+    ) -> Result<RuntimeConfigPublic> {
+        let key = kind.as_str();
+        let existing = match self.store.get_setting(NS_RUNTIME_CONFIGS, key).await? {
+            Some(raw) => serde_json::from_str::<RuntimeConfigStored>(&raw).ok(),
+            None => None,
+        };
+
+        let mut secret_env_enc = existing.map(|e| e.secret_env_enc).unwrap_or_default();
+
+        for rm in &req.remove_secret_keys {
+            secret_env_enc.remove(rm.trim());
+        }
+
+        for (env_k, env_v) in req.secret_env_vars {
+            let clean_k = env_k.trim().to_string();
+            let clean_v = env_v.trim().to_string();
+            if clean_k.is_empty() || clean_v.is_empty() {
+                continue;
+            }
+            if CONTROL_PLANE_SECRET_ENVS.contains(&clean_k.as_str()) {
+                return Err(BurlError::InvalidRequest(format!(
+                    "cannot override control-plane secret '{clean_k}'"
+                )));
+            }
+            self.redactor.register_secret(&clean_v);
+            secret_env_enc.insert(clean_k, self.secret_box.encrypt(&clean_v)?);
+        }
+
+        let mut clean_env = BTreeMap::new();
+        for (k, v) in req.env_vars {
+            let ck = k.trim().to_string();
+            if ck.is_empty() || CONTROL_PLANE_SECRET_ENVS.contains(&ck.as_str()) {
+                continue;
+            }
+            clean_env.insert(ck, v);
+        }
+
+        let rec = RuntimeConfigStored {
+            kind,
+            binary_path: req
+                .binary_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            default_model: req
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            extra_args: req
+                .extra_args
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            env_vars: clean_env,
+            secret_env_enc,
+            updated_at: Utc::now(),
+        };
+
+        let json_str = serde_json::to_string(&rec)
+            .map_err(|e| BurlError::Store(format!("serialize runtime config failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_RUNTIME_CONFIGS, key, &json_str)
+            .await?;
+
+        Ok(RuntimeConfigPublic {
+            kind,
+            binary_path: rec.binary_path,
+            default_model: rec.default_model,
+            extra_args: rec.extra_args,
+            env_vars: rec.env_vars,
+            secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
+            updated_at: Some(rec.updated_at),
+        })
+    }
+
+    pub async fn resolve_runtime_config(&self, kind: AgentKind) -> Option<ResolvedRuntimeConfig> {
+        let raw = self
+            .store
+            .get_setting(NS_RUNTIME_CONFIGS, kind.as_str())
+            .await
+            .ok()??;
+        let rec: RuntimeConfigStored = serde_json::from_str(&raw).ok()?;
+        let mut env_vars = rec.env_vars;
+        for (k, enc) in rec.secret_env_enc {
+            match self.secret_box.decrypt(&enc) {
+                Ok(plain) => {
+                    self.redactor.register_secret(&plain);
+                    env_vars.insert(k, plain);
+                }
+                Err(e) => {
+                    warn!(runtime = %kind, env_key = %k, error = %e, "failed to decrypt runtime secret");
+                }
+            }
+        }
+        Some(ResolvedRuntimeConfig {
+            binary_path: rec.binary_path,
+            default_model: rec.default_model,
+            extra_args: rec.extra_args,
+            env_vars,
+        })
+    }
+
+    pub async fn test_runtime(&self, kind: AgentKind) -> Result<RuntimeTestResult> {
+        let cfg = self.resolve_runtime_config(kind).await;
+        let binary_override = cfg.as_ref().and_then(|c| c.binary_path.as_deref());
+        let resolved: Option<(String, String)> = if kind == AgentKind::Acp {
+            burl_agent::acp::resolve_acp_command(binary_override).map(|(prog, args)| {
+                let display = if args.is_empty() {
+                    prog.clone()
+                } else {
+                    format!("{prog} {}", args.join(" "))
+                };
+                (prog, display)
+            })
+        } else {
+            resolve_binary(kind, binary_override).map(|pb| {
+                let s = pb.display().to_string();
+                (s.clone(), s)
+            })
+        };
+        let Some((program, bin)) = resolved else {
+            return Ok(RuntimeTestResult {
+                ok: false,
+                kind,
+                binary: None,
+                version_output: None,
+                error: Some(format!("executable for '{kind}' not found on PATH")),
+            });
+        };
+        let mut cmd = Command::new(&program);
+        for k in CONTROL_PLANE_SECRET_ENVS {
+            cmd.env_remove(k);
+        }
+        if let Some(c) = &cfg {
+            for (k, v) in &c.env_vars {
+                cmd.env(k, v);
+            }
+        }
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .trim()
+                .to_string();
+                Ok(RuntimeTestResult {
+                    ok: out.status.success(),
+                    kind,
+                    binary: Some(bin),
+                    version_output: (!text.is_empty()).then_some(self.redactor.redact_str(&text)),
+                    error: if out.status.success() {
+                        None
+                    } else {
+                        Some(format!("exited with {}", out.status))
+                    },
+                })
+            }
+            Ok(Err(e)) => Ok(RuntimeTestResult {
+                ok: false,
+                kind,
+                binary: Some(bin),
+                version_output: None,
+                error: Some(format!("failed to execute: {e}")),
+            }),
+            Err(_) => Ok(RuntimeTestResult {
+                ok: false,
+                kind,
+                binary: Some(bin),
+                version_output: None,
+                error: Some("version check timed out after 5s".to_string()),
+            }),
+        }
+    }
+
+    // ---- Guided OpenCode / Pi Config File Editor ----
+
+    fn cli_config_path(tool: &str) -> Result<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| BurlError::InvalidState("HOME directory not set".to_string()))?;
+        match tool.trim().to_ascii_lowercase().as_str() {
+            "opencode" => Ok(home.join(".config").join("opencode").join("opencode.json")),
+            "pi" => Ok(home.join(".pi").join("agent").join("models.json")),
+            other => Err(BurlError::InvalidRequest(format!(
+                "unsupported CLI config tool '{other}' (expected 'opencode' or 'pi')"
+            ))),
+        }
+    }
+
+    pub fn read_cli_config(&self, tool: &str) -> Result<CliConfigFileResponse> {
+        let path = Self::cli_config_path(tool)?;
+        let exists = path.exists();
+        let content = if exists {
+            std::fs::read_to_string(&path)?
+        } else if tool.eq_ignore_ascii_case("opencode") {
+            serde_json::to_string_pretty(&json!({
+                "$schema": "https://opencode.ai/config.json",
+                "provider": {}
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        } else {
+            serde_json::to_string_pretty(&json!({ "providers": {} }))
+                .unwrap_or_else(|_| "{}".to_string())
+        };
+        Ok(CliConfigFileResponse {
+            tool: tool.to_ascii_lowercase(),
+            path: path.display().to_string(),
+            exists,
+            content,
+        })
+    }
+
+    pub fn write_cli_config(&self, tool: &str, content: &str) -> Result<CliConfigFileResponse> {
+        let parsed: Value = serde_json::from_str(content)
+            .map_err(|e| BurlError::InvalidRequest(format!("invalid JSON configuration: {e}")))?;
+        let pretty = serde_json::to_string_pretty(&parsed)
+            .map_err(|e| BurlError::Store(format!("format JSON failed: {e}")))?;
+        let path = Self::cli_config_path(tool)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_restricted_file(&path, format!("{pretty}\n").as_bytes(), 0o600)?;
+        Ok(CliConfigFileResponse {
+            tool: tool.to_ascii_lowercase(),
+            path: path.display().to_string(),
+            exists: true,
+            content: pretty,
+        })
+    }
+
+    /// Generates a merged OpenCode or Pi JSON configuration populated with Burl's
+    /// configured local/cloud providers (without overwriting unrelated keys).
+    pub async fn sync_cli_config_from_providers(
+        &self,
+        tool: &str,
+    ) -> Result<CliConfigFileResponse> {
+        let current = self.read_cli_config(tool)?;
+        let mut root: Value = serde_json::from_str(&current.content).unwrap_or_else(|_| json!({}));
+        let rows = self.store.list_settings(NS_MODEL_PROVIDERS).await?;
+        let providers: Vec<ModelProviderStored> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str(&raw).ok())
+            .collect();
+
+        if tool.eq_ignore_ascii_case("opencode") {
+            let map = root.as_object_mut().ok_or_else(|| {
+                BurlError::InvalidRequest("config root must be a JSON object".to_string())
+            })?;
+            let prov_obj = map
+                .entry("provider")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    BurlError::InvalidRequest("'provider' field must be an object".to_string())
+                })?;
+
+            for p in providers {
+                let slug = slugify_id(&p.name);
+                let mut opts = json!({ "baseURL": ensure_v1_url(&p.base_url, p.kind) });
+                if let Some(enc) = p.api_key_enc.as_deref() {
+                    if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        opts["apiKey"] = json!(plain);
+                    }
+                }
+                let mut models = serde_json::Map::new();
+                if let Some(dm) = p.default_model.as_deref() {
+                    models.insert(dm.to_string(), json!({ "name": dm }));
+                }
+                prov_obj.insert(
+                    slug,
+                    json!({
+                        "npm": if p.kind == ModelProviderKind::Anthropic { "@ai-sdk/anthropic" } else { "@ai-sdk/openai-compatible" },
+                        "name": p.name,
+                        "options": opts,
+                        "models": models,
+                    }),
+                );
+            }
+        } else if tool.eq_ignore_ascii_case("pi") {
+            let map = root.as_object_mut().ok_or_else(|| {
+                BurlError::InvalidRequest("config root must be a JSON object".to_string())
+            })?;
+            let prov_obj = map
+                .entry("providers")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    BurlError::InvalidRequest("'providers' field must be an object".to_string())
+                })?;
+
+            for p in providers {
+                let slug = slugify_id(&p.name);
+                let api_key = p
+                    .api_key_enc
+                    .as_deref()
+                    .and_then(|enc| self.secret_box.decrypt(enc).ok())
+                    .unwrap_or_else(|| "local".to_string());
+                let models = match p.default_model.as_deref() {
+                    Some(dm) => json!([{ "id": dm }]),
+                    None => json!([]),
+                };
+                prov_obj.insert(
+                    slug,
+                    json!({
+                        "baseUrl": ensure_v1_url(&p.base_url, p.kind),
+                        "api": if p.kind == ModelProviderKind::Anthropic { "anthropic-messages" } else { "openai-completions" },
+                        "apiKey": api_key,
+                        "models": models,
+                    }),
+                );
+            }
+        } else {
+            return Err(BurlError::InvalidRequest(format!(
+                "unsupported CLI config tool '{tool}'"
+            )));
+        }
+
+        let pretty = serde_json::to_string_pretty(&root)
+            .map_err(|e| BurlError::Store(format!("format JSON failed: {e}")))?;
+        self.write_cli_config(tool, &pretty)
+    }
+}
+
+fn ensure_v1_url(base_url: &str, kind: ModelProviderKind) -> String {
+    let clean = base_url.trim_end_matches('/');
+    if kind == ModelProviderKind::Anthropic || clean.ends_with("/v1") {
+        clean.to_string()
+    } else {
+        format!("{clean}/v1")
+    }
+}
+
+fn slugify_id(name: &str) -> String {
+    let s: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_box_encrypts_decrypts_and_detects_tampering() {
+        let dir = std::env::temp_dir().join(format!("burl-secbox-{}", Uuid::new_v4()));
+        let sb = SecretBox::from_env_or_data_dir(Some("unit-test-master-secret"), &dir).unwrap();
+        let enc = sb.encrypt("ghp_super_secret_token_1234567890").unwrap();
+        assert!(enc.starts_with("v1:"));
+        assert!(!enc.contains("ghp_super_secret"));
+        let dec = sb.decrypt(&enc).unwrap();
+        assert_eq!(dec, "ghp_super_secret_token_1234567890");
+
+        // Tampering with ciphertext must fail authentication
+        let mut tampered = enc.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(sb.decrypt(&tampered).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_git_hosts_from_https_and_ssh_urls() {
+        assert_eq!(
+            extract_git_host("https://github.com/org/repo.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_git_host("https://user@gitlab.example.com:8443/team/app").as_deref(),
+            Some("gitlab.example.com")
+        );
+        assert_eq!(
+            extract_git_host("git@github.com:org/repo.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_git_host("ssh://git@code.internal.dev:2222/repo.git").as_deref(),
+            Some("code.internal.dev")
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_service_persists_credentials_and_providers_encrypted() {
+        let dir = std::env::temp_dir().join(format!("burl-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = JobStore::connect_sqlite(&dir.join("burl.db"))
+            .await
+            .unwrap();
+        let sb = SecretBox::from_env_or_data_dir(None, &dir).unwrap();
+        let redactor = Arc::new(SecretRedactor::new(Vec::new()));
+        let svc = SettingsService::new(store.clone(), sb, Arc::clone(&redactor))
+            .await
+            .unwrap();
+
+        let cred = svc
+            .upsert_git_credential(UpsertGitCredentialRequest {
+                id: None,
+                name: "GitHub PAT".to_string(),
+                host: "github.com".to_string(),
+                kind: GitCredentialKind::HttpsToken,
+                username: Some("octocat".to_string()),
+                secret: Some("ghp_my_private_pat_token_1234567890".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(cred.has_secret);
+        // Secret is auto-registered into SecretRedactor
+        assert_eq!(
+            redactor.redact_str("leaked ghp_my_private_pat_token_1234567890 here"),
+            "leaked [REDACTED:SECRET] here"
+        );
+        // Stored JSON must NOT contain plaintext secret
+        let raw_row = store
+            .get_setting(NS_GIT_CREDENTIALS, &cred.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!raw_row.contains("ghp_my_private_pat"));
+
+        // Ephemeral askpass guard creates & cleans up file on drop
+        let askpass_path = {
+            let auth = svc
+                .resolve_git_auth(Some("https://github.com/org/repo.git"), None)
+                .await
+                .unwrap()
+                .expect("should match github.com credential");
+            assert_eq!(auth.temp_files.len(), 1);
+            assert!(auth.temp_files[0].exists());
+            auth.temp_files[0].clone()
+        };
+        assert!(!askpass_path.exists());
+
+        // Provider resolution
+        let prov = svc
+            .upsert_provider(UpsertModelProviderRequest {
+                id: None,
+                name: "Local Ollama".to_string(),
+                kind: ModelProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".to_string(),
+                api_key: None,
+                default_model: Some("qwen2.5-coder:32b".to_string()),
+                is_default: true,
+            })
+            .await
+            .unwrap();
+        let resolved = svc.resolve_native_provider(None).await.unwrap();
+        assert_eq!(resolved.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(resolved.model, "qwen2.5-coder:32b");
+        assert!(svc.delete_provider(&prov.id).await.unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

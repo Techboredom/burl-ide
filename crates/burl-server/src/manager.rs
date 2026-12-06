@@ -2,6 +2,8 @@ use crate::metrics::Metrics;
 use crate::notify::Notifier;
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
+use crate::repos;
+use crate::settings::SettingsService;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
@@ -40,7 +42,9 @@ pub struct JobManagerConfig {
     pub local_runner: Option<Arc<LocalWorktreeRunner>>,
     pub k8s_pvc_mount_path: Option<PathBuf>,
     pub default_repo_path: PathBuf,
+    pub repos_dir: PathBuf,
     pub allowed_repo_roots: Vec<PathBuf>,
+    pub settings: Arc<SettingsService>,
     pub max_concurrent_jobs: usize,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
@@ -66,7 +70,9 @@ pub struct JobManager {
     redactor: Arc<SecretRedactor>,
     metrics: Arc<Metrics>,
     default_repo_path: PathBuf,
+    repos_dir: PathBuf,
     allowed_repo_roots: Vec<PathBuf>,
+    settings: Arc<SettingsService>,
     max_concurrent_jobs: usize,
     concurrency_limit: Option<Arc<Semaphore>>,
     default_max_turns: Option<u32>,
@@ -121,7 +127,9 @@ impl JobManager {
             redactor,
             metrics: config.metrics,
             default_repo_path: config.default_repo_path,
+            repos_dir: config.repos_dir,
             allowed_repo_roots,
+            settings: config.settings,
             max_concurrent_jobs: config.max_concurrent_jobs,
             concurrency_limit,
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
@@ -514,6 +522,15 @@ impl JobManager {
         &self.default_repo_path
     }
 
+    pub fn repos_dir(&self) -> &PathBuf {
+        &self.repos_dir
+    }
+
+    pub fn allowed_repo_roots(&self) -> &[PathBuf] {
+        &self.allowed_repo_roots
+    }
+
+
     pub fn max_concurrent_jobs(&self) -> usize {
         self.max_concurrent_jobs
     }
@@ -548,10 +565,13 @@ impl JobManager {
                 candidate.display()
             ))
         })?;
-        if self
-            .allowed_repo_roots
-            .iter()
-            .any(|root| canonical.starts_with(root))
+        let repos_root = std::fs::canonicalize(&self.repos_dir)
+            .unwrap_or_else(|_| self.repos_dir.clone());
+        if canonical.starts_with(&repos_root)
+            || self
+                .allowed_repo_roots
+                .iter()
+                .any(|root| canonical.starts_with(root))
         {
             Ok(())
         } else {
@@ -817,7 +837,7 @@ impl JobManager {
             None => None,
         };
 
-        let repo_path = req
+        let mut repo_path = req
             .repo_path
             .as_deref()
             .map(str::trim)
@@ -831,7 +851,22 @@ impl JobManager {
             ));
         }
 
-        if !(self.runner_name == "k8s-pod" && is_remote_git_url(&repo_path)) {
+        if is_remote_git_url(&repo_path) {
+            if self.runner_name != "k8s-pod" {
+                let auth = self
+                    .settings
+                    .resolve_git_auth(Some(&repo_path), None)
+                    .await?;
+                let cloned = repos::clone_or_fetch_repo(
+                    &self.repos_dir,
+                    &repo_path,
+                    None,
+                    auth.as_ref(),
+                )
+                .await?;
+                repo_path = cloned.path;
+            }
+        } else {
             self.verify_allowed_repo_path(Path::new(&repo_path))?;
         }
 
@@ -1462,8 +1497,22 @@ impl JobManager {
         let (tx, mut rx) = mpsc::channel::<EventPayload>(256);
         let job_clone = job.clone();
         let ws_path = handle.path.clone();
+        let runtime_cfg = self.settings.resolve_runtime_config(AgentKind::Acp).await;
         let acp_task = tokio::spawn(async move {
-            burl_agent::acp::run_acp_job(&job_clone, ws_path, tx, control).await
+            let (bin_ov, extra_args, extra_env) = match runtime_cfg {
+                Some(c) => (c.binary_path, c.extra_args, c.env_vars),
+                None => (None, Vec::new(), std::collections::BTreeMap::new()),
+            };
+            burl_agent::acp::run_acp_job_with_config(
+                &job_clone,
+                ws_path,
+                bin_ov.as_deref(),
+                &extra_args,
+                &extra_env,
+                tx,
+                control,
+            )
+            .await
         });
 
         let mut events_open = true;
@@ -1519,12 +1568,17 @@ impl JobManager {
         let (tx, mut rx) = mpsc::channel::<NativeRuntimeUpdate>(256);
         let job_clone = job.clone();
         let ws_path = handle.path.clone();
+        let provider_override = self
+            .settings
+            .resolve_native_provider(job.model.as_deref())
+            .await;
         let native_task = tokio::spawn(async move {
-            burl_agent::native::run_native_job(
+            burl_agent::native::run_native_job_with_config(
                 &job_clone,
                 ws_path,
                 resume_checkpoint,
                 followup_prompt,
+                provider_override,
                 tx,
                 control,
             )
@@ -1657,8 +1711,18 @@ impl JobManager {
     async fn execute_cli_job(&self, job: &Job, handle: &WorkspaceHandle) {
         let job_id = job.id;
         let resolve_locally = self.runner_name != "k8s-pod";
-        let launch_spec = match burl_agent::build_launch_spec_with_resolution(
-            job,
+        let runtime_cfg = self.settings.resolve_runtime_config(job.agent).await;
+        let mut effective_job = job.clone();
+        if let Some(ref cfg) = runtime_cfg {
+            if effective_job.command_override.is_none() && cfg.binary_path.is_some() {
+                effective_job.command_override = cfg.binary_path.clone();
+            }
+            if effective_job.model.is_none() && cfg.default_model.is_some() {
+                effective_job.model = cfg.default_model.clone();
+            }
+        }
+        let mut launch_spec = match burl_agent::build_launch_spec_with_resolution(
+            &effective_job,
             handle.path.clone(),
             resolve_locally,
         ) {
@@ -1688,6 +1752,17 @@ impl JobManager {
                 return;
             }
         };
+
+        if let Some(ref cfg) = runtime_cfg {
+            if !cfg.extra_args.is_empty() && job.agent != AgentKind::CustomShell {
+                launch_spec.args.extend(cfg.extra_args.iter().cloned());
+            }
+            for (k, v) in &cfg.env_vars {
+                if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                    launch_spec.env.insert(k.clone(), v.clone());
+                }
+            }
+        }
 
         let _ = self
             .emit_event(

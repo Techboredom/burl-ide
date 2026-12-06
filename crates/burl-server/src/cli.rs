@@ -1,0 +1,1255 @@
+use anyhow::{anyhow, bail, Context, Result};
+use burl_core::{
+    AgentKind, CreateJobRequest, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, OutputStream,
+};
+use chrono::Utc;
+use clap::Args;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use std::io::{self, IsTerminal, Read, Write};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use uuid::Uuid;
+
+#[derive(Args, Clone, Debug)]
+pub struct ClientArgs {
+    /// Base URL of the Burl server
+    #[arg(long, env = "BURL_URL", default_value = "http://127.0.0.1:3080")]
+    pub url: String,
+
+    /// Bearer token for authenticating with the Burl server
+    #[arg(long, env = "BURL_TOKEN")]
+    pub token: Option<String>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct RunArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+
+    /// Task prompt (or shell script for `custom-shell`). Pass `-` to read from stdin.
+    pub prompt: Option<String>,
+
+    /// Agent runtime (`claude-code`, `opencode`, `pi`, `antigravity`, `acp`, `native`, `custom-shell`)
+    #[arg(short, long, default_value = "native")]
+    pub agent: AgentKind,
+
+    /// Optional human-readable job title
+    #[arg(short, long)]
+    pub title: Option<String>,
+
+    /// Repository path or remote git URL (defaults to server default repo)
+    #[arg(short, long)]
+    pub repo: Option<String>,
+
+    /// Base git branch/ref to branch the worktree from
+    #[arg(short, long)]
+    pub branch: Option<String>,
+
+    /// Optional model override (e.g. `ollama/qwen2.5-coder:32b`)
+    #[arg(short, long)]
+    pub model: Option<String>,
+
+    /// Binary path override (or shell command override for `custom-shell`)
+    #[arg(short, long)]
+    pub command: Option<String>,
+
+    /// Gate mutating file edits & shell commands behind human approval
+    #[arg(long, default_value_t = false)]
+    pub require_approval: bool,
+
+    /// Optional maximum turns guardrail
+    #[arg(long)]
+    pub max_turns: Option<u32>,
+
+    /// Optional maximum estimated USD cost guardrail
+    #[arg(long)]
+    pub max_cost_usd: Option<f64>,
+
+    /// Stream live logs until the job reaches a terminal state
+    #[arg(short, long, default_value_t = false)]
+    pub follow: bool,
+
+    /// When following (`-f`), suppress structured metadata banners and print only output/messages
+    #[arg(long, default_value_t = false)]
+    pub raw: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LsArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+
+    /// Filter by status (`active`, `queued`, `running`, `paused`, `succeeded`, `failed`, `cancelled`)
+    #[arg(short, long)]
+    pub status: Option<String>,
+
+    /// Maximum number of jobs to display
+    #[arg(short = 'n', long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LogsArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+
+    /// Job UUID or unique short UUID prefix
+    pub job_id: String,
+
+    /// Stream live events over WebSocket until job completion
+    #[arg(short, long, default_value_t = false)]
+    pub follow: bool,
+
+    /// Start reading after this event sequence number
+    #[arg(long, default_value_t = 0)]
+    pub after_seq: u64,
+
+    /// Maximum number of historical events to fetch when not following
+    #[arg(short = 'n', long, default_value_t = 500)]
+    pub limit: usize,
+
+    /// Print only raw stdout/stderr and assistant text (omit status/tool/usage banners)
+    #[arg(long, default_value_t = false)]
+    pub raw: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct CancelArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+
+    /// Job UUID or unique short UUID prefix
+    pub job_id: String,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct AttachArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+
+    /// Job UUID or unique short UUID prefix
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JobsEnvelope {
+    jobs: Vec<Job>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JobEnvelope {
+    job: Job,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsEnvelope {
+    events: Vec<JobEvent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiErrorBody {
+    error: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum JobStreamFrame {
+    Event { event: JobEvent },
+    ReplayComplete { last_seq: u64 },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TerminalClientFrame {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalServerFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    data: Option<String>,
+}
+
+struct BurlClient {
+    base_url: String,
+    token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl BurlClient {
+    fn new(args: &ClientArgs) -> Result<Self> {
+        let base_url = normalize_base_url(&args.url)?;
+        let token = args
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self {
+            base_url,
+            token,
+            http,
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.token.as_deref() {
+            Some(tok) => req.header(AUTHORIZATION, format!("Bearer {tok}")),
+            None => req,
+        }
+    }
+
+    async fn parse_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&body) {
+                bail!("server error ({}): {}", status.as_u16(), err.error);
+            }
+            let detail = body.trim();
+            if detail.is_empty() {
+                bail!("server returned HTTP {}", status.as_u16());
+            }
+            bail!("server error ({}): {}", status.as_u16(), detail);
+        }
+        serde_json::from_str::<T>(&body)
+            .with_context(|| format!("failed to parse JSON response: {body}"))
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>> {
+        let url = format!("{}/api/v1/jobs", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
+        let env: JobsEnvelope = Self::parse_response(resp).await?;
+        Ok(env.jobs)
+    }
+
+    async fn get_job(&self, id: Uuid) -> Result<Job> {
+        let url = format!("{}/api/v1/jobs/{id}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
+        let env: JobEnvelope = Self::parse_response(resp).await?;
+        Ok(env.job)
+    }
+
+    async fn create_job(&self, req: &CreateJobRequest) -> Result<Job> {
+        let url = format!("{}/api/v1/jobs", self.base_url);
+        let resp = self
+            .apply_auth(
+                self.http
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(req),
+            )
+            .send()
+            .await
+            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
+        let env: JobEnvelope = Self::parse_response(resp).await?;
+        Ok(env.job)
+    }
+
+    async fn cancel_job(&self, id: Uuid) -> Result<Job> {
+        let url = format!("{}/api/v1/jobs/{id}/cancel", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url))
+            .send()
+            .await
+            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
+        let env: JobEnvelope = Self::parse_response(resp).await?;
+        Ok(env.job)
+    }
+
+    async fn list_events(&self, id: Uuid, after_seq: u64, limit: usize) -> Result<Vec<JobEvent>> {
+        let url = format!(
+            "{}/api/v1/jobs/{id}/events?after_seq={after_seq}&limit={limit}",
+            self.base_url
+        );
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .with_context(|| format!("failed to reach Burl server at {}", self.base_url))?;
+        let env: EventsEnvelope = Self::parse_response(resp).await?;
+        Ok(env.events)
+    }
+
+    async fn resolve_job_id(&self, raw: &str) -> Result<Uuid> {
+        let trimmed = raw.trim();
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            return Ok(uuid);
+        }
+        let jobs = self.list_jobs().await?;
+        resolve_job_id_from_list(trimmed, &jobs)
+    }
+
+    fn ws_request(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+        let ws_url = build_ws_url(&self.base_url, path, query)?;
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .with_context(|| format!("invalid WebSocket URL: {ws_url}"))?;
+        if let Some(tok) = self.token.as_deref() {
+            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .context("invalid characters in BURL_TOKEN")?;
+            req.headers_mut().insert(AUTHORIZATION, val);
+        }
+        Ok(req)
+    }
+}
+
+pub fn normalize_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("--url (BURL_URL) cannot be empty");
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        bail!("--url must start with http:// or https:// (got '{trimmed}')");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn build_ws_url(base_url: &str, path: &str, query: &[(&str, String)]) -> Result<String> {
+    let normalized = normalize_base_url(base_url)?;
+    let ws_base = if let Some(rest) = normalized.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = normalized.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        bail!("unsupported URL scheme: {base_url}");
+    };
+    let clean_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    if query.is_empty() {
+        Ok(format!("{ws_base}{clean_path}"))
+    } else {
+        let qs = query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        Ok(format!("{ws_base}{clean_path}?{qs}"))
+    }
+}
+
+pub fn resolve_job_id_from_list(input: &str, jobs: &[Job]) -> Result<Uuid> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("job ID cannot be empty");
+    }
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        return Ok(uuid);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| j.id.to_string().starts_with(&needle))
+        .collect();
+    match matches.len() {
+        0 => bail!("no job found matching '{trimmed}'"),
+        1 => Ok(matches[0].id),
+        n => {
+            let candidates = matches
+                .iter()
+                .take(5)
+                .map(|j| format!("{} ({})", short_id(j.id), j.title))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("ambiguous job ID prefix '{trimmed}' matches {n} jobs: {candidates}");
+        }
+    }
+}
+
+fn short_id(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn format_duration(job: &Job) -> String {
+    let start = job.started_at.unwrap_or(job.created_at);
+    let end = job.finished_at.unwrap_or_else(Utc::now);
+    let secs = (end - start).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else if max_chars > 1 {
+        let mut out: String = chars[..max_chars - 1].iter().collect();
+        out.push('…');
+        out
+    } else {
+        "…".to_string()
+    }
+}
+
+pub async fn cmd_run(args: RunArgs) -> Result<()> {
+    let client = BurlClient::new(&args.client)?;
+
+    let prompt = match args.prompt.as_deref() {
+        Some("-") => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read prompt from stdin")?;
+            buf
+        }
+        Some(p) => p.to_string(),
+        None => {
+            if args.command.is_some() {
+                String::new()
+            } else if !io::stdin().is_terminal() {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read prompt from stdin")?;
+                buf
+            } else {
+                bail!(
+                    "prompt is required (pass a prompt argument, `--command`, or pipe via stdin)"
+                );
+            }
+        }
+    };
+
+    if prompt.trim().is_empty()
+        && args
+            .command
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        bail!("prompt or --command cannot be empty");
+    }
+
+    let req = CreateJobRequest {
+        title: args.title,
+        prompt,
+        agent: args.agent,
+        repo_path: args.repo,
+        base_branch: args.branch,
+        command_override: args.command,
+        model: args.model,
+        require_approval: args.require_approval,
+        max_turns: args.max_turns,
+        max_cost_usd: args.max_cost_usd,
+    };
+
+    let job = client.create_job(&req).await?;
+
+    if args.client.json && !args.follow {
+        println!("{}", serde_json::to_string_pretty(&job)?);
+        return Ok(());
+    }
+
+    if !args.client.json {
+        eprintln!(
+            "Launched job {} ({}) — {} [{}]",
+            short_id(job.id),
+            job.id,
+            job.title,
+            job.agent
+        );
+    }
+
+    if args.follow {
+        let final_status = stream_job_logs(&client, job.id, 0, args.raw, args.client.json).await?;
+        if matches!(final_status, Some(JobStatus::Failed | JobStatus::Cancelled)) {
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn cmd_ls(args: LsArgs) -> Result<()> {
+    let client = BurlClient::new(&args.client)?;
+    let mut jobs = client.list_jobs().await?;
+
+    if let Some(filter) = args
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = filter.to_ascii_lowercase();
+        if lower == "active" {
+            jobs.retain(|j| j.status.is_active());
+        } else if lower == "terminal" || lower == "done" {
+            jobs.retain(|j| j.status.is_terminal());
+        } else {
+            let parsed: JobStatus = lower
+                .parse()
+                .map_err(|_| anyhow!("invalid status filter '{filter}'"))?;
+            jobs.retain(|j| j.status == parsed);
+        }
+    }
+
+    if let Some(limit) = args.limit {
+        jobs.truncate(limit);
+    }
+
+    if args.client.json {
+        println!("{}", serde_json::to_string_pretty(&jobs)?);
+        return Ok(());
+    }
+
+    if jobs.is_empty() {
+        println!("No jobs found.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<10} {:<18} {:<13} {:<8} {:<14} {}",
+        "ID", "STATUS", "AGENT", "DUR", "USAGE", "TITLE"
+    );
+    for job in jobs {
+        let total_tok = job.input_tokens + job.output_tokens;
+        let usage = if total_tok > 0 {
+            match job.estimated_cost_usd {
+                Some(c) if c > 0.0 => format!("{} / ${:.3}", format_tokens(total_tok), c),
+                _ => format!("{} tok", format_tokens(total_tok)),
+            }
+        } else {
+            "-".to_string()
+        };
+        println!(
+            "{:<10} {:<18} {:<13} {:<8} {:<14} {}",
+            short_id(job.id),
+            job.status.as_str(),
+            job.agent.as_str(),
+            format_duration(&job),
+            usage,
+            truncate_str(&job.title, 48),
+        );
+    }
+
+    Ok(())
+}
+
+pub async fn cmd_cancel(args: CancelArgs) -> Result<()> {
+    let client = BurlClient::new(&args.client)?;
+    let job_id = client.resolve_job_id(&args.job_id).await?;
+    let job = client.cancel_job(job_id).await?;
+
+    if args.client.json {
+        println!("{}", serde_json::to_string_pretty(&job)?);
+    } else {
+        println!(
+            "Cancelled job {} ({}) — status: {}",
+            short_id(job.id),
+            job.title,
+            job.status
+        );
+    }
+    Ok(())
+}
+
+struct LogPrinter {
+    raw_only: bool,
+    json_mode: bool,
+    in_delta_stream: bool,
+    last_delta_text: String,
+}
+
+impl LogPrinter {
+    fn new(raw_only: bool, json_mode: bool) -> Self {
+        Self {
+            raw_only,
+            json_mode,
+            in_delta_stream: false,
+            last_delta_text: String::new(),
+        }
+    }
+
+    fn flush_delta_newline(&mut self) {
+        if self.in_delta_stream {
+            println!();
+            let _ = io::stdout().flush();
+            self.in_delta_stream = false;
+        }
+    }
+
+    fn print_event(&mut self, ev: &JobEvent) {
+        if self.json_mode {
+            if let Ok(line) = serde_json::to_string(ev) {
+                println!("{line}");
+            }
+            return;
+        }
+
+        if let EventPayload::AgentMessageDelta { delta, .. } = &ev.payload {
+            if !self.in_delta_stream {
+                self.in_delta_stream = true;
+                self.last_delta_text.clear();
+            }
+            self.last_delta_text.push_str(delta);
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            return;
+        }
+
+        // Deduplicate finalized agent message if it exactly repeats the delta stream we just printed
+        if let EventPayload::AgentMessage { role, text } = &ev.payload {
+            if role != "user" && !self.last_delta_text.is_empty() {
+                let norm_delta = self.last_delta_text.trim();
+                let norm_final = text.trim();
+                if !norm_delta.is_empty()
+                    && (norm_final == norm_delta || norm_final.starts_with(norm_delta))
+                {
+                    if let Some(remainder) = norm_final.strip_prefix(norm_delta) {
+                        if !remainder.is_empty() {
+                            print!("{remainder}");
+                        }
+                    }
+                    self.flush_delta_newline();
+                    self.last_delta_text.clear();
+                    return;
+                }
+            }
+        }
+
+        if !matches!(ev.payload, EventPayload::UsageUpdated { .. }) {
+            self.flush_delta_newline();
+            self.last_delta_text.clear();
+        } else {
+            self.flush_delta_newline();
+        }
+
+        if let Some(line) = format_event_line(ev, self.raw_only) {
+            if matches!(
+                ev.payload,
+                EventPayload::RawOutput {
+                    stream: OutputStream::Stderr,
+                    ..
+                }
+            ) {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.flush_delta_newline();
+    }
+}
+
+pub fn format_event_line(ev: &JobEvent, raw_only: bool) -> Option<String> {
+    match &ev.payload {
+        EventPayload::RawOutput { text, .. } => Some(text.clone()),
+        EventPayload::AgentMessage { role, text } => {
+            if raw_only {
+                Some(text.clone())
+            } else {
+                Some(format!("[{role}] {text}"))
+            }
+        }
+        EventPayload::AgentMessageDelta { delta, .. } => Some(delta.clone()),
+        EventPayload::StatusChanged { to, message, .. } => {
+            if raw_only {
+                return None;
+            }
+            match message {
+                Some(m) if !m.trim().is_empty() => Some(format!("[status:{to}] {m}")),
+                _ => Some(format!("[status:{to}]")),
+            }
+        }
+        EventPayload::Thinking { text } => {
+            if raw_only {
+                None
+            } else {
+                let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                Some(format!("[thinking] {}", truncate_str(first.trim(), 100)))
+            }
+        }
+        EventPayload::PlanUpdated { entries } => {
+            if raw_only {
+                None
+            } else {
+                Some(format!("[plan] {} step(s)", entries.len()))
+            }
+        }
+        EventPayload::ToolCallStarted { tool, input, .. } => {
+            if raw_only {
+                None
+            } else {
+                let summary = serde_json::to_string(input).unwrap_or_default();
+                Some(format!(
+                    "[tool:start] {tool} {}",
+                    truncate_str(&summary, 100)
+                ))
+            }
+        }
+        EventPayload::ToolCallFinished {
+            tool,
+            is_error,
+            output,
+            ..
+        } => {
+            if raw_only {
+                None
+            } else {
+                let name = tool.as_deref().unwrap_or("tool");
+                let state = if *is_error { "error" } else { "ok" };
+                let preview = output
+                    .as_deref()
+                    .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
+                    .map(|l| format!(" — {}", truncate_str(l.trim(), 90)))
+                    .unwrap_or_default();
+                Some(format!("[tool:{state}] {name}{preview}"))
+            }
+        }
+        EventPayload::ApprovalRequested {
+            request_id,
+            tool,
+            title,
+            ..
+        } => {
+            if raw_only {
+                None
+            } else {
+                Some(format!(
+                    "[approval:requested] {title} ({tool}, request_id={request_id})"
+                ))
+            }
+        }
+        EventPayload::ApprovalResolved { approved, note, .. } => {
+            if raw_only {
+                None
+            } else {
+                let verb = if *approved { "approved" } else { "denied" };
+                match note {
+                    Some(n) if !n.trim().is_empty() => Some(format!("[approval:{verb}] {n}")),
+                    _ => Some(format!("[approval:{verb}]")),
+                }
+            }
+        }
+        EventPayload::SteeringInjected { message } => {
+            if raw_only {
+                None
+            } else {
+                Some(format!("[steering] {message}"))
+            }
+        }
+        EventPayload::UsageUpdated {
+            turn,
+            input_tokens,
+            output_tokens,
+            estimated_cost_usd,
+            ..
+        } => {
+            if raw_only {
+                None
+            } else {
+                let cost = estimated_cost_usd
+                    .map(|c| format!(" · ${c:.4}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "[usage] turn {turn} · in {} / out {}{}",
+                    format_tokens(*input_tokens),
+                    format_tokens(*output_tokens),
+                    cost
+                ))
+            }
+        }
+        EventPayload::SystemNotice { level, message } => {
+            if raw_only {
+                None
+            } else {
+                let lvl = match level {
+                    NoticeLevel::Info => "info",
+                    NoticeLevel::Warn => "warn",
+                    NoticeLevel::Error => "error",
+                };
+                Some(format!("[notice:{lvl}] {message}"))
+            }
+        }
+    }
+}
+
+pub async fn cmd_logs(args: LogsArgs) -> Result<()> {
+    let client = BurlClient::new(&args.client)?;
+    let job_id = client.resolve_job_id(&args.job_id).await?;
+
+    if !args.follow {
+        let events = client
+            .list_events(job_id, args.after_seq, args.limit)
+            .await?;
+        let mut printer = LogPrinter::new(args.raw, args.client.json);
+        for ev in &events {
+            printer.print_event(ev);
+        }
+        printer.finish();
+        return Ok(());
+    }
+
+    let final_status =
+        stream_job_logs(&client, job_id, args.after_seq, args.raw, args.client.json).await?;
+    if matches!(final_status, Some(JobStatus::Failed | JobStatus::Cancelled)) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn stream_job_logs(
+    client: &BurlClient,
+    job_id: Uuid,
+    initial_after_seq: u64,
+    raw_only: bool,
+    json_mode: bool,
+) -> Result<Option<JobStatus>> {
+    let mut last_seq = initial_after_seq;
+    let mut printer = LogPrinter::new(raw_only, json_mode);
+    let mut terminal_status: Option<JobStatus> = None;
+    let mut reconnect_attempts = 0u32;
+
+    loop {
+        let req = client.ws_request(
+            &format!("/api/v1/jobs/{job_id}/stream"),
+            &[("after_seq", last_seq.to_string())],
+        )?;
+
+        let ws_conn = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                printer.finish();
+                return Ok(terminal_status);
+            }
+            res = tokio_tungstenite::connect_async(req) => res,
+        };
+
+        let (mut ws, _) = match ws_conn {
+            Ok(pair) => {
+                reconnect_attempts = 0;
+                pair
+            }
+            Err(e) => {
+                reconnect_attempts += 1;
+                if reconnect_attempts > 5 {
+                    printer.finish();
+                    return Err(anyhow!("failed to connect to job stream: {e}"));
+                }
+                let backoff = Duration::from_millis(500 * u64::from(reconnect_attempts));
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+
+        let mut replayed = false;
+        let mut disconnect_reason: Option<String> = None;
+
+        loop {
+            let next_msg = tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = ws.close(None).await;
+                    printer.finish();
+                    return Ok(terminal_status);
+                }
+                msg = ws.next() => msg,
+            };
+
+            match next_msg {
+                Some(Ok(WsMessage::Text(txt))) => {
+                    if let Ok(frame) = serde_json::from_str::<JobStreamFrame>(&txt) {
+                        match frame {
+                            JobStreamFrame::Event { event } => {
+                                if event.seq <= last_seq {
+                                    continue;
+                                }
+                                last_seq = event.seq;
+                                if let EventPayload::StatusChanged { to, .. } = event.payload {
+                                    if to.is_terminal() {
+                                        terminal_status = Some(to);
+                                    }
+                                }
+                                printer.print_event(&event);
+                                if replayed && terminal_status.is_some() {
+                                    let _ = ws.close(None).await;
+                                    printer.finish();
+                                    return Ok(terminal_status);
+                                }
+                            }
+                            JobStreamFrame::ReplayComplete {
+                                last_seq: server_seq,
+                            } => {
+                                replayed = true;
+                                if server_seq > last_seq {
+                                    last_seq = server_seq;
+                                }
+                                // Check whether the job was already terminal before we started listening
+                                if terminal_status.is_none() {
+                                    if let Ok(job) = client.get_job(job_id).await {
+                                        if job.status.is_terminal() {
+                                            terminal_status = Some(job.status);
+                                        }
+                                    }
+                                }
+                                if terminal_status.is_some() {
+                                    let _ = ws.close(None).await;
+                                    printer.finish();
+                                    return Ok(terminal_status);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Ok(WsMessage::Ping(payload))) => {
+                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                }
+                Some(Ok(WsMessage::Close(_))) | None => {
+                    break;
+                }
+                Some(Err(e)) => {
+                    disconnect_reason = Some(e.to_string());
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Verify if the job finished before deciding whether to reconnect
+        if let Ok(job) = client.get_job(job_id).await {
+            if job.status.is_terminal() {
+                printer.finish();
+                return Ok(Some(job.status));
+            }
+        }
+
+        reconnect_attempts += 1;
+        if reconnect_attempts > 5 {
+            printer.finish();
+            if let Some(err) = disconnect_reason {
+                bail!("job stream disconnected: {err}");
+            }
+            return Ok(terminal_status);
+        }
+        tokio::time::sleep(Duration::from_millis(500 * u64::from(reconnect_attempts))).await;
+    }
+}
+
+#[cfg(unix)]
+struct RawModeGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    fn enter() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        unsafe {
+            if libc::isatty(fd) != 1 {
+                return None;
+            }
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return None;
+            }
+            let mut raw = orig;
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
+                return None;
+            }
+            Some(Self { fd, original: orig })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn detect_terminal_size() -> (u16, u16) {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return (ws.ws_col, ws.ws_row);
+        }
+    }
+    (80, 24)
+}
+
+#[cfg(not(unix))]
+fn detect_terminal_size() -> (u16, u16) {
+    (80, 24)
+}
+
+pub async fn cmd_attach(args: AttachArgs) -> Result<()> {
+    let client = BurlClient::new(&args.client)?;
+    let job_id = client.resolve_job_id(&args.job_id).await?;
+    let (cols, rows) = detect_terminal_size();
+
+    let req = client.ws_request(
+        &format!("/api/v1/jobs/{job_id}/terminal"),
+        &[("cols", cols.to_string()), ("rows", rows.to_string())],
+    )?;
+
+    let (ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .with_context(|| format!("failed to attach terminal for job {}", short_id(job_id)))?;
+
+    eprintln!(
+        "Attached to job {} ({cols}x{rows}). Press Ctrl+] to detach.",
+        short_id(job_id)
+    );
+
+    #[cfg(unix)]
+    let _raw_guard = RawModeGuard::enter();
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    // Send initial resize frame
+    let init_resize = serde_json::to_string(&TerminalClientFrame::Resize { cols, rows })?;
+    let _ = ws_tx.send(WsMessage::Text(init_resize.into())).await;
+
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    // Blocking stdin reader thread (detached on drop/exit)
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    #[cfg(unix)]
+    let mut sigwinch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
+
+    let mut detached = false;
+
+    loop {
+        #[cfg(unix)]
+        let winch_fut = async {
+            match sigwinch.as_mut() {
+                Some(sig) => sig.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let winch_fut = std::future::pending::<Option<()>>();
+
+        tokio::select! {
+            Some(bytes) = stdin_rx.recv() => {
+                // Ctrl+] (ASCII GS, 0x1d) cleanly detaches without killing the remote PTY
+                if bytes.contains(&0x1d) {
+                    detached = true;
+                    break;
+                }
+                let data = String::from_utf8_lossy(&bytes).to_string();
+                if let Ok(json) = serde_json::to_string(&TerminalClientFrame::Input { data }) {
+                    if ws_tx.send(WsMessage::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Some(()) = winch_fut => {
+                let (c, r) = detect_terminal_size();
+                if let Ok(json) = serde_json::to_string(&TerminalClientFrame::Resize { cols: c, rows: r }) {
+                    let _ = ws_tx.send(WsMessage::Text(json.into())).await;
+                }
+            }
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(WsMessage::Text(txt))) => {
+                        if let Ok(frame) = serde_json::from_str::<TerminalServerFrame>(&txt) {
+                            if frame.kind == "output" {
+                                if let Some(data) = frame.data {
+                                    let mut stdout = io::stdout();
+                                    let _ = stdout.write_all(data.as_bytes());
+                                    let _ = stdout.flush();
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = ws_tx.close().await;
+
+    #[cfg(unix)]
+    drop(_raw_guard);
+
+    if detached {
+        eprintln!("\r\nDetached from job {}.", short_id(job_id));
+    } else {
+        eprintln!("\r\nTerminal session closed.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(id: Uuid, title: &str) -> Job {
+        Job {
+            id,
+            title: title.to_string(),
+            prompt: "test".to_string(),
+            agent: AgentKind::CustomShell,
+            repo_path: "/tmp".to_string(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: None,
+            command_override: None,
+            model: None,
+            status: JobStatus::Running,
+            exit_code: None,
+            error_message: None,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            last_seq: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: None,
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: None,
+            max_cost_usd: None,
+        }
+    }
+
+    #[test]
+    fn builds_ws_urls_for_http_and_https() {
+        assert_eq!(
+            build_ws_url(
+                "http://127.0.0.1:3080/",
+                "/api/v1/jobs/123/stream",
+                &[("after_seq", "42".to_string())]
+            )
+            .unwrap(),
+            "ws://127.0.0.1:3080/api/v1/jobs/123/stream?after_seq=42"
+        );
+        assert_eq!(
+            build_ws_url("https://burl.example.com", "api/v1/jobs/123/terminal", &[]).unwrap(),
+            "wss://burl.example.com/api/v1/jobs/123/terminal"
+        );
+        assert!(normalize_base_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn resolves_exact_and_short_prefix_job_ids() {
+        let id1 = Uuid::parse_str("11111111-aaaa-4bbb-8ccc-000000000001").unwrap();
+        let id2 = Uuid::parse_str("11112222-aaaa-4bbb-8ccc-000000000002").unwrap();
+        let jobs = vec![sample_job(id1, "First"), sample_job(id2, "Second")];
+
+        assert_eq!(
+            resolve_job_id_from_list(&id1.to_string(), &jobs).unwrap(),
+            id1
+        );
+        assert_eq!(resolve_job_id_from_list("11112", &jobs).unwrap(), id2);
+        assert!(resolve_job_id_from_list("1111", &jobs).is_err()); // ambiguous
+        assert!(resolve_job_id_from_list("deadbeef", &jobs).is_err()); // not found
+    }
+
+    #[test]
+    fn formats_structured_and_raw_events() {
+        let ev_raw = JobEvent {
+            job_id: Uuid::new_v4(),
+            seq: 1,
+            ts: Utc::now(),
+            payload: EventPayload::RawOutput {
+                stream: OutputStream::Stdout,
+                text: "hello world".to_string(),
+            },
+        };
+        assert_eq!(
+            format_event_line(&ev_raw, false).as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            format_event_line(&ev_raw, true).as_deref(),
+            Some("hello world")
+        );
+
+        let ev_status = JobEvent {
+            job_id: Uuid::new_v4(),
+            seq: 2,
+            ts: Utc::now(),
+            payload: EventPayload::StatusChanged {
+                from: Some(JobStatus::Queued),
+                to: JobStatus::Running,
+                message: Some("started".to_string()),
+            },
+        };
+        assert_eq!(
+            format_event_line(&ev_status, false).as_deref(),
+            Some("[status:running] started")
+        );
+        assert_eq!(format_event_line(&ev_status, true), None);
+    }
+}

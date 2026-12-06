@@ -188,6 +188,7 @@ export interface ServerInfo {
   max_jobs?: number | null;
   rate_limit_rps?: number;
   k8s_pvc_mounted?: boolean;
+  encryption_source?: string;
 }
 
 export interface FileEntry {
@@ -202,6 +203,18 @@ export interface FileContentResponse {
   content: string;
   size: number;
   is_binary: boolean;
+}
+
+export interface WorkspaceSearchMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface WorkspaceSearchResponse {
+  query: string;
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
 }
 
 export interface GitChangedFile {
@@ -233,6 +246,133 @@ export interface GitCreatePrResponse {
   ok: boolean;
   url: string | null;
   output: string;
+}
+
+export interface GitBranchesResponse {
+  is_git_repo: boolean;
+  current: string | null;
+  branches: string[];
+}
+
+export interface GitLogEntry {
+  hash: string;
+  short_hash: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+
+export interface GitLogResponse {
+  is_git_repo: boolean;
+  commits: GitLogEntry[];
+}
+
+// --- Phase 7B: Managed Repositories & Settings ---
+
+export interface RepoSummary {
+  name: string;
+  path: string;
+  remote_url: string | null;
+  branch: string | null;
+  source: "cached" | "local" | string;
+}
+
+export type GitCredentialKind = "https_token" | "ssh_key";
+
+export interface GitCredentialPublic {
+  id: string;
+  name: string;
+  host: string;
+  kind: GitCredentialKind;
+  username: string | null;
+  has_secret: boolean;
+  created_at: string;
+}
+
+export interface UpsertGitCredentialRequest {
+  id?: string;
+  name: string;
+  host: string;
+  kind: GitCredentialKind;
+  username?: string;
+  secret?: string;
+}
+
+export type ModelProviderKind =
+  | "ollama"
+  | "lm-studio"
+  | "vllm"
+  | "openai-compatible"
+  | "anthropic";
+
+export interface ModelProviderPublic {
+  id: string;
+  name: string;
+  kind: ModelProviderKind;
+  base_url: string;
+  default_model: string | null;
+  has_api_key: boolean;
+  is_default: boolean;
+  created_at: string;
+}
+
+export interface UpsertModelProviderRequest {
+  id?: string;
+  name: string;
+  kind: ModelProviderKind;
+  base_url: string;
+  api_key?: string;
+  default_model?: string;
+  is_default?: boolean;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latency_ms: number;
+  models: string[];
+  error: string | null;
+}
+
+export interface DiscoveredModel {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  provider_kind: ModelProviderKind;
+  qualified_id: string;
+}
+
+export interface RuntimeConfigPublic {
+  kind: AgentKind;
+  binary_path: string | null;
+  default_model: string | null;
+  extra_args: string[];
+  env_vars: Record<string, string>;
+  secret_env_keys: string[];
+  updated_at: string | null;
+}
+
+export interface UpsertRuntimeConfigRequest {
+  binary_path?: string | null;
+  default_model?: string | null;
+  extra_args: string[];
+  env_vars: Record<string, string>;
+  secret_env_vars: Record<string, string>;
+  remove_secret_keys: string[];
+}
+
+export interface RuntimeTestResult {
+  ok: boolean;
+  kind: AgentKind;
+  binary: string | null;
+  version_output: string | null;
+  error: string | null;
+}
+
+export interface CliConfigFileResponse {
+  tool: string;
+  path: string;
+  exists: boolean;
+  content: string;
 }
 
 export function isActiveStatus(status: JobStatus): boolean {
