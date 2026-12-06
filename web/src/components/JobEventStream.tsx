@@ -146,9 +146,10 @@ function coalesceTimelineEvents(events: JobEvent[], isJobActive: boolean): Timel
       continue;
     }
 
-    // Usage telemetry frequently arrives right before a finalized `result` message;
-    // keep `activeDeltaIdx` eligible for deduplication while still showing the usage row.
-    if (p.kind === "usage_updated") {
+    // Usage telemetry and thinking blocks can arrive between streamed deltas or right
+    // before a finalized `result` message; keep `activeDeltaIdx` eligible for
+    // coalescing/deduplication while still showing the interleaved row.
+    if (p.kind === "usage_updated" || p.kind === "thinking") {
       items.push({
         type: "event",
         key: `ev-${ev.seq}`,

@@ -169,9 +169,16 @@ impl PtyManager {
             }
         }
 
+        // Acquire write lock and re-check to prevent TOCTOU duplicate shell spawns.
+        let mut map = self.sessions.write().await;
+        if let Some(existing) = map.get(&job_id) {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
         let session = PtySession::spawn(cwd.clone(), cols, rows)?;
         debug!(job_id = %job_id, cwd = %cwd.display(), "spawned persistent PTY terminal session");
-        let mut map = self.sessions.write().await;
         map.insert(job_id, Arc::clone(&session));
         Ok(session)
     }
@@ -179,6 +186,16 @@ impl PtyManager {
     pub async fn close(&self, job_id: Uuid) {
         let removed = self.sessions.write().await.remove(&job_id);
         if let Some(session) = removed {
+            session.kill();
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let drained: Vec<Arc<PtySession>> = {
+            let mut map = self.sessions.write().await;
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for session in drained {
             session.kill();
         }
     }

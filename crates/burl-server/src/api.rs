@@ -1,10 +1,12 @@
-use crate::manager::JobManager;
+use crate::manager::{JobManager, WorkspaceTarget};
+use crate::metrics::{Metrics, WsKind};
 use crate::pty::{PtyManager, PtySession};
+use crate::ratelimit::IpRateLimiter;
 use crate::workspace::{self, GitCommitRequest, GitCreatePrRequest, WriteFileRequest};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,11 +15,15 @@ use burl_core::{
     constant_time_eq, ApprovalDecisionRequest, BurlError, CreateJobRequest, JobEvent, NoticeLevel,
     RemoteTerminal, ResumeJobRequest, SteerJobRequest,
 };
+use burl_store::LATEST_SCHEMA_VERSION;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -25,11 +31,33 @@ use uuid::Uuid;
 pub struct AppState {
     pub manager: Arc<JobManager>,
     pub pty: Arc<PtyManager>,
+    pub metrics: Arc<Metrics>,
+    pub rate_limiter: Arc<IpRateLimiter>,
+    pub shutting_down: Arc<AtomicBool>,
+    pub shutdown_token: CancellationToken,
+    pub metrics_public: bool,
     pub auth_token: Option<String>,
     pub trusted_auth_header: Option<String>,
     pub trusted_proxy_ips: Arc<Vec<IpAddr>>,
     pub allowed_origins: Arc<Vec<String>>,
     pub is_loopback_bind: bool,
+}
+
+fn metrics_subrouter(state: &AppState) -> Router<AppState> {
+    let mut r = Router::new().route("/metrics", get(prometheus_metrics));
+    if !state.metrics_public {
+        r = r.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    }
+    r
+}
+
+/// Prometheus `/metrics` router (mounted at root `/metrics` as well as `/api/v1/metrics`).
+/// Requires authentication when auth is enabled unless `--metrics-public` is set.
+pub fn metrics_router(state: AppState) -> Router {
+    metrics_subrouter(&state).with_state(state)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -61,10 +89,17 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
         ));
 
     Router::new()
         .route("/health", get(health))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
+        .merge(metrics_subrouter(&state))
         .merge(protected)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -94,6 +129,16 @@ fn is_loopback_authority(authority: &str) -> bool {
         host_only.to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "::1"
     )
+}
+
+/// Only enforce strict loopback-only `Host` checking when bound to loopback WITHOUT any auth
+/// configured (neither Bearer token nor trusted proxy auth header).
+fn should_enforce_loopback_host_guard(
+    is_loopback_bind: bool,
+    has_auth_token: bool,
+    has_trusted_auth_header: bool,
+) -> bool {
+    is_loopback_bind && !has_auth_token && !has_trusted_auth_header
 }
 
 fn origin_is_allowed(
@@ -149,8 +194,12 @@ async fn origin_and_host_guard(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
 
-    // 1. Prevent DNS rebinding when bound to loopback without an explicit token.
-    if state.is_loopback_bind && state.auth_token.is_none() {
+    // 1. Prevent DNS rebinding when bound to loopback without authentication.
+    if should_enforce_loopback_host_guard(
+        state.is_loopback_bind,
+        state.auth_token.is_some(),
+        state.trusted_auth_header.is_some(),
+    ) {
         let host_ok = host_header.is_some_and(is_loopback_authority);
         if !host_ok {
             warn!(host = ?host_header, "blocked potential DNS rebinding request with non-loopback Host header");
@@ -206,6 +255,47 @@ async fn origin_and_host_guard(
     }
 
     next.run(req).await
+}
+
+async fn rate_limit_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    state.metrics.inc_http_request();
+
+    let mut remaining_header: Option<HeaderValue> = None;
+    if state.rate_limiter.is_enabled() {
+        if let Some(ci) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            let client_ip = state.rate_limiter.extract_client_ip(ci.0.ip(), req.headers());
+            let decision = state.rate_limiter.check(client_ip);
+            if !decision.allowed {
+                state.metrics.inc_http_rate_limited();
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "rate limit exceeded",
+                        "retry_after_secs": decision.retry_after_secs,
+                    })),
+                )
+                    .into_response();
+                if let Ok(val) = HeaderValue::from_str(&decision.retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
+            remaining_header = HeaderValue::from_str(&decision.remaining.to_string()).ok();
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(val) = remaining_header {
+        resp.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-ratelimit-remaining"),
+            val,
+        );
+    }
+    resp
 }
 
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -274,14 +364,103 @@ struct HealthResponse {
     status: &'static str,
     version: &'static str,
     auth_required: bool,
+    db_ok: bool,
+    shutting_down: bool,
 }
 
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        auth_required: state.auth_token.is_some() || state.trusted_auth_header.is_some(),
-    })
+async fn ping_store_with_timeout(state: &AppState) -> bool {
+    tokio::time::timeout(Duration::from_secs(3), state.manager.store().ping())
+        .await
+        .map(|res| res.is_ok())
+        .unwrap_or(false)
+}
+
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let shutting_down = state.shutting_down.load(Ordering::SeqCst);
+    let db_ok = ping_store_with_timeout(&state).await;
+    let healthy = !shutting_down && db_ok;
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(HealthResponse {
+            status: if healthy { "ok" } else { "unhealthy" },
+            version: env!("CARGO_PKG_VERSION"),
+            auth_required: state.auth_token.is_some() || state.trusted_auth_header.is_some(),
+            db_ok,
+            shutting_down,
+        }),
+    )
+}
+
+async fn health_live() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn health_ready(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let shutting_down = state.shutting_down.load(Ordering::SeqCst);
+    if shutting_down {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "draining",
+                "db_ok": false,
+                "shutting_down": true,
+            })),
+        );
+    }
+
+    let db_ok = ping_store_with_timeout(&state).await;
+    if db_ok {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "db_ok": true,
+                "shutting_down": false,
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "db_ok": false,
+                "shutting_down": false,
+            })),
+        )
+    }
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let snapshot = state.manager.store().metrics_snapshot().await?;
+    let schema_version = state
+        .manager
+        .store()
+        .applied_migrations()
+        .await
+        .ok()
+        .and_then(|v| v.last().map(|m| m.version))
+        .unwrap_or(LATEST_SCHEMA_VERSION);
+
+    let body = state.metrics.render_prometheus(
+        &snapshot,
+        schema_version,
+        state.manager.runner_name(),
+        state.manager.store().backend_name(),
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 #[derive(Serialize)]
@@ -294,9 +473,23 @@ struct ServerInfoResponse {
     max_concurrent_jobs: usize,
     default_max_turns: Option<u32>,
     default_max_cost_usd: Option<f64>,
+    schema_version: i64,
+    max_job_age_secs: Option<u64>,
+    max_jobs: Option<usize>,
+    rate_limit_rps: f64,
+    k8s_pvc_mounted: bool,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
+    let schema_version = state
+        .manager
+        .store()
+        .applied_migrations()
+        .await
+        .ok()
+        .and_then(|v| v.last().map(|m| m.version))
+        .unwrap_or(LATEST_SCHEMA_VERSION);
+
     Json(ServerInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
         default_repo_path: state.manager.default_repo_path().display().to_string(),
@@ -306,6 +499,11 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         max_concurrent_jobs: state.manager.max_concurrent_jobs(),
         default_max_turns: state.manager.default_max_turns(),
         default_max_cost_usd: state.manager.default_max_cost_usd(),
+        schema_version,
+        max_job_age_secs: state.manager.max_job_age_secs(),
+        max_jobs: state.manager.max_jobs(),
+        rate_limit_rps: state.rate_limiter.rps(),
+        k8s_pvc_mounted: state.manager.k8s_pvc_mounted(),
     })
 }
 
@@ -423,7 +621,7 @@ async fn delete_job(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// --- Workspace Files & Git Endpoints ---
+// --- Workspace Files & Git Endpoints (Local, K8s Shared PVC, and K8s pods/exec) ---
 
 #[derive(Deserialize)]
 struct PathQuery {
@@ -436,8 +634,13 @@ async fn list_files(
     Path(id): Path<Uuid>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let entries = workspace::list_directory(&ws, &query.path)?;
+    let entries = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::list_directory(&ws, &query.path)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::list_directory_remote(state.manager.runner().as_ref(), job_id, &query.path)
+                .await?
+        }
+    };
     Ok(Json(serde_json::json!({
         "path": if query.path.trim().is_empty() { "." } else { query.path.trim() },
         "entries": entries,
@@ -448,10 +651,16 @@ async fn list_file_index(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let files = tokio::task::spawn_blocking(move || workspace::list_file_index(&ws))
-        .await
-        .map_err(|e| BurlError::Runner(format!("file index task failed: {e}")))??;
+    let files = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => {
+            tokio::task::spawn_blocking(move || workspace::list_file_index(&ws))
+                .await
+                .map_err(|e| BurlError::Runner(format!("file index task failed: {e}")))??
+        }
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::list_file_index_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
     Ok(Json(serde_json::json!({ "files": files })))
 }
 
@@ -460,8 +669,17 @@ async fn read_file(
     Path(id): Path<Uuid>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<workspace::FileContentResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let res = workspace::read_workspace_file(&ws, &query.path)?;
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::read_workspace_file(&ws, &query.path)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::read_workspace_file_remote(
+                state.manager.runner().as_ref(),
+                job_id,
+                &query.path,
+            )
+            .await?
+        }
+    };
     Ok(Json(res))
 }
 
@@ -470,8 +688,13 @@ async fn write_file(
     Path(id): Path<Uuid>,
     Json(req): Json<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    workspace::write_workspace_file(&ws, &req)?;
+    match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::write_workspace_file(&ws, &req)?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::write_workspace_file_remote(state.manager.runner().as_ref(), job_id, &req)
+                .await?
+        }
+    }
     Ok(Json(serde_json::json!({ "ok": true, "path": req.path })))
 }
 
@@ -479,8 +702,12 @@ async fn git_status(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitStatusResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let status = workspace::git_status(&ws).await?;
+    let status = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_status(&ws).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_status_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
     Ok(Json(status))
 }
 
@@ -494,8 +721,17 @@ async fn git_diff(
     Path(id): Path<Uuid>,
     Query(query): Query<OptionalPathQuery>,
 ) -> Result<Json<workspace::GitDiffResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let diff = workspace::git_diff(&ws, query.path.as_deref()).await?;
+    let diff = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_diff(&ws, query.path.as_deref()).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_diff_remote(
+                state.manager.runner().as_ref(),
+                job_id,
+                query.path.as_deref(),
+            )
+            .await?
+        }
+    };
     Ok(Json(diff))
 }
 
@@ -504,8 +740,12 @@ async fn git_commit(
     Path(id): Path<Uuid>,
     Json(req): Json<GitCommitRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let res = workspace::git_commit(&ws, &req).await?;
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_commit(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_commit_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
     state
         .manager
         .emit_notice(
@@ -521,8 +761,12 @@ async fn git_push(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let res = workspace::git_push(&ws).await?;
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_push(&ws).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_push_remote(state.manager.runner().as_ref(), job_id).await?
+        }
+    };
     state
         .manager
         .emit_notice(
@@ -539,8 +783,12 @@ async fn git_create_pr(
     Path(id): Path<Uuid>,
     Json(req): Json<GitCreatePrRequest>,
 ) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
-    let ws = state.manager.resolve_job_workspace(id).await?;
-    let res = workspace::git_create_pr(&ws, &req).await?;
+    let res = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(ws) => workspace::git_create_pr(&ws, &req).await?,
+        WorkspaceTarget::RemoteExec(job_id) => {
+            workspace::git_create_pr_remote(state.manager.runner().as_ref(), job_id, &req).await?
+        }
+    };
     state
         .manager
         .emit_notice(
@@ -590,7 +838,11 @@ async fn terminal_ws(
         .open_remote_terminal(id, query.cols, query.rows)
         .await?
     {
-        return Ok(ws.on_upgrade(move |socket| handle_remote_terminal_socket(socket, remote)));
+        let metrics = Arc::clone(&state.metrics);
+        let shutdown = state.shutdown_token.clone();
+        return Ok(ws.on_upgrade(move |socket| {
+            handle_remote_terminal_socket(socket, remote, metrics, shutdown)
+        }));
     }
 
     let cwd = state.manager.resolve_job_workspace(id).await?;
@@ -598,14 +850,26 @@ async fn terminal_ws(
         .pty
         .get_or_spawn(id, cwd, query.cols, query.rows)
         .await?;
-    Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session)))
+    let metrics = Arc::clone(&state.metrics);
+    let shutdown = state.shutdown_token.clone();
+    Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session, metrics, shutdown)))
 }
 
-async fn handle_remote_terminal_socket(socket: WebSocket, mut remote: RemoteTerminal) {
+async fn handle_remote_terminal_socket(
+    socket: WebSocket,
+    mut remote: RemoteTerminal,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
+) {
+    let _guard = metrics.track_ws(WsKind::Terminal);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
             chunk = remote.output_rx.recv() => {
                 match chunk {
                     Some(bytes) => {
@@ -652,7 +916,13 @@ async fn handle_remote_terminal_socket(socket: WebSocket, mut remote: RemoteTerm
     }
 }
 
-async fn handle_terminal_socket(socket: WebSocket, session: Arc<PtySession>) {
+async fn handle_terminal_socket(
+    socket: WebSocket,
+    session: Arc<PtySession>,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
+) {
+    let _guard = metrics.track_ws(WsKind::Terminal);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (scrollback, mut live_rx) = session.attach();
 
@@ -666,6 +936,10 @@ async fn handle_terminal_socket(socket: WebSocket, session: Arc<PtySession>) {
 
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
             chunk = live_rx.recv() => {
                 match chunk {
                     Ok(bytes) => {
@@ -775,7 +1049,39 @@ async fn job_stream_ws(
         .ok_or(BurlError::JobNotFound(id))?;
 
     let after_seq = query.after_seq;
-    Ok(ws.on_upgrade(move |socket| handle_job_socket(socket, state.manager, id, after_seq)))
+    let metrics = Arc::clone(&state.metrics);
+    let shutdown = state.shutdown_token.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        handle_job_socket(socket, state.manager, id, after_seq, metrics, shutdown)
+    }))
+}
+
+async fn backfill_events_from_store(
+    manager: &JobManager,
+    job_id: Uuid,
+    last_sent_seq: &mut u64,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> Result<(), ()> {
+    const BATCH_SIZE: u32 = 500;
+    loop {
+        let batch = manager
+            .store()
+            .list_events_after(job_id, *last_sent_seq, BATCH_SIZE)
+            .await
+            .map_err(|e| {
+                warn!(job_id = %job_id, error = %e, "event backfill query failed");
+            })?;
+
+        let count = batch.len();
+        for ev in batch {
+            *last_sent_seq = ev.seq;
+            send_frame(ws_tx, &JobStreamFrame::Event { event: ev }).await?;
+        }
+        if (count as u32) < BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn handle_job_socket(
@@ -783,40 +1089,20 @@ async fn handle_job_socket(
     manager: Arc<JobManager>,
     job_id: Uuid,
     after_seq: u64,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
 ) {
+    let _guard = metrics.track_ws(WsKind::Job);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let mut live_rx = manager.subscribe_job(job_id).await;
     let mut last_sent_seq = after_seq;
 
-    const BATCH_SIZE: u32 = 500;
-    loop {
-        let batch = match manager
-            .store()
-            .list_events_after(job_id, last_sent_seq, BATCH_SIZE)
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(job_id = %job_id, error = %e, "replay query failed");
-                return;
-            }
-        };
-
-        let count = batch.len();
-        for ev in batch {
-            last_sent_seq = ev.seq;
-            if send_frame(&mut ws_tx, &JobStreamFrame::Event { event: ev })
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-
-        if (count as u32) < BATCH_SIZE {
-            break;
-        }
+    if backfill_events_from_store(&manager, job_id, &mut last_sent_seq, &mut ws_tx)
+        .await
+        .is_err()
+    {
+        return;
     }
 
     if send_frame(
@@ -833,11 +1119,30 @@ async fn handle_job_socket(
 
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
             recv = live_rx.recv() => {
                 match recv {
                     Ok(ev) => {
                         if ev.seq <= last_sent_seq {
                             continue;
+                        }
+                        // Backfill any missed sequence gap (e.g. out-of-order PG NOTIFY delivery)
+                        if ev.seq > last_sent_seq + 1 {
+                            debug!(
+                                job_id = %job_id,
+                                expected = last_sent_seq + 1,
+                                received = ev.seq,
+                                "detected sequence gap in live stream; backfilling from store"
+                            );
+                            if backfill_events_from_store(&manager, job_id, &mut last_sent_seq, &mut ws_tx).await.is_err() {
+                                break;
+                            }
+                            if ev.seq <= last_sent_seq {
+                                continue;
+                            }
                         }
                         last_sent_seq = ev.seq;
                         if send_frame(&mut ws_tx, &JobStreamFrame::Event { event: ev }).await.is_err() {
@@ -846,24 +1151,8 @@ async fn handle_job_socket(
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         debug!(job_id = %job_id, skipped = skipped, "live ws lagged; catching up from store");
-                        loop {
-                            let Ok(catchup) = manager
-                                .store()
-                                .list_events_after(job_id, last_sent_seq, BATCH_SIZE)
-                                .await
-                            else {
-                                return;
-                            };
-                            let n = catchup.len();
-                            for ev in catchup {
-                                last_sent_seq = ev.seq;
-                                if send_frame(&mut ws_tx, &JobStreamFrame::Event { event: ev }).await.is_err() {
-                                    return;
-                                }
-                            }
-                            if (n as u32) < BATCH_SIZE {
-                                break;
-                            }
+                        if backfill_events_from_store(&manager, job_id, &mut last_sent_seq, &mut ws_tx).await.is_err() {
+                            break;
                         }
                     }
                     Err(RecvError::Closed) => break,
@@ -894,10 +1183,20 @@ async fn send_frame<T: Serialize>(
 }
 
 async fn dashboard_stream_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_dashboard_socket(socket, state.manager))
+    let metrics = Arc::clone(&state.metrics);
+    let shutdown = state.shutdown_token.clone();
+    ws.on_upgrade(move |socket| {
+        handle_dashboard_socket(socket, state.manager, metrics, shutdown)
+    })
 }
 
-async fn handle_dashboard_socket(socket: WebSocket, manager: Arc<JobManager>) {
+async fn handle_dashboard_socket(
+    socket: WebSocket,
+    manager: Arc<JobManager>,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
+) {
+    let _guard = metrics.track_ws(WsKind::Dashboard);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = manager.subscribe_dashboard();
 
@@ -913,6 +1212,10 @@ async fn handle_dashboard_socket(socket: WebSocket, manager: Arc<JobManager>) {
 
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(ev) => {
@@ -990,6 +1293,14 @@ mod tests {
 
         assert!(!is_loopback_authority("evil-rebind.example.com:3080"));
         assert!(!is_loopback_authority("127.0.0.1.evil.com:3080"));
+    }
+
+    #[test]
+    fn loopback_host_guard_disabled_when_trusted_proxy_header_or_token_configured() {
+        assert!(should_enforce_loopback_host_guard(true, false, false));
+        assert!(!should_enforce_loopback_host_guard(true, true, false));
+        assert!(!should_enforce_loopback_host_guard(true, false, true));
+        assert!(!should_enforce_loopback_host_guard(false, false, false));
     }
 
     #[test]

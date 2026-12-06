@@ -3,14 +3,14 @@ use burl_core::{
     validate_git_ref_name, BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream,
     RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -23,6 +23,14 @@ struct ActiveProcess {
 pub struct LocalWorktreeRunner {
     worktrees_dir: PathBuf,
     active: Arc<Mutex<HashMap<Uuid, ActiveProcess>>>,
+}
+
+fn sanitized_git() -> Command {
+    let mut cmd = Command::new("git");
+    for secret_key in CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(secret_key);
+    }
+    cmd
 }
 
 fn is_forbidden_system_path(path: &Path) -> bool {
@@ -53,8 +61,120 @@ impl LocalWorktreeRunner {
         })
     }
 
+    pub fn worktrees_dir(&self) -> &Path {
+        &self.worktrees_dir
+    }
+
+    /// Removes orphaned UUID worktree directories under `worktrees_dir` that do not belong to any
+    /// known job in the store and are not actively running. Also runs `git worktree prune` on any
+    /// parent repositories discovered from those worktrees.
+    pub async fn gc_orphaned_worktrees(&self, known_job_ids: &HashSet<Uuid>) -> usize {
+        let mut entries = match tokio::fs::read_dir(&self.worktrees_dir).await {
+            Ok(rd) => rd,
+            Err(e) => {
+                warn!(
+                    dir = %self.worktrees_dir.display(),
+                    error = %e,
+                    "failed to read worktrees directory during GC"
+                );
+                return 0;
+            }
+        };
+
+        let active_ids: HashSet<Uuid> = {
+            let active = self.active.lock().await;
+            active.keys().copied().collect()
+        };
+
+        let mut removed = 0usize;
+        let mut repos_to_prune: HashSet<PathBuf> = HashSet::new();
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(job_id) = Uuid::parse_str(name_str) else {
+                continue;
+            };
+            if known_job_ids.contains(&job_id) || active_ids.contains(&job_id) {
+                continue;
+            }
+
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+
+            // Try to discover parent repo git-common-dir so we can prune stale worktree metadata.
+            if let Some(common_git_dir) = Self::detect_git_common_dir(&path).await {
+                if let Some(parent) = common_git_dir.parent() {
+                    repos_to_prune.insert(parent.to_path_buf());
+                }
+            }
+
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => {
+                    removed += 1;
+                    info!(
+                        job_id = %job_id,
+                        path = %path.display(),
+                        "pruned orphaned worktree directory"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        job_id = %job_id,
+                        path = %path.display(),
+                        error = %e,
+                        "failed to remove orphaned worktree directory"
+                    );
+                }
+            }
+        }
+
+        for repo_root in repos_to_prune {
+            let _ = sanitized_git()
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["worktree", "prune"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+
+        removed
+    }
+
+    async fn detect_git_common_dir(path: &Path) -> Option<PathBuf> {
+        let out = sanitized_git()
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--git-common-dir"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()?;
+
+        if !out.status.success() {
+            return None;
+        }
+        let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if dir.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(&dir);
+        if p.is_absolute() {
+            Some(p)
+        } else {
+            Some(path.join(p))
+        }
+    }
+
     async fn detect_git_repo(path: &Path) -> Option<PathBuf> {
-        let out = Command::new("git")
+        let out = sanitized_git()
             .arg("-C")
             .arg(path)
             .args(["rev-parse", "--show-toplevel"])
@@ -76,7 +196,7 @@ impl LocalWorktreeRunner {
     }
 
     async fn git_has_head_commit(repo_root: &Path) -> bool {
-        Command::new("git")
+        sanitized_git()
             .arg("-C")
             .arg(repo_root)
             .args(["rev-parse", "--verify", "HEAD"])
@@ -112,6 +232,7 @@ impl JobRunner for LocalWorktreeRunner {
                 job_id: spec.job_id,
                 path: canonical,
                 repo_root: None,
+                base_branch: spec.base_branch.clone(),
                 branch: None,
                 is_worktree: false,
                 note: Some(
@@ -126,6 +247,7 @@ impl JobRunner for LocalWorktreeRunner {
                 job_id: spec.job_id,
                 path: repo_root.clone(),
                 repo_root: Some(repo_root),
+                base_branch: spec.base_branch.clone(),
                 branch: None,
                 is_worktree: false,
                 note: Some(
@@ -146,7 +268,7 @@ impl JobRunner for LocalWorktreeRunner {
             .unwrap_or("HEAD");
         validate_git_ref_name(base_ref)?;
 
-        let out = Command::new("git")
+        let out = sanitized_git()
             .arg("-C")
             .arg(&repo_root)
             .args(["worktree", "add", "-b", &branch, "--"])
@@ -178,6 +300,7 @@ impl JobRunner for LocalWorktreeRunner {
             job_id: spec.job_id,
             path: worktree_path,
             repo_root: Some(repo_root),
+            base_branch: spec.base_branch.clone(),
             branch: Some(branch),
             is_worktree: true,
             note: Some(note),
@@ -340,7 +463,7 @@ impl JobRunner for LocalWorktreeRunner {
         }
 
         if let Some(repo_root) = &handle.repo_root {
-            let out = Command::new("git")
+            let out = sanitized_git()
                 .arg("-C")
                 .arg(repo_root)
                 .args(["worktree", "remove", "--force"])
@@ -360,7 +483,7 @@ impl JobRunner for LocalWorktreeRunner {
             }
 
             if let Some(branch) = &handle.branch {
-                let _ = Command::new("git")
+                let _ = sanitized_git()
                     .arg("-C")
                     .arg(repo_root)
                     .args(["branch", "-D", branch])
@@ -372,5 +495,37 @@ impl JobRunner for LocalWorktreeRunner {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gc_orphaned_worktrees_removes_only_unknown_uuid_dirs() {
+        let base = std::env::temp_dir().join(format!("burl-wt-gc-{}", Uuid::new_v4()));
+        let runner = LocalWorktreeRunner::new(base.clone()).expect("runner init");
+
+        let known_id = Uuid::new_v4();
+        let orphan_id = Uuid::new_v4();
+        let known_dir = base.join(known_id.to_string());
+        let orphan_dir = base.join(orphan_id.to_string());
+        let non_uuid_dir = base.join("keep-me");
+
+        std::fs::create_dir_all(&known_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::create_dir_all(&non_uuid_dir).unwrap();
+
+        let mut known = HashSet::new();
+        known.insert(known_id);
+
+        let pruned = runner.gc_orphaned_worktrees(&known).await;
+        assert_eq!(pruned, 1);
+        assert!(known_dir.exists());
+        assert!(!orphan_dir.exists());
+        assert!(non_uuid_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

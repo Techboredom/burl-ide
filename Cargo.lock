@@ -311,12 +311,14 @@ name = "burl-agent"
 version = "0.1.0"
 dependencies = [
  "burl-core",
+ "chrono",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

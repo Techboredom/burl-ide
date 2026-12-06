@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use burl_core::{
-    BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, RemoteTerminal,
-    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
+    OutputStream, RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
+    WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
@@ -10,7 +11,7 @@ use k8s_openapi::api::core::v1::{
     SeccompProfile, SecretEnvSource, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status};
 use kube::api::{Api, AttachParams, DeleteParams, ListParams, LogParams, PostParams, TerminalSize};
 use kube::Client;
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const JOB_ID_LABEL: &str = "burl.dev/job-id";
 const WORKSPACE_MOUNT_PATH: &str = "/workspace";
+const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct K8sRunnerConfig {
@@ -89,9 +91,25 @@ pub fn pod_name_for_job(job_id: Uuid) -> String {
     format!("burl-job-{short}")
 }
 
+/// Deterministic PVC subPath used for a job's `/workspace` volume when a shared PVC is configured.
+pub fn workspace_subpath_for_job(job_id: Uuid) -> String {
+    let short = &job_id.simple().to_string()[..12];
+    format!("job-{short}")
+}
+
 /// Interactive TTY attach parameters for `pods/exec` into the agent container.
 pub fn exec_attach_params(container: &str) -> AttachParams {
     AttachParams::interactive_tty().container(container)
+}
+
+/// Non-interactive attach parameters for one-shot `pods/exec` commands (file browsing, git).
+pub fn non_tty_exec_params(container: &str, with_stdin: bool) -> AttachParams {
+    AttachParams::default()
+        .container(container)
+        .stdin(with_stdin)
+        .stdout(true)
+        .stderr(true)
+        .tty(false)
 }
 
 /// Interactive shell command executed inside remote agent Pods via `pods/exec`.
@@ -103,6 +121,122 @@ pub fn exec_shell_command() -> Vec<String> {
             "cd {WORKSPACE_MOUNT_PATH} 2>/dev/null || true; if command -v bash >/dev/null 2>&1; then exec bash -i; else exec sh -i; fi"
         ),
     ]
+}
+
+/// Maps a Kubernetes `Pod` resource to `(still_running, RecoveredJobState)` for startup reconciliation.
+pub fn classify_pod_state(pod: &Pod) -> (bool, RecoveredJobState) {
+    let Some(status) = &pod.status else {
+        return (true, RecoveredJobState::Running);
+    };
+
+    // Inspect init containers for early failure.
+    if let Some(inits) = &status.init_container_statuses {
+        for init in inits {
+            if let Some(term) = init.state.as_ref().and_then(|s| s.terminated.as_ref()) {
+                if term.exit_code != 0 {
+                    let msg = term
+                        .message
+                        .clone()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "init container '{}' failed with exit code {}",
+                                init.name, term.exit_code
+                            )
+                        });
+                    return (
+                        false,
+                        RecoveredJobState::Failed {
+                            exit_code: Some(term.exit_code),
+                            message: Some(msg),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Inspect the primary `agent` container status if terminated.
+    if let Some(statuses) = &status.container_statuses {
+        if let Some(agent_st) = statuses.iter().find(|s| s.name == "agent") {
+            if let Some(term) = agent_st.state.as_ref().and_then(|s| s.terminated.as_ref()) {
+                if term.exit_code == 0 {
+                    return (
+                        false,
+                        RecoveredJobState::Succeeded {
+                            exit_code: Some(0),
+                        },
+                    );
+                } else {
+                    let msg = term
+                        .message
+                        .clone()
+                        .filter(|m| !m.trim().is_empty())
+                        .or_else(|| term.reason.clone());
+                    return (
+                        false,
+                        RecoveredJobState::Failed {
+                            exit_code: Some(term.exit_code),
+                            message: msg,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    match status.phase.as_deref() {
+        Some("Pending") | Some("Running") => (true, RecoveredJobState::Running),
+        Some("Succeeded") => (
+            false,
+            RecoveredJobState::Succeeded {
+                exit_code: Some(0),
+            },
+        ),
+        Some("Failed") => (
+            false,
+            RecoveredJobState::Failed {
+                exit_code: Some(1),
+                message: status.message.clone().or_else(|| status.reason.clone()),
+            },
+        ),
+        other => (
+            false,
+            RecoveredJobState::Failed {
+                exit_code: None,
+                message: Some(format!(
+                    "pod in unexpected phase '{}'",
+                    other.unwrap_or("Unknown")
+                )),
+            },
+        ),
+    }
+}
+
+/// Extracts a process exit code from a Kubernetes `pods/exec` status channel payload.
+pub fn parse_exec_status_exit_code(status: Option<&Status>) -> i32 {
+    let Some(st) = status else {
+        return 0;
+    };
+    if st.status.as_deref() == Some("Success") {
+        return 0;
+    }
+    if let Some(details) = &st.details {
+        if let Some(causes) = &details.causes {
+            for cause in causes {
+                if cause.reason.as_deref() == Some("ExitCode") {
+                    if let Some(code) = cause
+                        .message
+                        .as_deref()
+                        .and_then(|m| m.trim().parse::<i32>().ok())
+                    {
+                        return code;
+                    }
+                }
+            }
+        }
+    }
+    1
 }
 
 fn is_remote_git_url(repo: &str) -> bool {
@@ -133,7 +267,6 @@ pub fn build_pod_spec(
     launch: &LaunchSpec,
 ) -> Pod {
     let pod_name = pod_name_for_job(handle.job_id);
-    let short = &handle.job_id.simple().to_string()[..12];
 
     let mut labels = BTreeMap::new();
     labels.insert(MANAGED_BY_LABEL.to_string(), "burl".to_string());
@@ -176,7 +309,10 @@ pub fn build_pod_spec(
     limits.insert("cpu".to_string(), Quantity(config.cpu_limit.clone()));
     limits.insert("memory".to_string(), Quantity(config.memory_limit.clone()));
 
-    let workspace_subpath = config.pvc_name.as_ref().map(|_| format!("job-{short}"));
+    let workspace_subpath = config
+        .pvc_name
+        .as_ref()
+        .map(|_| workspace_subpath_for_job(handle.job_id));
     let volume_mount = VolumeMount {
         name: "workspace".to_string(),
         mount_path: WORKSPACE_MOUNT_PATH.to_string(),
@@ -213,6 +349,26 @@ pub fn build_pod_spec(
                 value: Some(repo_str),
                 ..Default::default()
             }];
+
+            let base_branch = handle
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let clone_cmd = if let Some(base) = base_branch {
+                init_env.push(EnvVar {
+                    name: "BURL_GIT_BASE_BRANCH".to_string(),
+                    value: Some(base.to_string()),
+                    ..Default::default()
+                });
+                format!(
+                    "git clone --depth 1 --branch \"$BURL_GIT_BASE_BRANCH\" -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}"
+                )
+            } else {
+                format!("git clone --depth 1 -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}")
+            };
+
             if let Some(branch) = handle.branch.as_deref() {
                 init_env.push(EnvVar {
                     name: "BURL_GIT_BRANCH".to_string(),
@@ -220,12 +376,10 @@ pub fn build_pod_spec(
                     ..Default::default()
                 });
                 clone_script.push_str(&format!(
-                    "git clone --depth 1 -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH} && cd {WORKSPACE_MOUNT_PATH} && git checkout -B \"$BURL_GIT_BRANCH\""
+                    "{clone_cmd} && cd {WORKSPACE_MOUNT_PATH} && git checkout -B \"$BURL_GIT_BRANCH\""
                 ));
             } else {
-                clone_script.push_str(&format!(
-                    "git clone --depth 1 -- \"$BURL_GIT_REPO\" {WORKSPACE_MOUNT_PATH}"
-                ));
+                clone_script.push_str(&clone_cmd);
             }
 
             init_containers.push(Container {
@@ -300,6 +454,27 @@ pub fn build_pod_spec(
     }
 }
 
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(out.len());
+                if remaining == 0 {
+                    // Drain remaining bytes so the exec stream finishes cleanly.
+                    continue;
+                }
+                let take = n.min(remaining);
+                out.extend_from_slice(&buf[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl JobRunner for K8sPodRunner {
     async fn provision(&self, spec: &RunSpec) -> Result<WorkspaceHandle> {
@@ -310,13 +485,30 @@ impl JobRunner for K8sPodRunner {
             ));
         }
 
+        let base_branch = spec
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref base) = base_branch {
+            validate_git_ref_name(base)?;
+        }
+
         let short = &spec.job_id.simple().to_string()[..8];
         let branch = format!("burl/{short}");
         let note = if is_remote_git_url(&repo_display) {
-            format!(
-                "Kubernetes Pod workspace in namespace '{}' (init-container cloning {repo_display} onto {branch})",
-                self.config.namespace
-            )
+            if let Some(ref base) = base_branch {
+                format!(
+                    "Kubernetes Pod workspace in namespace '{}' (init-container cloning {repo_display} from '{base}' onto {branch})",
+                    self.config.namespace
+                )
+            } else {
+                format!(
+                    "Kubernetes Pod workspace in namespace '{}' (init-container cloning {repo_display} onto {branch})",
+                    self.config.namespace
+                )
+            }
         } else {
             format!(
                 "Kubernetes Pod workspace in namespace '{}' using image '{}'",
@@ -328,6 +520,7 @@ impl JobRunner for K8sPodRunner {
             job_id: spec.job_id,
             path: PathBuf::from(WORKSPACE_MOUNT_PATH),
             repo_root: Some(spec.repo_path.clone()),
+            base_branch,
             branch: Some(branch),
             is_worktree: false,
             note: Some(note),
@@ -365,6 +558,42 @@ impl JobRunner for K8sPodRunner {
         Ok(RunningProcess { output_rx, exit_rx })
     }
 
+    async fn attach_running(&self, job_id: Uuid) -> Result<Option<RunningProcess>> {
+        let pods = self.pods_api();
+        let pod_name = pod_name_for_job(job_id);
+        let pod = match pods.get(&pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(None),
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to inspect pod '{pod_name}' for re-attach: {e}"
+                )));
+            }
+        };
+
+        let (still_running, _) = classify_pod_state(&pod);
+        if !still_running {
+            return Ok(None);
+        }
+
+        info!(
+            job_id = %job_id,
+            pod = %pod_name,
+            namespace = %self.config.namespace,
+            "re-attaching lifecycle monitor to running Kubernetes pod"
+        );
+
+        let (output_tx, output_rx) = mpsc::channel::<OutputChunk>(1024);
+        let (exit_tx, exit_rx) = oneshot::channel::<Result<Option<i32>>>();
+
+        tokio::spawn(async move {
+            let result = monitor_pod_lifecycle(pods, pod_name, output_tx).await;
+            let _ = exit_tx.send(result);
+        });
+
+        Ok(Some(RunningProcess { output_rx, exit_rx }))
+    }
+
     async fn cancel(&self, job_id: Uuid) -> Result<()> {
         let pods = self.pods_api();
         let pod_name = pod_name_for_job(job_id);
@@ -399,15 +628,11 @@ impl JobRunner for K8sPodRunner {
             let Some(job_id) = job_id_str.and_then(|s| Uuid::parse_str(&s).ok()) else {
                 continue;
             };
-            let phase = pod
-                .status
-                .as_ref()
-                .and_then(|s| s.phase.as_deref())
-                .unwrap_or("Unknown");
-            let still_running = matches!(phase, "Pending" | "Running");
+            let (still_running, state) = classify_pod_state(&pod);
             recovered.push(RecoveredJob {
                 job_id,
                 still_running,
+                state,
             });
         }
         Ok(recovered)
@@ -540,6 +765,94 @@ impl JobRunner for K8sPodRunner {
             resize_tx,
         }))
     }
+
+    async fn exec_command(
+        &self,
+        job_id: Uuid,
+        cmd: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Option<ExecOutput>> {
+        let pods = self.pods_api();
+        let pod_name = pod_name_for_job(job_id);
+
+        let pod = match pods.get(&pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                return Err(BurlError::InvalidState(format!(
+                    "Kubernetes pod '{pod_name}' is not running or has already been cleaned up; configure a shared RWX PVC (--k8s-pvc-mount-path) to inspect completed job workspaces"
+                )));
+            }
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to inspect pod '{pod_name}' for exec: {e}"
+                )));
+            }
+        };
+
+        let phase = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .unwrap_or("Unknown");
+        if phase != "Running" {
+            return Err(BurlError::InvalidState(format!(
+                "Kubernetes pod '{pod_name}' is in phase '{phase}'; pods/exec workspace access requires a Running pod or a shared RWX PVC (--k8s-pvc-mount-path)"
+            )));
+        }
+
+        let params = non_tty_exec_params("agent", stdin.is_some());
+        let mut attached = pods.exec(&pod_name, cmd, &params).await.map_err(|e| {
+            BurlError::Runner(format!(
+                "failed to execute command in pod '{pod_name}': {e}"
+            ))
+        })?;
+
+        let status_rx = attached.take_status();
+
+        let stdin_task = if let Some(payload) = stdin {
+            attached.stdin().map(|mut sink| {
+                tokio::spawn(async move {
+                    let _ = sink.write_all(&payload).await;
+                    let _ = sink.flush().await;
+                    let _ = sink.shutdown().await;
+                })
+            })
+        } else {
+            None
+        };
+
+        let stdout_task = attached
+            .stdout()
+            .map(|r| tokio::spawn(read_bounded(r, MAX_EXEC_OUTPUT_BYTES)));
+        let stderr_task = attached
+            .stderr()
+            .map(|r| tokio::spawn(read_bounded(r, MAX_EXEC_OUTPUT_BYTES)));
+
+        if let Some(t) = stdin_task {
+            let _ = t.await;
+        }
+        let stdout = match stdout_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let stderr = match stderr_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        let status = match status_rx {
+            Some(fut) => fut.await,
+            None => None,
+        };
+        let _ = attached.join().await;
+
+        let exit_code = parse_exec_status_exit_code(status.as_ref());
+        Ok(Some(ExecOutput {
+            stdout,
+            stderr,
+            exit_code,
+        }))
+    }
 }
 
 async fn monitor_pod_lifecycle(
@@ -656,6 +969,10 @@ async fn monitor_pod_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::core::v1::{
+        ContainerState, ContainerStateTerminated, ContainerStatus, PodStatus,
+    };
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{StatusCause, StatusDetails};
     use std::collections::HashMap;
 
     #[test]
@@ -677,6 +994,7 @@ mod tests {
             job_id,
             path: PathBuf::from("/workspace"),
             repo_root: Some(PathBuf::from("https://github.com/example/repo.git")),
+            base_branch: Some("release/v2".to_string()),
             branch: Some("burl/testbranch".to_string()),
             is_worktree: false,
             note: None,
@@ -713,16 +1031,27 @@ mod tests {
         assert_eq!(spec.automount_service_account_token, Some(true));
         assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
 
-        // Verify git-clone init container was created for remote URL
+        // Verify git-clone init container was created for remote URL with base_branch
         let inits = spec.init_containers.as_ref().unwrap();
         assert_eq!(inits.len(), 1);
         assert_eq!(inits[0].name, "git-clone");
+        let init_cmd = inits[0].command.as_ref().unwrap().join(" ");
+        assert!(init_cmd.contains("--branch \"$BURL_GIT_BASE_BRANCH\""));
+        let init_envs = inits[0].env.as_ref().unwrap();
+        assert!(init_envs
+            .iter()
+            .any(|e| e.name == "BURL_GIT_BASE_BRANCH" && e.value.as_deref() == Some("release/v2")));
 
         // Verify PVC volume + subPath
         let vols = spec.volumes.as_ref().unwrap();
         assert_eq!(
             vols[0].persistent_volume_claim.as_ref().unwrap().claim_name,
             "burl-workspaces"
+        );
+        let vm = &spec.containers[0].volume_mounts.as_ref().unwrap()[0];
+        assert_eq!(
+            vm.sub_path.as_deref(),
+            Some(workspace_subpath_for_job(job_id).as_str())
         );
 
         // Verify agent container spec, stripped control-plane secrets & securityContext
@@ -763,6 +1092,7 @@ mod tests {
             job_id,
             path: PathBuf::from("/workspace"),
             repo_root: Some(PathBuf::from("/local/repo")),
+            base_branch: None,
             branch: None,
             is_worktree: false,
             note: None,
@@ -782,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_interactive_exec_attach_params_and_shell_command() {
+    fn builds_interactive_and_non_tty_exec_params() {
         let ap = exec_attach_params("agent");
         assert!(ap.stdin);
         assert!(ap.stdout);
@@ -790,10 +1120,111 @@ mod tests {
         assert!(ap.tty);
         assert_eq!(ap.container.as_deref(), Some("agent"));
 
+        let non_tty = non_tty_exec_params("agent", true);
+        assert!(non_tty.stdin);
+        assert!(non_tty.stdout);
+        assert!(non_tty.stderr);
+        assert!(!non_tty.tty);
+        assert_eq!(non_tty.container.as_deref(), Some("agent"));
+
         let cmd = exec_shell_command();
         assert_eq!(cmd[0], "/bin/sh");
         assert_eq!(cmd[1], "-c");
         assert!(cmd[2].contains("/workspace"));
         assert!(cmd[2].contains("exec bash -i"));
+    }
+
+    #[test]
+    fn classifies_pod_states_for_reconciliation() {
+        let running = Pod {
+            status: Some(PodStatus {
+                phase: Some("Running".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(classify_pod_state(&running), (true, RecoveredJobState::Running));
+
+        let succeeded = Pod {
+            status: Some(PodStatus {
+                phase: Some("Succeeded".to_string()),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "agent".to_string(),
+                    state: Some(ContainerState {
+                        terminated: Some(ContainerStateTerminated {
+                            exit_code: 0,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_pod_state(&succeeded),
+            (
+                false,
+                RecoveredJobState::Succeeded {
+                    exit_code: Some(0)
+                }
+            )
+        );
+
+        let failed = Pod {
+            status: Some(PodStatus {
+                phase: Some("Failed".to_string()),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "agent".to_string(),
+                    state: Some(ContainerState {
+                        terminated: Some(ContainerStateTerminated {
+                            exit_code: 137,
+                            reason: Some("OOMKilled".to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_pod_state(&failed),
+            (
+                false,
+                RecoveredJobState::Failed {
+                    exit_code: Some(137),
+                    message: Some("OOMKilled".to_string())
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn parses_exec_status_exit_codes() {
+        assert_eq!(parse_exec_status_exit_code(None), 0);
+        let ok = Status {
+            status: Some("Success".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(parse_exec_status_exit_code(Some(&ok)), 0);
+
+        let err = Status {
+            status: Some("Failure".to_string()),
+            details: Some(StatusDetails {
+                causes: Some(vec![StatusCause {
+                    reason: Some("ExitCode".to_string()),
+                    message: Some("128".to_string()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(parse_exec_status_exit_code(Some(&err)), 128);
     }
 }

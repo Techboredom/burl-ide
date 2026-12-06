@@ -26,6 +26,24 @@ interface Props {
   onLaunchTemplate: (tpl: JobTemplate) => void;
 }
 
+function formatDurationShort(secs: number): string {
+  if (secs % 86400 === 0 && secs >= 86400) return `${secs / 86400}d`;
+  if (secs % 3600 === 0 && secs >= 3600) return `${secs / 3600}h`;
+  if (secs % 60 === 0 && secs >= 60) return `${secs / 60}m`;
+  return `${secs}s`;
+}
+
+function formatRetention(maxAgeSecs?: number | null, maxJobs?: number | null): string {
+  const parts: string[] = [];
+  if (maxAgeSecs && maxAgeSecs > 0) {
+    parts.push(`≤ ${formatDurationShort(maxAgeSecs)}`);
+  }
+  if (maxJobs && maxJobs > 0) {
+    parts.push(`≤ ${maxJobs} jobs`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "unlimited";
+}
+
 export function SettingsDrawer({
   open,
   serverInfo,
@@ -102,8 +120,23 @@ export function SettingsDrawer({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Store</span>
-                  <span className="text-zinc-200">{serverInfo.store}</span>
+                  <span className="text-zinc-200">
+                    {serverInfo.store}
+                    {serverInfo.schema_version != null ? ` (v${serverInfo.schema_version})` : ""}
+                  </span>
                 </div>
+                {serverInfo.runner === "k8s-pod" && (
+                  <div className="flex justify-between">
+                    <span className="text-zinc-500">K8s Shared PVC</span>
+                    <span
+                      className={
+                        serverInfo.k8s_pvc_mounted ? "text-emerald-400" : "text-zinc-400"
+                      }
+                    >
+                      {serverInfo.k8s_pvc_mounted ? "mounted" : "pod-exec fallback"}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Max Concurrency</span>
                   <span className="text-zinc-200">
@@ -124,6 +157,20 @@ export function SettingsDrawer({
                     {serverInfo.default_max_cost_usd
                       ? `$${serverInfo.default_max_cost_usd.toFixed(2)}`
                       : "none"}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-500">Job Retention</span>
+                  <span className="text-zinc-200">
+                    {formatRetention(serverInfo.max_job_age_secs, serverInfo.max_jobs)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-500">API Rate Limit</span>
+                  <span className="text-zinc-200">
+                    {serverInfo.rate_limit_rps && serverInfo.rate_limit_rps > 0
+                      ? `${serverInfo.rate_limit_rps} req/s`
+                      : "disabled"}
                   </span>
                 </div>
                 <div className="flex justify-between">

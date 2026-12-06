@@ -10,6 +10,8 @@ serviceAccount:
   name: ""
   annotations: {}
 
+podAnnotations: {}
+
 rbac:
   create: true
 
@@ -40,6 +42,12 @@ resources:
     cpu: 1
     memory: 512Mi
 
+metrics:
+  # Allow unauthenticated in-cluster scraping of `/metrics`
+  public: false
+  # Add standard prometheus.io/* pod annotations
+  prometheusScrape: false
+
 config:
   # Runner backend: "k8s" (recommended in Kubernetes) or "local"
   runner: k8s
@@ -49,6 +57,26 @@ config:
   publicUrl: ""
   # Optional trusted proxy header (e.g. "Cf-Access-Authenticated-User-Email" or "Tailscale-User-Login")
   trustedAuthHeader: ""
+  # Comma-separated trusted proxy IPs for trustedAuthHeader & X-Forwarded-For
+  trustedProxyIps: "127.0.0.1,::1"
+  # Optional comma-separated allowed cross-origin browser Origins
+  corsAllowedOrigins: ""
+
+  # Concurrency & cost/turn guardrails
+  maxConcurrentJobs: 4
+  defaultMaxTurns: ""
+  defaultMaxCostUsd: ""
+
+  # Retention, garbage collection, rate limiting & graceful shutdown
+  # Example maxJobAge values: "30d", "7d", "24h"
+  maxJobAge: ""
+  maxJobs: ""
+  gcIntervalSecs: 300
+  # Per-IP API rate limit (requests/sec; 0 disables)
+  rateLimitRps: 0
+  rateLimitBurst: 60
+  # Graceful shutdown drain timeout in seconds
+  shutdownGraceSecs: 15
 
   # Kubernetes agent Pod configuration (used when runner == "k8s")
   k8s:
@@ -60,6 +88,9 @@ config:
     secretName: ""
     # Optional RWX PVC mounted at /workspace (with per-job subPath); emptyDir is used if omitted
     pvcName: ""
+    # Also mount the shared RWX PVC onto the burl-server Deployment at /var/lib/burl/workspaces
+    # so file browsing, editing, and git diffs remain available after agent Pods exit
+    mountPvcOnServer: true
     cpuRequest: "250m"
     cpuLimit: "2"
     memoryRequest: "512Mi"

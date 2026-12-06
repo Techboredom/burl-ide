@@ -170,6 +170,8 @@ export interface HealthInfo {
   status: string;
   version: string;
   auth_required: boolean;
+  db_ok?: boolean;
+  shutting_down?: boolean;
 }
 
 export interface ServerInfo {
@@ -181,6 +183,11 @@ export interface ServerInfo {
   max_concurrent_jobs: number;
   default_max_turns: number | null;
   default_max_cost_usd: number | null;
+  schema_version?: number;
+  max_job_age_secs?: number | null;
+  max_jobs?: number | null;
+  rate_limit_rps?: number;
+  k8s_pvc_mounted?: boolean;
 }
 
 export interface FileEntry {

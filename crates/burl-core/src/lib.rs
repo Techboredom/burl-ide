@@ -13,8 +13,8 @@ pub use job::{
     ResumeJobRequest, SteerJobRequest,
 };
 pub use runner::{
-    JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RemoteTerminal, RunSpec, RunningProcess,
-    WorkspaceHandle,
+    ExecOutput, JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RecoveredJobState,
+    RemoteTerminal, RunSpec, RunningProcess, WorkspaceHandle,
 };
 pub use security::{
     constant_time_eq, validate_git_ref_name, validate_model_name, CONTROL_PLANE_SECRET_ENVS,

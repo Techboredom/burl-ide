@@ -67,6 +67,7 @@ impl Notifier {
         let mut clean = job.clone();
         clean.title = self.redactor.redact_str(&clean.title);
         clean.prompt = self.redactor.redact_str(&clean.prompt);
+        clean.repo_path = self.redactor.redact_str(&clean.repo_path);
         clean.command_override = clean.command_override.map(|c| self.redactor.redact_str(&c));
         clean.error_message = clean.error_message.map(|e| self.redactor.redact_str(&e));
         clean

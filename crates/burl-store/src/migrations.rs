@@ -1,0 +1,406 @@
+use burl_core::{BurlError, Result};
+use chrono::Utc;
+use serde::Serialize;
+use sqlx::{PgPool, Row, SqlitePool};
+use std::collections::HashSet;
+use tracing::info;
+
+/// PostgreSQL advisory lock key to serialize schema migrations across concurrently starting HA replicas.
+const PG_MIGRATION_ADVISORY_LOCK_KEY: i64 = 72_819_402_101;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppliedMigration {
+    pub version: i64,
+    pub name: String,
+    pub applied_at: String,
+}
+
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
+
+async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("init schema_migrations failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn list_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigration>> {
+    ensure_sqlite_migrations_table(pool).await?;
+    let rows = sqlx::query(
+        "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("list schema_migrations failed: {e}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| AppliedMigration {
+            version: r.get("version"),
+            name: r.get("name"),
+            applied_at: r.get("applied_at"),
+        })
+        .collect())
+}
+
+async fn sqlite_table_columns(
+    conn: &mut sqlx::SqliteConnection,
+    table: &str,
+) -> Result<HashSet<String>> {
+    let query = format!("PRAGMA table_info({table})");
+    let rows = sqlx::query(&query)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| BurlError::Store(format!("inspect {table} columns failed: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect())
+}
+
+/// Runs numbered, transactional SQLite schema migrations tracked in `schema_migrations`.
+/// Safely upgrades databases created before versioned migrations were introduced.
+pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigration>> {
+    ensure_sqlite_migrations_table(pool).await?;
+
+    let applied: HashSet<i64> = list_sqlite_migrations(pool)
+        .await?
+        .into_iter()
+        .map(|m| m.version)
+        .collect();
+
+    if !applied.contains(&1) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 1 failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT,
+                worktree_branch TEXT,
+                workspace_path TEXT,
+                command_override TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                last_seq INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 1 (jobs) failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_events (
+                job_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (job_id, seq),
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 1 (job_events) failed: {e}")))?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite migration 1 (index) failed: {e}")))?;
+
+        record_sqlite_migration(&mut tx, 1, "0001_initial_jobs_and_events").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 1 failed: {e}")))?;
+        info!(version = 1, name = "0001_initial_jobs_and_events", "applied SQLite schema migration");
+    }
+
+    if !applied.contains(&2) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 2 failed: {e}")))?;
+
+        let cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        for (col, ddl) in [
+            (
+                "turns",
+                "ALTER TABLE jobs ADD COLUMN turns INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "input_tokens",
+                "ALTER TABLE jobs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "output_tokens",
+                "ALTER TABLE jobs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "estimated_cost_usd",
+                "ALTER TABLE jobs ADD COLUMN estimated_cost_usd REAL",
+            ),
+            (
+                "checkpoint_json",
+                "ALTER TABLE jobs ADD COLUMN checkpoint_json TEXT",
+            ),
+        ] {
+            if !cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 2 ({col}) failed: {e}"))
+                })?;
+            }
+        }
+
+        record_sqlite_migration(&mut tx, 2, "0002_telemetry_and_checkpoints").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 2 failed: {e}")))?;
+        info!(version = 2, name = "0002_telemetry_and_checkpoints", "applied SQLite schema migration");
+    }
+
+    if !applied.contains(&3) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 3 failed: {e}")))?;
+
+        let cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        for (col, ddl) in [
+            (
+                "require_approval",
+                "ALTER TABLE jobs ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("max_turns", "ALTER TABLE jobs ADD COLUMN max_turns INTEGER"),
+            ("max_cost_usd", "ALTER TABLE jobs ADD COLUMN max_cost_usd REAL"),
+        ] {
+            if !cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 3 ({col}) failed: {e}"))
+                })?;
+            }
+        }
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs(status, created_at DESC);",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite migration 3 (status index) failed: {e}")))?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at);")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!("sqlite migration 3 (finished index) failed: {e}"))
+            })?;
+
+        record_sqlite_migration(&mut tx, 3, "0003_guardrails_and_indexes").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 3 failed: {e}")))?;
+        info!(version = 3, name = "0003_guardrails_and_indexes", "applied SQLite schema migration");
+    }
+
+    list_sqlite_migrations(pool).await
+}
+
+async fn record_sqlite_migration(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    version: i64,
+    name: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+    )
+    .bind(version)
+    .bind(name)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("record sqlite migration {version} failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn list_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigration>> {
+    let rows = sqlx::query(
+        "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("list postgres schema_migrations failed: {e}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| AppliedMigration {
+            version: r.get("version"),
+            name: r.get("name"),
+            applied_at: r.get("applied_at"),
+        })
+        .collect())
+}
+
+/// Runs numbered, transactional PostgreSQL schema migrations tracked in `schema_migrations`.
+/// Uses a PostgreSQL transaction-scoped advisory lock so concurrently starting HA replicas
+/// serialize schema upgrades without lock/DDL conflicts.
+pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigration>> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| BurlError::Store(format!("begin postgres migration tx failed: {e}")))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_MIGRATION_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("acquire postgres migration lock failed: {e}")))?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version BIGINT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("init postgres schema_migrations failed: {e}")))?;
+
+    let rows = sqlx::query("SELECT version FROM schema_migrations")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("read postgres schema_migrations failed: {e}")))?;
+    let applied: HashSet<i64> = rows.into_iter().map(|r| r.get::<i64, _>("version")).collect();
+
+    if !applied.contains(&1) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT,
+                worktree_branch TEXT,
+                workspace_path TEXT,
+                command_override TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                last_seq BIGINT NOT NULL DEFAULT 0
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres migration 1 (jobs) failed: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS job_events (
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                seq BIGINT NOT NULL,
+                ts TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (job_id, seq)
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres migration 1 (job_events) failed: {e}")))?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("postgres migration 1 (index) failed: {e}")))?;
+
+        record_pg_migration(&mut tx, 1, "0001_initial_jobs_and_events").await?;
+        info!(version = 1, name = "0001_initial_jobs_and_events", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&2) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS turns INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS input_tokens BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS output_tokens BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS checkpoint_json TEXT",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 2 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 2, "0002_telemetry_and_checkpoints").await?;
+        info!(version = 2, name = "0002_telemetry_and_checkpoints", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&3) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS require_approval BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_turns INTEGER",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs(status, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_finished_at ON jobs(finished_at)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 3 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 3, "0003_guardrails_and_indexes").await?;
+        info!(version = 3, name = "0003_guardrails_and_indexes", "applied PostgreSQL schema migration");
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit postgres migrations failed: {e}")))?;
+
+    list_postgres_migrations(pool).await
+}
+
+async fn record_pg_migration(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    version: i64,
+    name: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)",
+    )
+    .bind(version)
+    .bind(name)
+    .bind(Utc::now().to_rfc3339())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("record postgres migration {version} failed: {e}")))?;
+    Ok(())
+}

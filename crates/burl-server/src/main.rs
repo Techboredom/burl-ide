@@ -1,15 +1,19 @@
 mod api;
 mod assets;
 mod manager;
+mod metrics;
 mod notify;
 mod pty;
+mod ratelimit;
 mod redact;
 mod workspace;
 
 use crate::api::AppState;
 use crate::manager::{JobManager, JobManagerConfig};
+use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
 use crate::pty::PtyManager;
+use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
 use anyhow::{bail, Result};
 use axum::extract::Request;
@@ -24,7 +28,10 @@ use burl_store::JobStore;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, info_span, warn};
@@ -92,7 +99,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_TRUSTED_AUTH_HEADER")]
     trusted_auth_header: Option<String>,
 
-    /// Comma-separated proxy IP addresses allowed to supply `--trusted-auth-header`
+    /// Comma-separated proxy IP addresses allowed to supply `--trusted-auth-header` and `X-Forwarded-For`
     #[arg(
         long,
         env = "BURL_TRUSTED_PROXY_IPS",
@@ -122,6 +129,35 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DEFAULT_MAX_COST_USD")]
     default_max_cost_usd: Option<f64>,
 
+    // --- Retention, GC, Rate Limiting, Metrics & Shutdown options ---
+    /// Optional retention window for completed/terminal jobs (e.g. `30d`, `7d`, `24h`, `90m`)
+    #[arg(long, env = "BURL_MAX_JOB_AGE")]
+    max_job_age: Option<String>,
+
+    /// Optional maximum number of retained terminal jobs (oldest pruned first)
+    #[arg(long, env = "BURL_MAX_JOBS")]
+    max_jobs: Option<usize>,
+
+    /// Interval in seconds between background retention & orphaned worktree GC sweeps
+    #[arg(long, env = "BURL_GC_INTERVAL_SECS", default_value_t = 300)]
+    gc_interval_secs: u64,
+
+    /// Per-IP API rate limit in requests per second (0 = disabled)
+    #[arg(long, env = "BURL_RATE_LIMIT_RPS", default_value_t = 0.0)]
+    rate_limit_rps: f64,
+
+    /// Burst capacity for the per-IP API rate limiter
+    #[arg(long, env = "BURL_RATE_LIMIT_BURST", default_value_t = 60)]
+    rate_limit_burst: u32,
+
+    /// Expose Prometheus `/metrics` without requiring auth (useful for in-cluster Prometheus scrapers)
+    #[arg(long, env = "BURL_METRICS_PUBLIC", default_value_t = false)]
+    metrics_public: bool,
+
+    /// Graceful shutdown drain timeout in seconds on SIGTERM/SIGINT
+    #[arg(long, env = "BURL_SHUTDOWN_GRACE_SECS", default_value_t = 15)]
+    shutdown_grace_secs: u64,
+
     // --- Kubernetes Runner options ---
     /// Kubernetes namespace for spawned agent Pods
     #[arg(long, env = "BURL_K8S_NAMESPACE", default_value = "default")]
@@ -146,6 +182,11 @@ struct ServeArgs {
     /// Optional PVC name mounted at /workspace (with per-job subPath)
     #[arg(long, env = "BURL_K8S_PVC_NAME")]
     k8s_pvc_name: Option<String>,
+
+    /// Optional mount path inside the burl-server Pod where the shared RWX workspaces PVC is mounted
+    /// (enables file browsing, editing, and git diffs for completed K8s jobs after Pods exit)
+    #[arg(long, env = "BURL_K8S_PVC_MOUNT_PATH")]
+    k8s_pvc_mount_path: Option<PathBuf>,
 
     /// CPU request per agent Pod
     #[arg(long, env = "BURL_K8S_CPU_REQUEST", default_value = "250m")]
@@ -181,6 +222,37 @@ struct ServeArgs {
     public_url: Option<String>,
 }
 
+/// Parses human-friendly retention durations such as `30d`, `12h`, `45m`, `3600s`, or plain seconds.
+pub fn parse_duration_spec(raw: &str) -> Result<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("duration cannot be empty");
+    }
+
+    let (num_part, multiplier): (&str, u64) = if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1)
+    } else {
+        (s, 1)
+    };
+
+    let amount: u64 = num_part.trim().parse().map_err(|_| {
+        anyhow::anyhow!("invalid duration '{raw}': expected e.g. 30d, 24h, 90m, or 3600s")
+    })?;
+    if amount == 0 {
+        bail!("duration '{raw}' must be greater than zero");
+    }
+    let total_secs = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("duration '{raw}' overflows u64 seconds"))?;
+    Ok(Duration::from_secs(total_secs))
+}
+
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -200,6 +272,34 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         ),
     );
     res
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("received SIGINT; initiating graceful shutdown");
+        }
+        _ = terminate => {
+            info!("received SIGTERM; initiating graceful shutdown");
+        }
+    }
 }
 
 #[tokio::main]
@@ -246,6 +346,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         );
     }
 
+    let max_job_age = match args
+        .max_job_age
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_duration_spec(raw)?),
+        None => None,
+    };
+
     let database_url_clean = args
         .database_url
         .as_deref()
@@ -265,12 +375,18 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     };
 
-    let (runner, runner_name): (Arc<dyn JobRunner>, &'static str) = match args.runner {
+    let (runner, local_runner, runner_name): (
+        Arc<dyn JobRunner>,
+        Option<Arc<LocalWorktreeRunner>>,
+        &'static str,
+    ) = match args.runner {
         RunnerMode::Local => {
             std::fs::create_dir_all(&args.data_dir)?;
             let worktrees_dir = args.data_dir.join("worktrees");
+            let lr = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
             (
-                Arc::new(LocalWorktreeRunner::new(worktrees_dir)?),
+                Arc::clone(&lr) as Arc<dyn JobRunner>,
+                Some(lr),
                 "local-worktree",
             )
         }
@@ -292,38 +408,22 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 image = %cfg.image,
                 "initializing Kubernetes Pod runner"
             );
-            (Arc::new(K8sPodRunner::try_default(cfg).await?), "k8s-pod")
+            (
+                Arc::new(K8sPodRunner::try_default(cfg).await?),
+                None,
+                "k8s-pod",
+            )
         }
     };
-
-    let recovered = runner.reconcile().await.unwrap_or_else(|e| {
-        warn!(error = %e, "startup runner reconciliation failed");
-        Vec::new()
-    });
-    let keep_active_ids: Vec<_> = recovered
-        .iter()
-        .filter(|r| r.still_running)
-        .map(|r| r.job_id)
-        .collect();
-    if !keep_active_ids.is_empty() {
-        info!(
-            count = keep_active_ids.len(),
-            "reconciled still-running cluster jobs on startup"
-        );
-    }
-
-    let interrupted = store.mark_interrupted_jobs(&keep_active_ids).await?;
-    if !interrupted.is_empty() {
-        warn!(
-            count = interrupted.len(),
-            "marked stale active jobs from previous server run as interrupted"
-        );
-    }
 
     let default_repo = match args.default_repo {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+
+    let k8s_pvc_mount_path = args
+        .k8s_pvc_mount_path
+        .filter(|p| !p.as_os_str().is_empty());
 
     let webhook_url = args
         .webhook_url
@@ -344,6 +444,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     let runtime_secrets: Vec<String> = [
         token.clone(),
+        webhook_url.clone(),
         webhook_secret.clone(),
         database_url_clean.clone(),
         slack_webhook_url.clone(),
@@ -382,6 +483,15 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     }
 
+    let metrics = Metrics::new();
+    let rate_limiter = Arc::new(IpRateLimiter::new(
+        args.rate_limit_rps,
+        args.rate_limit_burst,
+        args.trusted_proxy_ips.clone(),
+    ));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let shutdown_token = CancellationToken::new();
+
     let pty = PtyManager::new();
     let store_backend = store.backend_name();
     let notifications_enabled = notifier.is_enabled();
@@ -393,18 +503,56 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         redactor,
         JobManagerConfig {
             runner_name,
+            local_runner,
+            k8s_pvc_mount_path: k8s_pvc_mount_path.clone(),
             default_repo_path: default_repo.clone(),
             allowed_repo_roots,
             max_concurrent_jobs: args.max_concurrent_jobs,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
+            max_job_age,
+            max_jobs: args.max_jobs,
+            metrics: Arc::clone(&metrics),
         },
     );
+
+    manager.reconcile_on_startup().await?;
     manager.start_cluster_sync();
 
+    // Background periodic retention & orphaned worktree GC task
+    let gc_interval = Duration::from_secs(args.gc_interval_secs.max(10));
+    {
+        let gc_manager = Arc::clone(&manager);
+        let gc_shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = gc_shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+            let _ = gc_manager.run_retention_and_gc().await;
+
+            let mut ticker = tokio::time::interval(gc_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = gc_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = gc_manager.run_retention_and_gc().await;
+                    }
+                }
+            }
+        });
+    }
+
     let state = AppState {
-        manager,
-        pty,
+        manager: Arc::clone(&manager),
+        pty: Arc::clone(&pty),
+        metrics,
+        rate_limiter,
+        shutting_down: Arc::clone(&shutting_down),
+        shutdown_token: shutdown_token.clone(),
+        metrics_public: args.metrics_public,
         auth_token: token.clone(),
         trusted_auth_header: trusted_auth_header.clone(),
         trusted_proxy_ips: Arc::new(args.trusted_proxy_ips.clone()),
@@ -422,6 +570,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     });
 
     let mut app = Router::new()
+        .merge(api::metrics_router(state.clone()))
         .nest("/api/v1", api::router(state))
         .fallback(assets::static_handler)
         .layer(middleware::from_fn(security_headers_middleware))
@@ -459,6 +608,19 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     );
     info!("Default repository path: {}", default_repo.display());
+    if let Some(ref pvc_path) = k8s_pvc_mount_path {
+        info!(
+            "Kubernetes shared RWX PVC mounted at: {}",
+            pvc_path.display()
+        );
+    }
+    if args.rate_limit_rps > 0.0 {
+        info!(
+            rps = args.rate_limit_rps,
+            burst = args.rate_limit_burst,
+            "Per-IP API rate limiting enabled"
+        );
+    }
     if token.is_some() || trusted_auth_header.is_some() {
         info!(
             bearer = token.is_some(),
@@ -470,10 +632,82 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         info!("Authentication: loopback same-origin mode (Host + Origin CSRF/DNS-rebinding guards active)");
     }
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutting_down_flag = Arc::clone(&shutting_down);
+    let ws_shutdown_token = shutdown_token.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        shutting_down_flag.store(true, Ordering::SeqCst);
+        ws_shutdown_token.cancel();
+        let _ = sig_tx.send(());
+    });
+
+    let grace = Duration::from_secs(args.shutdown_grace_secs.max(1));
+    let mut serve_handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = sig_rx.await;
+        })
+        .await
+    });
+
+    tokio::select! {
+        res = &mut serve_handle => {
+            if let Ok(Err(e)) = res {
+                return Err(e.into());
+            }
+        }
+        _ = shutdown_token.cancelled() => {
+            info!(grace_secs = grace.as_secs(), "draining in-flight HTTP/WS connections…");
+            match tokio::time::timeout(grace, &mut serve_handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => return Err(e.into()),
+                Ok(Err(e)) => warn!(error = %e, "HTTP server task join error"),
+                Err(_) => {
+                    warn!(grace_secs = grace.as_secs(), "graceful HTTP drain timed out; forcing shutdown");
+                    serve_handle.abort();
+                }
+            }
+        }
+    }
+
+    info!("Draining PTY sessions and active local jobs…");
+    let _ = tokio::time::timeout(grace, async {
+        pty.close_all().await;
+        manager.shutdown().await;
+    })
+    .await;
+    info!("Burl server shutdown complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_duration_specs_accurately() {
+        assert_eq!(
+            parse_duration_spec("30d").unwrap(),
+            Duration::from_secs(30 * 86_400)
+        );
+        assert_eq!(
+            parse_duration_spec("24h").unwrap(),
+            Duration::from_secs(24 * 3_600)
+        );
+        assert_eq!(
+            parse_duration_spec("15m").unwrap(),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(parse_duration_spec("90s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration_spec("120").unwrap(), Duration::from_secs(120));
+
+        assert!(parse_duration_spec("").is_err());
+        assert!(parse_duration_spec("0d").is_err());
+        assert!(parse_duration_spec("-5h").is_err());
+        assert!(parse_duration_spec("10w").is_err());
+    }
 }

@@ -1,3 +1,4 @@
+use crate::metrics::Metrics;
 use crate::notify::Notifier;
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
@@ -6,29 +7,46 @@ use burl_agent::native::NativeRuntimeUpdate;
 use burl_core::{
     validate_git_ref_name, validate_model_name, AgentKind, ApprovalDecisionRequest, BurlError,
     CreateJobRequest, DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus,
-    NoticeLevel, RemoteTerminal, Result, ResumeJobRequest, RunSpec, SteerJobRequest,
-    WorkspaceHandle,
+    NoticeLevel, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest, RunSpec,
+    RunningProcess, SteerJobRequest, WorkspaceHandle,
 };
-use burl_store::{DashboardNotifyKind, JobStore, StoreNotification};
+use burl_runner_k8s::workspace_subpath_for_job;
+use burl_runner_local::LocalWorktreeRunner;
+use burl_store::{ControlCommand, DashboardNotifyKind, JobStore, StoreNotification};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 const JOB_CHANNEL_CAPACITY: usize = 2048;
 const DASHBOARD_CHANNEL_CAPACITY: usize = 512;
 
+/// Resolved workspace access target for file browsing, editing, and git operations.
+#[derive(Debug, Clone)]
+pub enum WorkspaceTarget {
+    /// Directly accessible directory on the control-plane filesystem (local worktree or shared K8s RWX PVC).
+    Local(PathBuf),
+    /// Remote execution inside a running agent container (e.g. Kubernetes `pods/exec`).
+    RemoteExec(Uuid),
+}
+
 pub struct JobManagerConfig {
     pub runner_name: &'static str,
+    pub local_runner: Option<Arc<LocalWorktreeRunner>>,
+    pub k8s_pvc_mount_path: Option<PathBuf>,
     pub default_repo_path: PathBuf,
     pub allowed_repo_roots: Vec<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
+    pub max_job_age: Option<Duration>,
+    pub max_jobs: Option<usize>,
+    pub metrics: Arc<Metrics>,
 }
 
 struct ActiveControl {
@@ -40,16 +58,21 @@ struct ActiveControl {
 pub struct JobManager {
     store: JobStore,
     runner: Arc<dyn JobRunner>,
+    local_runner: Option<Arc<LocalWorktreeRunner>>,
     runner_name: &'static str,
+    k8s_pvc_mount_path: Option<PathBuf>,
     pty: Arc<PtyManager>,
     notifier: Notifier,
     redactor: Arc<SecretRedactor>,
+    metrics: Arc<Metrics>,
     default_repo_path: PathBuf,
     allowed_repo_roots: Vec<PathBuf>,
     max_concurrent_jobs: usize,
     concurrency_limit: Option<Arc<Semaphore>>,
     default_max_turns: Option<u32>,
     default_max_cost_usd: Option<f64>,
+    max_job_age: Option<Duration>,
+    max_jobs: Option<usize>,
     job_channels: RwLock<HashMap<Uuid, broadcast::Sender<JobEvent>>>,
     dashboard_tx: broadcast::Sender<DashboardEvent>,
     cancelled_jobs: RwLock<HashSet<Uuid>>,
@@ -90,16 +113,21 @@ impl JobManager {
         Arc::new(Self {
             store,
             runner,
+            local_runner: config.local_runner,
             runner_name: config.runner_name,
+            k8s_pvc_mount_path: config.k8s_pvc_mount_path,
             pty,
             notifier,
             redactor,
+            metrics: config.metrics,
             default_repo_path: config.default_repo_path,
             allowed_repo_roots,
             max_concurrent_jobs: config.max_concurrent_jobs,
             concurrency_limit,
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
             default_max_cost_usd: config.default_max_cost_usd.filter(|&c| c > 0.0),
+            max_job_age: config.max_job_age.filter(|d| !d.is_zero()),
+            max_jobs: config.max_jobs.filter(|&n| n > 0),
             job_channels: RwLock::new(HashMap::new()),
             dashboard_tx,
             cancelled_jobs: RwLock::new(HashSet::new()),
@@ -110,7 +138,121 @@ impl JobManager {
         })
     }
 
-    /// Starts PostgreSQL `LISTEN/NOTIFY` cross-replica fan-out when backed by Postgres.
+    /// Reconciles active cluster/runner jobs on startup:
+    /// - Re-attaches log and exit monitors to still-running Kubernetes Pods.
+    /// - Transitions Pods that already finished while the server was down to `Succeeded`/`Failed`.
+    /// - Marks stale orphaned active jobs as `Interrupted` (with a 60s grace window in cluster mode
+    ///   so rolling restarts never clobber jobs freshly queued on peer replicas).
+    pub async fn reconcile_on_startup(self: &Arc<Self>) -> Result<()> {
+        let recovered = match self.runner.reconcile().await {
+            Ok(list) => list,
+            Err(e) => {
+                self.metrics.inc_runner_error();
+                warn!(error = %e, "startup runner reconciliation failed");
+                Vec::new()
+            }
+        };
+
+        let mut keep_active_ids = Vec::new();
+        for rec in recovered {
+            let Ok(Some(job)) = self.store.get_job(rec.job_id).await else {
+                continue;
+            };
+            if job.status.is_terminal() {
+                continue;
+            }
+
+            match rec.state {
+                RecoveredJobState::Running => {
+                    keep_active_ids.push(rec.job_id);
+                    match self.runner.attach_running(rec.job_id).await {
+                        Ok(Some(running)) => {
+                            let mgr = Arc::clone(self);
+                            let job_clone = job.clone();
+                            tokio::spawn(async move {
+                                mgr.consume_running_process(&job_clone, running).await;
+                                mgr.active_controls.write().await.remove(&job_clone.id);
+                                mgr.cancelled_jobs.write().await.remove(&job_clone.id);
+                            });
+                        }
+                        Ok(None) => {
+                            debug!(job_id = %rec.job_id, "runner returned no attach handle for running job");
+                        }
+                        Err(e) => {
+                            self.metrics.inc_runner_error();
+                            warn!(job_id = %rec.job_id, error = %e, "failed to re-attach monitor to running pod");
+                        }
+                    }
+                }
+                RecoveredJobState::Succeeded { exit_code } => {
+                    keep_active_ids.push(rec.job_id);
+                    let _ = self
+                        .transition_status(
+                            rec.job_id,
+                            Some(job.status),
+                            JobStatus::Succeeded,
+                            Some("Reconciled completed cluster pod on startup".to_string()),
+                            exit_code.or(Some(0)),
+                            None,
+                        )
+                        .await;
+                }
+                RecoveredJobState::Failed { exit_code, message } => {
+                    keep_active_ids.push(rec.job_id);
+                    let msg = message.unwrap_or_else(|| {
+                        match exit_code {
+                            Some(c) => format!("Cluster pod exited with code {c} while control plane was offline"),
+                            None => "Cluster pod failed while control plane was offline".to_string(),
+                        }
+                    });
+                    let _ = self
+                        .transition_status(
+                            rec.job_id,
+                            Some(job.status),
+                            JobStatus::Failed,
+                            Some(msg.clone()),
+                            exit_code,
+                            Some(&msg),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        if !keep_active_ids.is_empty() {
+            info!(
+                count = keep_active_ids.len(),
+                "reconciled cluster jobs on startup"
+            );
+        }
+
+        let min_age_secs = if self.store.is_cluster_backed() || self.runner_name == "k8s-pod" {
+            Some(60)
+        } else {
+            None
+        };
+
+        let interrupted = self
+            .store
+            .mark_interrupted_jobs_with_options(
+                &keep_active_ids,
+                min_age_secs,
+                "Marked interrupted on server startup (previous process terminated)",
+            )
+            .await?;
+
+        if !interrupted.is_empty() {
+            warn!(
+                count = interrupted.len(),
+                "marked stale active jobs from previous server run as interrupted"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Starts PostgreSQL `LISTEN/NOTIFY` cross-replica fan-out (events, dashboard updates, and
+    /// live HITL/cancel control commands) when backed by Postgres.
     /// No-op for single-node SQLite deployments.
     pub fn start_cluster_sync(self: &Arc<Self>) {
         let Some(mut rx) = self.store.spawn_cluster_listener() else {
@@ -149,19 +291,191 @@ impl JobManager {
                             }
                             DashboardNotifyKind::JobCreated => {
                                 if let Ok(Some(job)) = mgr.store.get_job(job_id).await {
-                                    let _ = mgr.dashboard_tx.send(DashboardEvent::JobCreated { job });
+                                    let _ =
+                                        mgr.dashboard_tx.send(DashboardEvent::JobCreated { job });
                                 }
                             }
                             DashboardNotifyKind::JobUpdated => {
                                 if let Ok(Some(job)) = mgr.store.get_job(job_id).await {
-                                    let _ = mgr.dashboard_tx.send(DashboardEvent::JobUpdated { job });
+                                    let _ =
+                                        mgr.dashboard_tx.send(DashboardEvent::JobUpdated { job });
                                 }
                             }
                         }
                     }
+                    StoreNotification::Control { command, .. } => {
+                        mgr.apply_remote_control(command).await;
+                    }
                 }
             }
         });
+    }
+
+    /// Applies a cross-replica control command received via PostgreSQL `burl_control_commands`
+    /// if this replica owns the active job execution.
+    async fn apply_remote_control(&self, command: ControlCommand) {
+        match command {
+            ControlCommand::Cancel { job_id } => {
+                let owns_job = self.queued_cancels.read().await.contains_key(&job_id)
+                    || self.active_controls.read().await.contains_key(&job_id);
+                if owns_job {
+                    debug!(job_id = %job_id, "applying cross-replica Cancel command");
+                    self.cancelled_jobs.write().await.insert(job_id);
+                    if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
+                        tok.cancel();
+                    }
+                    if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
+                        ctrl.cancel.cancel();
+                    }
+                    let _ = self.runner.cancel(job_id).await;
+                }
+            }
+            ControlCommand::Pause { job_id } => {
+                if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
+                    debug!(job_id = %job_id, "applying cross-replica Pause command");
+                    let _ = ctrl.pause_tx.send(true);
+                }
+            }
+            ControlCommand::Unpause { job_id } => {
+                if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
+                    debug!(job_id = %job_id, "applying cross-replica Unpause command");
+                    let _ = ctrl.pause_tx.send(false);
+                }
+            }
+            ControlCommand::Steer { job_id, message } => {
+                let tx = self
+                    .active_controls
+                    .read()
+                    .await
+                    .get(&job_id)
+                    .map(|c| c.steer_tx.clone());
+                if let Some(tx) = tx {
+                    debug!(job_id = %job_id, "applying cross-replica Steer command");
+                    let _ = tx.send(message).await;
+                }
+            }
+            ControlCommand::ResolveApproval {
+                job_id,
+                request_id,
+                approved,
+                note,
+            } => {
+                let sender = {
+                    let mut map = self.pending_approvals.write().await;
+                    map.remove(&(job_id, request_id))
+                };
+                if let Some(sender) = sender {
+                    debug!(job_id = %job_id, approved, "applying cross-replica ResolveApproval command");
+                    let _ = sender.send(ApprovalDecision { approved, note });
+                }
+            }
+        }
+    }
+
+    /// Runs retention pruning for expired terminal jobs and orphaned local worktree garbage collection.
+    /// Returns `(jobs_pruned, worktrees_pruned)`.
+    pub async fn run_retention_and_gc(&self) -> (usize, usize) {
+        let mut jobs_pruned = 0usize;
+
+        if self.max_job_age.is_some() || self.max_jobs.is_some() {
+            let cutoff = self
+                .max_job_age
+                .and_then(|d| chrono::Duration::from_std(d).ok())
+                .map(|d| Utc::now() - d);
+            match self
+                .store
+                .list_expired_terminal_jobs(cutoff, self.max_jobs)
+                .await
+            {
+                Ok(expired) => {
+                    for job in expired {
+                        match self.delete_job(job.id).await {
+                            Ok(()) => {
+                                jobs_pruned += 1;
+                            }
+                            Err(e) => {
+                                warn!(job_id = %job.id, error = %e, "retention GC failed to delete expired job");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "retention GC failed to list expired jobs");
+                }
+            }
+        }
+
+        if jobs_pruned > 0 {
+            self.metrics.add_gc_jobs_pruned(jobs_pruned as u64);
+            info!(jobs_pruned, "retention GC pruned expired terminal jobs");
+        }
+
+        let mut worktrees_pruned = 0usize;
+        if let Some(local_runner) = &self.local_runner {
+            match self.store.list_jobs().await {
+                Ok(jobs) => {
+                    let known: HashSet<Uuid> = jobs.into_iter().map(|j| j.id).collect();
+                    worktrees_pruned = local_runner.gc_orphaned_worktrees(&known).await;
+                    if worktrees_pruned > 0 {
+                        self.metrics
+                            .add_gc_worktrees_pruned(worktrees_pruned as u64);
+                        info!(worktrees_pruned, "GC pruned orphaned local worktrees");
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "orphan worktree GC failed to list known jobs");
+                }
+            }
+        }
+
+        (jobs_pruned, worktrees_pruned)
+    }
+
+    /// Graceful server shutdown: cancels queued jobs, stops local child processes and marks local
+    /// active jobs interrupted, while leaving Kubernetes Pods running for startup reconciliation.
+    pub async fn shutdown(&self) {
+        // Cancel any jobs waiting in the local concurrency queue
+        let queued: Vec<CancellationToken> = {
+            let map = self.queued_cancels.read().await;
+            map.values().cloned().collect()
+        };
+        for tok in queued {
+            tok.cancel();
+        }
+
+        if self.runner_name == "k8s-pod" {
+            info!("k8s-pod mode: leaving active agent Pods running for startup reconciliation");
+            return;
+        }
+
+        // Cancel local active agents (Native/ACP) and local child processes
+        let active_ids: Vec<Uuid> = {
+            let map = self.active_controls.read().await;
+            for ctrl in map.values() {
+                ctrl.cancel.cancel();
+            }
+            map.keys().copied().collect()
+        };
+        for job_id in &active_ids {
+            let _ = self.runner.cancel(*job_id).await;
+        }
+
+        if let Ok(jobs) = self.store.list_jobs().await {
+            for job in jobs.into_iter().filter(|j| j.status.is_active()) {
+                let _ = self.runner.cancel(job.id).await;
+            }
+        }
+
+        if !self.store.is_cluster_backed() {
+            let _ = self
+                .store
+                .mark_interrupted_jobs_with_options(
+                    &[],
+                    None,
+                    "Interrupted by graceful server shutdown",
+                )
+                .await;
+        }
     }
 
     /// Opens a runner-native remote terminal (e.g. Kubernetes `pods/exec`) if supported by the
@@ -182,6 +496,10 @@ impl JobManager {
 
     pub fn store(&self) -> &JobStore {
         &self.store
+    }
+
+    pub fn runner(&self) -> &Arc<dyn JobRunner> {
+        &self.runner
     }
 
     pub fn runner_name(&self) -> &'static str {
@@ -206,6 +524,18 @@ impl JobManager {
 
     pub fn default_max_cost_usd(&self) -> Option<f64> {
         self.default_max_cost_usd
+    }
+
+    pub fn max_job_age_secs(&self) -> Option<u64> {
+        self.max_job_age.map(|d| d.as_secs())
+    }
+
+    pub fn max_jobs(&self) -> Option<usize> {
+        self.max_jobs
+    }
+
+    pub fn k8s_pvc_mounted(&self) -> bool {
+        self.k8s_pvc_mount_path.is_some()
     }
 
     fn verify_allowed_repo_path(&self, candidate: &Path) -> Result<()> {
@@ -256,6 +586,15 @@ impl JobManager {
             .await;
     }
 
+    async fn current_status(&self, job_id: Uuid) -> Option<JobStatus> {
+        self.store
+            .get_job(job_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|j| j.status)
+    }
+
     async fn persist_and_broadcast(&self, job_id: Uuid, payload: EventPayload) -> Result<JobEvent> {
         let redacted = self.redactor.redact_payload(payload);
         let event = self.store.append_event(job_id, redacted).await?;
@@ -293,31 +632,41 @@ impl JobManager {
                 });
 
                 // For non-native agents that emit UsageUpdated telemetry, enforce max_cost_usd
-                // by stopping the process when the budget is exceeded. (Native agent enforces
-                // its own budget cleanly with checkpoint preservation.)
-                if updated.agent != AgentKind::Native {
-                    if let (Some(current_cost), Some(max_cost)) = (cost, updated.max_cost_usd) {
-                        if max_cost > 0.0
-                            && current_cost >= max_cost
-                            && !self.is_cancelled(job_id).await
+                // and max_turns guardrails by stopping the process when a budget is reached.
+                // (Native agent enforces its own guardrails cleanly with checkpoint preservation.)
+                if updated.agent != AgentKind::Native && !self.is_cancelled(job_id).await {
+                    let cost_exceeded = match (cost, updated.max_cost_usd) {
+                        (Some(current_cost), Some(max_cost))
+                            if max_cost > 0.0 && current_cost >= max_cost =>
                         {
-                            self.cancelled_jobs.write().await.insert(job_id);
-                            let _ = self
-                                .persist_and_broadcast(
-                                    job_id,
-                                    EventPayload::SystemNotice {
-                                        level: NoticeLevel::Warn,
-                                        message: format!(
-                                            "Cost budget reached (${current_cost:.4} >= ${max_cost:.4}) — stopping job"
-                                        ),
-                                    },
-                                )
-                                .await;
-                            if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
-                                ctrl.cancel.cancel();
-                            }
-                            let _ = self.runner.cancel(job_id).await;
+                            Some(format!(
+                                "Cost budget reached (${current_cost:.4} >= ${max_cost:.4}) — stopping job"
+                            ))
                         }
+                        _ => None,
+                    };
+
+                    let turns_exceeded = updated.max_turns.and_then(|max_turns| {
+                        (max_turns > 0 && turns >= max_turns).then(|| {
+                            format!("Turn limit reached ({turns} >= {max_turns}) — stopping job")
+                        })
+                    });
+
+                    if let Some(reason) = cost_exceeded.or(turns_exceeded) {
+                        self.cancelled_jobs.write().await.insert(job_id);
+                        let _ = self
+                            .persist_and_broadcast(
+                                job_id,
+                                EventPayload::SystemNotice {
+                                    level: NoticeLevel::Warn,
+                                    message: reason,
+                                },
+                            )
+                            .await;
+                        if let Some(ctrl) = self.active_controls.read().await.get(&job_id) {
+                            ctrl.cancel.cancel();
+                        }
+                        let _ = self.runner.cancel(job_id).await;
                     }
                 }
             }
@@ -365,19 +714,26 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub async fn resolve_job_workspace(&self, job_id: Uuid) -> Result<PathBuf> {
-        if self.runner_name == "k8s-pod" {
-            return Err(BurlError::InvalidRequest(
-                "host workspace and PTY access is disabled when running in k8s-pod mode"
-                    .to_string(),
-            ));
-        }
-
+    /// Resolves how to access a job's workspace for file browsing, editing, and git operations:
+    /// - Local worktree mode: returns `WorkspaceTarget::Local(path)`.
+    /// - K8s mode with mounted shared RWX PVC (`--k8s-pvc-mount-path`): returns `WorkspaceTarget::Local(<mount>/job-<short12>)` if present on disk.
+    /// - K8s mode fallback: returns `WorkspaceTarget::RemoteExec(job_id)` via `pods/exec`.
+    pub async fn resolve_job_workspace_target(&self, job_id: Uuid) -> Result<WorkspaceTarget> {
         let job = self
             .store
             .get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))?;
+
+        if self.runner_name == "k8s-pod" {
+            if let Some(pvc_mount) = &self.k8s_pvc_mount_path {
+                let job_dir = pvc_mount.join(workspace_subpath_for_job(job_id));
+                if job_dir.is_dir() {
+                    return Ok(WorkspaceTarget::Local(job_dir));
+                }
+            }
+            return Ok(WorkspaceTarget::RemoteExec(job_id));
+        }
 
         let has_provisioned_ws = job
             .workspace_path
@@ -402,7 +758,17 @@ impl JobManager {
             )));
         }
 
-        Ok(path)
+        Ok(WorkspaceTarget::Local(path))
+    }
+
+    pub async fn resolve_job_workspace(&self, job_id: Uuid) -> Result<PathBuf> {
+        match self.resolve_job_workspace_target(job_id).await? {
+            WorkspaceTarget::Local(p) => Ok(p),
+            WorkspaceTarget::RemoteExec(_) => Err(BurlError::InvalidRequest(
+                "host workspace and PTY access is disabled when running in k8s-pod mode"
+                    .to_string(),
+            )),
+        }
     }
 
     pub async fn create_and_start_job(self: &Arc<Self>, req: CreateJobRequest) -> Result<Job> {
@@ -609,14 +975,29 @@ impl JobManager {
             )));
         }
 
-        let controls = self.active_controls.read().await;
-        let ctrl = controls.get(&job_id).ok_or_else(|| {
-            BurlError::InvalidRequest(
-                "pause is supported for Native Rust and ACP agent runs".to_string(),
-            )
-        })?;
-        let _ = ctrl.pause_tx.send(true);
-        drop(controls);
+        let handled_locally = {
+            let controls = self.active_controls.read().await;
+            if let Some(ctrl) = controls.get(&job_id) {
+                let _ = ctrl.pause_tx.send(true);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !handled_locally {
+            if self.store.is_cluster_backed()
+                && matches!(job.agent, AgentKind::Native | AgentKind::Acp)
+            {
+                self.store
+                    .publish_control_command(&ControlCommand::Pause { job_id })
+                    .await?;
+            } else {
+                return Err(BurlError::InvalidRequest(
+                    "pause is supported for Native Rust and ACP agent runs".to_string(),
+                ));
+            }
+        }
 
         self.transition_status(
             job_id,
@@ -643,11 +1024,21 @@ impl JobManager {
             )));
         }
 
-        let controls = self.active_controls.read().await;
-        if let Some(ctrl) = controls.get(&job_id) {
-            let _ = ctrl.pause_tx.send(false);
+        let handled_locally = {
+            let controls = self.active_controls.read().await;
+            if let Some(ctrl) = controls.get(&job_id) {
+                let _ = ctrl.pause_tx.send(false);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !handled_locally && self.store.is_cluster_backed() {
+            self.store
+                .publish_control_command(&ControlCommand::Unpause { job_id })
+                .await?;
         }
-        drop(controls);
 
         self.transition_status(
             job_id,
@@ -680,22 +1071,29 @@ impl JobManager {
             ));
         }
 
-        let tx = {
+        let local_tx = {
             let controls = self.active_controls.read().await;
-            controls
-                .get(&job_id)
-                .map(|c| c.steer_tx.clone())
-                .ok_or_else(|| {
-                    BurlError::InvalidRequest(
-                        "mid-run steering is supported for Native Rust and ACP agent runs"
-                            .to_string(),
-                    )
-                })?
+            controls.get(&job_id).map(|c| c.steer_tx.clone())
         };
 
-        tx.send(message.clone())
-            .await
-            .map_err(|_| BurlError::InvalidState("agent steering channel closed".to_string()))?;
+        if let Some(tx) = local_tx {
+            tx.send(message.clone())
+                .await
+                .map_err(|_| BurlError::InvalidState("agent steering channel closed".to_string()))?;
+        } else if self.store.is_cluster_backed()
+            && matches!(job.agent, AgentKind::Native | AgentKind::Acp)
+        {
+            self.store
+                .publish_control_command(&ControlCommand::Steer {
+                    job_id,
+                    message: message.clone(),
+                })
+                .await?;
+        } else {
+            return Err(BurlError::InvalidRequest(
+                "mid-run steering is supported for Native Rust and ACP agent runs".to_string(),
+            ));
+        }
 
         let _ = self
             .emit_event(job_id, EventPayload::SteeringInjected { message })
@@ -713,35 +1111,47 @@ impl JobManager {
         request_id: String,
         req: ApprovalDecisionRequest,
     ) -> Result<Job> {
-        let sender = {
+        let local_sender = {
             let mut map = self.pending_approvals.write().await;
             map.remove(&(job_id, request_id.clone()))
-        }
-        .ok_or_else(|| {
-            BurlError::InvalidState(format!("no pending approval request '{request_id}'"))
-        })?;
-
-        let _ = self
-            .emit_event(
-                job_id,
-                EventPayload::ApprovalResolved {
-                    request_id: request_id.clone(),
-                    approved: req.approved,
-                    note: req.note.clone(),
-                },
-            )
-            .await;
-
-        let _ = sender.send(ApprovalDecision {
-            approved: req.approved,
-            note: req.note,
-        });
+        };
 
         let job = self
             .store
             .get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))?;
+
+        if let Some(sender) = local_sender {
+            let _ = sender.send(ApprovalDecision {
+                approved: req.approved,
+                note: req.note.clone(),
+            });
+        } else if self.store.is_cluster_backed() && job.status == JobStatus::WaitingForInput {
+            self.store
+                .publish_control_command(&ControlCommand::ResolveApproval {
+                    job_id,
+                    request_id: request_id.clone(),
+                    approved: req.approved,
+                    note: req.note.clone(),
+                })
+                .await?;
+        } else {
+            return Err(BurlError::InvalidState(format!(
+                "no pending approval request '{request_id}'"
+            )));
+        }
+
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::ApprovalResolved {
+                    request_id,
+                    approved: req.approved,
+                    note: req.note,
+                },
+            )
+            .await;
 
         if job.status == JobStatus::WaitingForInput {
             return self
@@ -938,6 +1348,7 @@ impl JobManager {
                     job_id,
                     path,
                     repo_root: Some(PathBuf::from(&job.repo_path)),
+                    base_branch: job.base_branch.clone(),
                     branch: job.worktree_branch.clone(),
                     is_worktree: job.worktree_branch.is_some(),
                     note: Some("Reusing existing job workspace for checkpoint resume.".to_string()),
@@ -958,6 +1369,7 @@ impl JobManager {
                 match self.runner.provision(&run_spec).await {
                     Ok(h) => h,
                     Err(e) => {
+                        self.metrics.inc_runner_error();
                         let msg = e.to_string();
                         let _ = self
                             .emit_event(
@@ -1162,13 +1574,14 @@ impl JobManager {
         join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
     ) {
         let was_cancelled = self.is_cancelled(job_id).await;
+        let prior = self.current_status(job_id).await.or(Some(JobStatus::Running));
         match join_res {
             Ok(Ok(())) => {
                 if was_cancelled {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Cancelled,
                             Some("Job cancelled by user".to_string()),
                             None,
@@ -1179,7 +1592,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Succeeded,
                             Some("Agent completed successfully".to_string()),
                             Some(0),
@@ -1193,7 +1606,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Cancelled,
                             Some("Job cancelled by user".to_string()),
                             None,
@@ -1201,6 +1614,7 @@ impl JobManager {
                         )
                         .await;
                 } else {
+                    self.metrics.inc_runner_error();
                     let msg = e.to_string();
                     let _ = self
                         .emit_event(
@@ -1214,7 +1628,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Failed,
                             Some(msg.clone()),
                             Some(1),
@@ -1224,11 +1638,12 @@ impl JobManager {
                 }
             }
             Err(e) => {
+                self.metrics.inc_runner_error();
                 let msg = format!("Agent task panicked: {e}");
                 let _ = self
                     .transition_status(
                         job_id,
-                        Some(JobStatus::Running),
+                        prior,
                         JobStatus::Failed,
                         Some(msg.clone()),
                         Some(1),
@@ -1241,9 +1656,15 @@ impl JobManager {
 
     async fn execute_cli_job(&self, job: &Job, handle: &WorkspaceHandle) {
         let job_id = job.id;
-        let launch_spec = match burl_agent::build_launch_spec(job, handle.path.clone()) {
+        let resolve_locally = self.runner_name != "k8s-pod";
+        let launch_spec = match burl_agent::build_launch_spec_with_resolution(
+            job,
+            handle.path.clone(),
+            resolve_locally,
+        ) {
             Ok(spec) => spec,
             Err(e) => {
+                self.metrics.inc_runner_error();
                 let msg = e.to_string();
                 let _ = self
                     .emit_event(
@@ -1282,9 +1703,10 @@ impl JobManager {
             )
             .await;
 
-        let mut running = match self.runner.start(handle, launch_spec).await {
+        let running = match self.runner.start(handle, launch_spec).await {
             Ok(proc_handle) => proc_handle,
             Err(e) => {
+                self.metrics.inc_runner_error();
                 let msg = e.to_string();
                 let _ = self
                     .emit_event(
@@ -1320,8 +1742,15 @@ impl JobManager {
             )
             .await;
 
+        self.consume_running_process(job, running).await;
+    }
+
+    /// Streams output chunks from a running process (freshly started or re-attached on K8s startup
+    /// reconciliation), coalescing token deltas and finalizing exit status cleanly.
+    async fn consume_running_process(&self, job: &Job, mut running: RunningProcess) {
+        let job_id = job.id;
         let mut delta_buf = DeltaCoalescer::default();
-        let mut flush_tick = tokio::time::interval(std::time::Duration::from_millis(60));
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(60));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -1370,6 +1799,7 @@ impl JobManager {
 
         let exit_res = running.exit_rx.await;
         let was_cancelled = self.is_cancelled(job_id).await;
+        let prior = self.current_status(job_id).await.or(Some(JobStatus::Running));
 
         match exit_res {
             Ok(Ok(code)) => {
@@ -1377,7 +1807,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Cancelled,
                             Some("Job cancelled by user".to_string()),
                             code,
@@ -1388,7 +1818,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Succeeded,
                             Some("Completed with exit code 0".to_string()),
                             code,
@@ -1403,7 +1833,7 @@ impl JobManager {
                     let _ = self
                         .transition_status(
                             job_id,
-                            Some(JobStatus::Running),
+                            prior,
                             JobStatus::Failed,
                             Some(msg.clone()),
                             code,
@@ -1413,11 +1843,12 @@ impl JobManager {
                 }
             }
             Ok(Err(e)) => {
+                self.metrics.inc_runner_error();
                 let msg = format!("Process wait failed: {e}");
                 let _ = self
                     .transition_status(
                         job_id,
-                        Some(JobStatus::Running),
+                        prior,
                         JobStatus::Failed,
                         Some(msg.clone()),
                         None,
@@ -1426,11 +1857,12 @@ impl JobManager {
                     .await;
             }
             Err(_) => {
+                self.metrics.inc_runner_error();
                 let msg = "Process monitor channel closed unexpectedly".to_string();
                 let _ = self
                     .transition_status(
                         job_id,
-                        Some(JobStatus::Running),
+                        prior,
                         JobStatus::Failed,
                         Some(msg.clone()),
                         None,
@@ -1474,6 +1906,13 @@ impl JobManager {
             ctrl.cancel.cancel();
         }
         self.runner.cancel(job_id).await?;
+
+        if self.store.is_cluster_backed() {
+            let _ = self
+                .store
+                .publish_control_command(&ControlCommand::Cancel { job_id })
+                .await;
+        }
 
         self.store
             .get_job(job_id)
@@ -1519,9 +1958,40 @@ impl JobManager {
 
         self.pty.close(job_id).await;
 
-        let handle = self.workspaces.write().await.remove(&job_id);
+        let handle = match self.workspaces.write().await.remove(&job_id) {
+            Some(h) => Some(h),
+            None => {
+                // Reconstruct workspace handle from persisted DB metadata so post-restart deletes
+                // still remove git worktrees/branches and Kubernetes pods cleanly.
+                let ws_path = job
+                    .workspace_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                ws_path.map(|path| WorkspaceHandle {
+                    job_id,
+                    path,
+                    repo_root: Some(PathBuf::from(&job.repo_path)),
+                    base_branch: job.base_branch.clone(),
+                    branch: job.worktree_branch.clone(),
+                    is_worktree: self.runner_name != "k8s-pod" && job.worktree_branch.is_some(),
+                    note: None,
+                })
+            }
+        };
+
         if let Some(h) = handle {
             let _ = self.runner.cleanup(&h).await;
+        }
+
+        // In k8s-pod mode with a mounted shared PVC, clean up the per-job subPath directory.
+        if self.runner_name == "k8s-pod" {
+            if let Some(pvc_mount) = &self.k8s_pvc_mount_path {
+                let job_dir = pvc_mount.join(workspace_subpath_for_job(job_id));
+                if job_dir.is_dir() {
+                    let _ = tokio::fs::remove_dir_all(&job_dir).await;
+                }
+            }
         }
 
         self.job_channels.write().await.remove(&job_id);

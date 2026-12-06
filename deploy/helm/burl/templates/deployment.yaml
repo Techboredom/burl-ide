@@ -13,8 +13,20 @@ spec:
     metadata:
       labels:
         {{- include "burl.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.podAnnotations .Values.metrics.prometheusScrape }}
+      annotations:
+        {{- if .Values.metrics.prometheusScrape }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.service.targetPort | quote }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "burl.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ add (int (default 15 .Values.config.shutdownGraceSecs)) 15 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -48,6 +60,18 @@ spec:
               value: {{ .Values.config.k8s.memoryRequest | quote }}
             - name: BURL_K8S_MEMORY_LIMIT
               value: {{ .Values.config.k8s.memoryLimit | quote }}
+            - name: BURL_MAX_CONCURRENT_JOBS
+              value: {{ default 4 .Values.config.maxConcurrentJobs | quote }}
+            - name: BURL_GC_INTERVAL_SECS
+              value: {{ default 300 .Values.config.gcIntervalSecs | quote }}
+            - name: BURL_RATE_LIMIT_RPS
+              value: {{ default 0 .Values.config.rateLimitRps | quote }}
+            - name: BURL_RATE_LIMIT_BURST
+              value: {{ default 60 .Values.config.rateLimitBurst | quote }}
+            - name: BURL_SHUTDOWN_GRACE_SECS
+              value: {{ default 15 .Values.config.shutdownGraceSecs | quote }}
+            - name: BURL_METRICS_PUBLIC
+              value: {{ default false .Values.metrics.public | quote }}
             {{- if .Values.config.defaultRepo }}
             - name: BURL_DEFAULT_REPO
               value: {{ .Values.config.defaultRepo | quote }}
@@ -60,6 +84,30 @@ spec:
             - name: BURL_TRUSTED_AUTH_HEADER
               value: {{ .Values.config.trustedAuthHeader | quote }}
             {{- end }}
+            {{- if .Values.config.trustedProxyIps }}
+            - name: BURL_TRUSTED_PROXY_IPS
+              value: {{ .Values.config.trustedProxyIps | quote }}
+            {{- end }}
+            {{- if .Values.config.corsAllowedOrigins }}
+            - name: BURL_CORS_ALLOWED_ORIGINS
+              value: {{ .Values.config.corsAllowedOrigins | quote }}
+            {{- end }}
+            {{- if .Values.config.defaultMaxTurns }}
+            - name: BURL_DEFAULT_MAX_TURNS
+              value: {{ .Values.config.defaultMaxTurns | quote }}
+            {{- end }}
+            {{- if .Values.config.defaultMaxCostUsd }}
+            - name: BURL_DEFAULT_MAX_COST_USD
+              value: {{ .Values.config.defaultMaxCostUsd | quote }}
+            {{- end }}
+            {{- if .Values.config.maxJobAge }}
+            - name: BURL_MAX_JOB_AGE
+              value: {{ .Values.config.maxJobAge | quote }}
+            {{- end }}
+            {{- if .Values.config.maxJobs }}
+            - name: BURL_MAX_JOBS
+              value: {{ .Values.config.maxJobs | quote }}
+            {{- end }}
             {{- if .Values.config.k8s.serviceAccount }}
             - name: BURL_K8S_SERVICE_ACCOUNT
               value: {{ .Values.config.k8s.serviceAccount | quote }}
@@ -71,20 +119,29 @@ spec:
             {{- if .Values.config.k8s.pvcName }}
             - name: BURL_K8S_PVC_NAME
               value: {{ .Values.config.k8s.pvcName | quote }}
+            {{- if .Values.config.k8s.mountPvcOnServer }}
+            - name: BURL_K8S_PVC_MOUNT_PATH
+              value: "/var/lib/burl/workspaces"
+            {{- end }}
             {{- end }}
           envFrom:
             - secretRef:
                 name: {{ include "burl.secretName" . }}
                 optional: true
+          {{- if and .Values.config.k8s.pvcName .Values.config.k8s.mountPvcOnServer }}
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/burl/workspaces
+          {{- end }}
           livenessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/health/live
               port: http
             initialDelaySeconds: 5
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/health/ready
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
@@ -95,3 +152,9 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      {{- if and .Values.config.k8s.pvcName .Values.config.k8s.mountPvcOnServer }}
+      volumes:
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: {{ .Values.config.k8s.pvcName }}
+      {{- end }}

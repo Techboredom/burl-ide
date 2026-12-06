@@ -26,8 +26,10 @@ impl SecretRedactor {
         // Automatically capture sensitive process environment variables
         for env_key in [
             "BURL_TOKEN",
+            "BURL_WEBHOOK_URL",
             "BURL_WEBHOOK_SECRET",
             "BURL_DATABASE_URL",
+            "POSTGRES_PASSWORD",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "BURL_LLM_API_KEY",

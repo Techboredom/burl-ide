@@ -103,22 +103,35 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
     }
 }
 
-/// Resolves the executable path for an agent preset, checking explicit override,
+fn env_var_for_kind(kind: AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::ClaudeCode => Some("BURL_CLAUDE_BIN"),
+        AgentKind::OpenCode => Some("BURL_OPENCODE_BIN"),
+        AgentKind::Pi => Some("BURL_PI_BIN"),
+        AgentKind::Antigravity => Some("BURL_ANTIGRAVITY_BIN"),
+        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => None,
+    }
+}
+
+fn default_binary_for_kind(kind: AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::ClaudeCode => Some("claude"),
+        AgentKind::OpenCode => Some("opencode"),
+        AgentKind::Pi => Some("pi"),
+        AgentKind::Antigravity => Some("agy"),
+        AgentKind::CustomShell => Some("/bin/sh"),
+        AgentKind::Acp | AgentKind::Native => None,
+    }
+}
+
+/// Resolves the executable path for an agent preset on the local host, checking explicit override,
 /// `BURL_<AGENT>_BIN` env var, and system `PATH`.
 pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<PathBuf> {
     if let Some(custom) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
         return find_executable(custom);
     }
 
-    let env_key = match kind {
-        AgentKind::ClaudeCode => Some("BURL_CLAUDE_BIN"),
-        AgentKind::OpenCode => Some("BURL_OPENCODE_BIN"),
-        AgentKind::Pi => Some("BURL_PI_BIN"),
-        AgentKind::Antigravity => Some("BURL_ANTIGRAVITY_BIN"),
-        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => None,
-    };
-
-    if let Some(key) = env_key {
+    if let Some(key) = env_var_for_kind(kind) {
         if let Ok(val) = env::var(key) {
             if let Some(found) = find_executable(&val) {
                 return Some(found);
@@ -144,16 +157,51 @@ pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<Pat
     None
 }
 
+/// Resolves the executable program name for a remote runner (e.g. Kubernetes agent Pod)
+/// without probing the control-plane host filesystem.
+pub fn resolve_remote_program(kind: AgentKind, override_bin: Option<&str>) -> Option<String> {
+    if let Some(custom) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(custom.to_string());
+    }
+    if let Some(key) = env_var_for_kind(kind) {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    default_binary_for_kind(kind).map(ToString::to_string)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_executable(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.components().count() > 1 || candidate.is_absolute() {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
     }
 
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let full = dir.join(name);
-        if full.is_file() {
+        if is_executable_file(&full) {
             return Some(full);
         }
     }
@@ -169,8 +217,23 @@ fn safe_cli_prompt_arg(prompt: &str) -> String {
     }
 }
 
-/// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`.
+/// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`,
+/// probing the local host `PATH` for the agent binary.
 pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec> {
+    build_launch_spec_with_resolution(job, workspace_dir, true)
+}
+
+/// Builds a concrete `LaunchSpec` for executing an external CLI `Job` inside `workspace_dir`.
+///
+/// When `resolve_locally` is `true` (e.g. `local-worktree` runner), the binary is resolved on the
+/// control-plane host's `PATH`. When `resolve_locally` is `false` (e.g. `k8s-pod` runner), the
+/// program name (`command_override`, `BURL_*_BIN`, or preset default) is passed through directly so
+/// it resolves inside the remote agent container image.
+pub fn build_launch_spec_with_resolution(
+    job: &Job,
+    workspace_dir: PathBuf,
+    resolve_locally: bool,
+) -> Result<LaunchSpec> {
     let mut env_vars = HashMap::new();
     env_vars.insert("BURL_JOB_ID".to_string(), job.id.to_string());
     env_vars.insert("BURL_AGENT".to_string(), job.agent.as_str().to_string());
@@ -219,12 +282,31 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
         None => None,
     };
 
-    let binary = resolve_binary(job.agent, job.command_override.as_deref()).ok_or_else(|| {
-        BurlError::Agent(format!(
-            "agent '{}' executable not found on PATH (set command_override or BURL_*_BIN env var)",
-            job.agent
-        ))
-    })?;
+    let program = if resolve_locally {
+        resolve_binary(job.agent, job.command_override.as_deref())
+            .map(|p| p.display().to_string())
+            .ok_or_else(|| {
+                BurlError::Agent(format!(
+                    "agent '{}' executable not found on PATH (set command_override or BURL_*_BIN env var)",
+                    job.agent
+                ))
+            })?
+    } else {
+        let prog = resolve_remote_program(job.agent, job.command_override.as_deref()).ok_or_else(
+            || {
+                BurlError::Agent(format!(
+                    "agent '{}' has no executable configured for remote runner",
+                    job.agent
+                ))
+            },
+        )?;
+        if prog.starts_with('-') || prog.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(BurlError::InvalidRequest(format!(
+                "invalid command_override binary '{prog}'"
+            )));
+        }
+        prog
+    };
 
     let prompt_arg = safe_cli_prompt_arg(&job.prompt);
 
@@ -241,6 +323,10 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
             if let Some(model) = validated_model {
                 a.push("--model".to_string());
                 a.push(model);
+            }
+            if let Some(max_turns) = job.max_turns.filter(|&t| t > 0) {
+                a.push("--max-turns".to_string());
+                a.push(max_turns.to_string());
             }
             a
         }
@@ -285,7 +371,7 @@ pub fn build_launch_spec(job: &Job, workspace_dir: PathBuf) -> Result<LaunchSpec
     args.retain(|s| !s.is_empty());
 
     Ok(LaunchSpec {
-        program: binary.display().to_string(),
+        program,
         args,
         env: env_vars,
         cwd: workspace_dir,
@@ -782,6 +868,62 @@ fn extract_content_text(val: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burl_core::JobStatus;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    fn sample_job(agent: AgentKind) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            title: "Test job".to_string(),
+            prompt: "Fix unit tests".to_string(),
+            agent,
+            repo_path: "https://github.com/example/repo.git".to_string(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: None,
+            command_override: None,
+            model: Some("claude-sonnet-4-20250514".to_string()),
+            status: JobStatus::Queued,
+            exit_code: None,
+            error_message: None,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            last_seq: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: None,
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: Some(12),
+            max_cost_usd: None,
+        }
+    }
+
+    #[test]
+    fn builds_remote_launch_spec_without_local_binary_lookup() {
+        let job = sample_job(AgentKind::ClaudeCode);
+        let spec =
+            build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false).unwrap();
+        assert_eq!(spec.program, "claude");
+        assert!(spec.args.contains(&"--max-turns".to_string()));
+        assert!(spec.args.contains(&"12".to_string()));
+        assert!(spec.args.contains(&"--model".to_string()));
+
+        let mut custom = sample_job(AgentKind::Pi);
+        custom.command_override = Some("/opt/bin/pi-custom".to_string());
+        let pi_spec =
+            build_launch_spec_with_resolution(&custom, PathBuf::from("/workspace"), false).unwrap();
+        assert_eq!(pi_spec.program, "/opt/bin/pi-custom");
+
+        // Rejects flag-injected binary override in remote mode
+        custom.command_override = Some("--bad-flag".to_string());
+        assert!(
+            build_launch_spec_with_resolution(&custom, PathBuf::from("/workspace"), false).is_err()
+        );
+    }
 
     #[test]
     fn parses_claude_assistant_and_tool_use() {

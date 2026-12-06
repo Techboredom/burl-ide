@@ -1,3 +1,5 @@
+use crate::migrations::{self, AppliedMigration};
+use crate::StoreMetricsSnapshot;
 use burl_core::{
     AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, NoticeLevel, Result,
 };
@@ -5,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgListener, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -13,6 +16,10 @@ use uuid::Uuid;
 
 pub const PG_CHANNEL_JOB_EVENTS: &str = "burl_job_events";
 pub const PG_CHANNEL_DASHBOARD: &str = "burl_dashboard_events";
+pub const PG_CHANNEL_CONTROL: &str = "burl_control_commands";
+
+/// Max safe payload size for PostgreSQL `NOTIFY` (PG limit is 8000 bytes).
+const MAX_PG_NOTIFY_BYTES: usize = 7500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +27,33 @@ pub enum DashboardNotifyKind {
     JobCreated,
     JobUpdated,
     JobDeleted,
+}
+
+/// Cross-replica HITL and job-lifecycle control command delivered over PostgreSQL `LISTEN/NOTIFY`
+/// so actions (`cancel`, `pause`, `unpause`, `steer`, `resolve_approval`) succeed regardless of
+/// which `burl-server` replica receives the HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ControlCommand {
+    Cancel {
+        job_id: Uuid,
+    },
+    Pause {
+        job_id: Uuid,
+    },
+    Unpause {
+        job_id: Uuid,
+    },
+    Steer {
+        job_id: Uuid,
+        message: String,
+    },
+    ResolveApproval {
+        job_id: Uuid,
+        request_id: String,
+        approved: bool,
+        note: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +67,10 @@ pub enum StoreNotification {
         origin: Uuid,
         kind: DashboardNotifyKind,
         job_id: Uuid,
+    },
+    Control {
+        origin: Uuid,
+        command: ControlCommand,
     },
 }
 
@@ -48,6 +86,12 @@ struct DashboardNotifyPayload {
     origin: Uuid,
     kind: DashboardNotifyKind,
     job_id: Uuid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ControlNotifyPayload {
+    origin: Uuid,
+    command: ControlCommand,
 }
 
 pub fn encode_job_event_notify(origin: Uuid, job_id: Uuid, seq: u64) -> Result<String> {
@@ -72,6 +116,23 @@ pub fn encode_dashboard_notify(
     .map_err(|e| BurlError::Store(format!("serialize dashboard notify failed: {e}")))
 }
 
+pub fn encode_control_notify(origin: Uuid, command: &ControlCommand) -> Result<String> {
+    let encoded = serde_json::to_string(&ControlNotifyPayload {
+        origin,
+        command: command.clone(),
+    })
+    .map_err(|e| BurlError::Store(format!("serialize control command notify failed: {e}")))?;
+
+    if encoded.len() > MAX_PG_NOTIFY_BYTES {
+        return Err(BurlError::InvalidRequest(format!(
+            "control command payload exceeds cluster notification limit ({} > {} bytes)",
+            encoded.len(),
+            MAX_PG_NOTIFY_BYTES
+        )));
+    }
+    Ok(encoded)
+}
+
 pub fn parse_pg_notification(channel: &str, payload: &str) -> Option<StoreNotification> {
     match channel {
         PG_CHANNEL_JOB_EVENTS => {
@@ -88,6 +149,13 @@ pub fn parse_pg_notification(channel: &str, payload: &str) -> Option<StoreNotifi
                 origin: p.origin,
                 kind: p.kind,
                 job_id: p.job_id,
+            })
+        }
+        PG_CHANNEL_CONTROL => {
+            let p: ControlNotifyPayload = serde_json::from_str(payload).ok()?;
+            Some(StoreNotification::Control {
+                origin: p.origin,
+                command: p.command,
             })
         }
         _ => None,
@@ -112,7 +180,7 @@ impl PostgresStore {
             pool,
             origin_id: Uuid::new_v4(),
         };
-        store.init_schema().await?;
+        migrations::run_postgres_migrations(&store.pool).await?;
         Ok(store)
     }
 
@@ -120,8 +188,32 @@ impl PostgresStore {
         self.origin_id
     }
 
-    /// Spawns a resilient PostgreSQL `LISTEN` task forwarding cross-replica job and
-    /// dashboard notifications (filtering out notifications emitted by this replica).
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| BurlError::Store(format!("postgres health ping failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
+        migrations::list_postgres_migrations(&self.pool).await
+    }
+
+    /// Publishes a live control command to peer replicas via `burl_control_commands`.
+    pub async fn publish_control_command(&self, command: &ControlCommand) -> Result<()> {
+        let payload = encode_control_notify(self.origin_id, command)?;
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(PG_CHANNEL_CONTROL)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| BurlError::Store(format!("postgres pg_notify control failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Spawns a resilient PostgreSQL `LISTEN` task forwarding cross-replica job,
+    /// dashboard, and control notifications (filtering out notifications emitted by this replica).
     pub fn spawn_listener(&self) -> mpsc::Receiver<StoreNotification> {
         let (tx, rx) = mpsc::channel::<StoreNotification>(1024);
         let pool = self.pool.clone();
@@ -136,7 +228,11 @@ impl PostgresStore {
                 match PgListener::connect_with(&pool).await {
                     Ok(mut listener) => {
                         if let Err(e) = listener
-                            .listen_all([PG_CHANNEL_JOB_EVENTS, PG_CHANNEL_DASHBOARD])
+                            .listen_all([
+                                PG_CHANNEL_JOB_EVENTS,
+                                PG_CHANNEL_DASHBOARD,
+                                PG_CHANNEL_CONTROL,
+                            ])
                             .await
                         {
                             warn!(error = %e, "failed to subscribe to PostgreSQL LISTEN channels");
@@ -147,7 +243,7 @@ impl PostgresStore {
                         backoff_ms = 500;
                         info!(
                             replica = %self_origin,
-                            channels = ?[PG_CHANNEL_JOB_EVENTS, PG_CHANNEL_DASHBOARD],
+                            channels = ?[PG_CHANNEL_JOB_EVENTS, PG_CHANNEL_DASHBOARD, PG_CHANNEL_CONTROL],
                             "PostgreSQL LISTEN/NOTIFY cross-replica subscriber active"
                         );
 
@@ -165,7 +261,8 @@ impl PostgresStore {
                                     };
                                     let origin = match &parsed {
                                         StoreNotification::JobEvent { origin, .. }
-                                        | StoreNotification::Dashboard { origin, .. } => *origin,
+                                        | StoreNotification::Dashboard { origin, .. }
+                                        | StoreNotification::Control { origin, .. } => *origin,
                                     };
                                     if origin == self_origin {
                                         continue;
@@ -205,87 +302,6 @@ impl PostgresStore {
         {
             debug!(job_id = %job_id, error = %e, "pg_notify dashboard event failed");
         }
-    }
-
-    async fn init_schema(&self) -> Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY NOT NULL,
-                title TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                agent TEXT NOT NULL,
-                repo_path TEXT NOT NULL,
-                base_branch TEXT,
-                worktree_branch TEXT,
-                workspace_path TEXT,
-                command_override TEXT,
-                model TEXT,
-                status TEXT NOT NULL,
-                exit_code INTEGER,
-                error_message TEXT,
-                created_at TEXT NOT NULL,
-                started_at TEXT,
-                finished_at TEXT,
-                last_seq BIGINT NOT NULL DEFAULT 0,
-                turns INTEGER NOT NULL DEFAULT 0,
-                input_tokens BIGINT NOT NULL DEFAULT 0,
-                output_tokens BIGINT NOT NULL DEFAULT 0,
-                estimated_cost_usd DOUBLE PRECISION,
-                checkpoint_json TEXT,
-                require_approval BOOLEAN NOT NULL DEFAULT FALSE,
-                max_turns INTEGER,
-                max_cost_usd DOUBLE PRECISION
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init postgres jobs table failed: {e}")))?;
-
-        let migrations = [
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS turns INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS input_tokens BIGINT NOT NULL DEFAULT 0",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS output_tokens BIGINT NOT NULL DEFAULT 0",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS checkpoint_json TEXT",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS require_approval BOOLEAN NOT NULL DEFAULT FALSE",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_turns INTEGER",
-            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_cost_usd DOUBLE PRECISION",
-        ];
-
-        for ddl in migrations {
-            sqlx::query(ddl)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| BurlError::Store(format!("postgres migration failed: {e}")))?;
-        }
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS job_events (
-                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                seq BIGINT NOT NULL,
-                ts TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                PRIMARY KEY (job_id, seq)
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init postgres job_events table failed: {e}")))?;
-
-        sqlx::query(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC)
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init postgres index failed: {e}")))?;
-
-        Ok(())
     }
 
     pub async fn create_job(&self, job: &Job) -> Result<()> {
@@ -380,6 +396,74 @@ impl PostgresStore {
         .map_err(|e| BurlError::Store(format!("postgres list_jobs failed: {e}")))?;
 
         rows.into_iter().map(pg_row_to_job).collect()
+    }
+
+    pub async fn list_expired_terminal_jobs(
+        &self,
+        cutoff: Option<DateTime<Utc>>,
+        max_terminal_jobs: Option<usize>,
+    ) -> Result<Vec<Job>> {
+        let jobs = self.list_jobs().await?;
+        Ok(crate::select_expired_terminal_jobs(
+            jobs,
+            cutoff,
+            max_terminal_jobs,
+        ))
+    }
+
+    pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                status,
+                COUNT(*)::BIGINT AS cnt,
+                COALESCE(SUM(input_tokens), 0)::BIGINT AS sum_in,
+                COALESCE(SUM(output_tokens), 0)::BIGINT AS sum_out,
+                COALESCE(SUM(estimated_cost_usd), 0.0)::DOUBLE PRECISION AS sum_cost
+            FROM jobs
+            GROUP BY status
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres metrics_snapshot failed: {e}")))?;
+
+        let mut by_status = BTreeMap::new();
+        let mut active_jobs = 0_u64;
+        let mut queued_jobs = 0_u64;
+        let mut total_input_tokens = 0_u64;
+        let mut total_output_tokens = 0_u64;
+        let mut total_estimated_cost_usd = 0.0_f64;
+
+        for row in rows {
+            let status_str: String = row.get("status");
+            let cnt = row.get::<i64, _>("cnt").max(0) as u64;
+            let sum_in = row.get::<i64, _>("sum_in").max(0) as u64;
+            let sum_out = row.get::<i64, _>("sum_out").max(0) as u64;
+            let sum_cost: f64 = row.get("sum_cost");
+
+            if let Ok(st) = JobStatus::from_str(&status_str) {
+                if st.is_active() {
+                    active_jobs += cnt;
+                }
+                if st == JobStatus::Queued {
+                    queued_jobs += cnt;
+                }
+            }
+            by_status.insert(status_str, cnt);
+            total_input_tokens += sum_in;
+            total_output_tokens += sum_out;
+            total_estimated_cost_usd += sum_cost;
+        }
+
+        Ok(StoreMetricsSnapshot {
+            by_status,
+            active_jobs,
+            queued_jobs,
+            total_input_tokens,
+            total_output_tokens,
+            total_estimated_cost_usd,
+        })
     }
 
     pub async fn update_job_workspace(
@@ -627,42 +711,64 @@ impl PostgresStore {
     }
 
     pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
+        self.mark_interrupted_jobs_with_options(
+            keep_active_ids,
+            None,
+            "Server restarted before job completed",
+        )
+        .await
+    }
+
+    pub async fn mark_interrupted_jobs_with_options(
+        &self,
+        keep_active_ids: &[Uuid],
+        min_age_secs: Option<i64>,
+        message: &str,
+    ) -> Result<Vec<Job>> {
+        let now = Utc::now();
         let jobs = self.list_jobs().await?;
         let mut updated = Vec::new();
         for job in jobs {
-            if job.status.is_active() && !keep_active_ids.contains(&job.id) {
-                let msg = "Server restarted before job completed".to_string();
-                let _ = self
-                    .append_event(
-                        job.id,
-                        EventPayload::SystemNotice {
-                            level: NoticeLevel::Warn,
-                            message: msg.clone(),
-                        },
-                    )
-                    .await;
-                let _ = self
-                    .append_event(
-                        job.id,
-                        EventPayload::StatusChanged {
-                            from: Some(job.status),
-                            to: JobStatus::Failed,
-                            message: Some(msg.clone()),
-                        },
-                    )
-                    .await;
-                let finished = self
-                    .update_job_status(
-                        job.id,
-                        JobStatus::Failed,
-                        None,
-                        Some(Utc::now()),
-                        None,
-                        Some(&msg),
-                    )
-                    .await?;
-                updated.push(finished);
+            if !job.status.is_active() || keep_active_ids.contains(&job.id) {
+                continue;
             }
+            if let Some(min_age) = min_age_secs {
+                let ref_ts = job.started_at.unwrap_or(job.created_at);
+                if (now - ref_ts).num_seconds() < min_age {
+                    continue;
+                }
+            }
+            let msg = message.to_string();
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    },
+                )
+                .await;
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::StatusChanged {
+                        from: Some(job.status),
+                        to: JobStatus::Failed,
+                        message: Some(msg.clone()),
+                    },
+                )
+                .await;
+            let finished = self
+                .update_job_status(
+                    job.id,
+                    JobStatus::Failed,
+                    None,
+                    Some(Utc::now()),
+                    None,
+                    Some(&msg),
+                )
+                .await?;
+            updated.push(finished);
         }
         Ok(updated)
     }
@@ -747,7 +853,10 @@ mod tests {
         let job_id = Uuid::new_v4();
 
         let ev_payload = encode_job_event_notify(origin, job_id, 42).unwrap();
-        assert!(ev_payload.len() < 256, "notify payload must stay compact: {ev_payload}");
+        assert!(
+            ev_payload.len() < 256,
+            "notify payload must stay compact: {ev_payload}"
+        );
         let parsed = parse_pg_notification(PG_CHANNEL_JOB_EVENTS, &ev_payload).unwrap();
         assert_eq!(
             parsed,
@@ -770,6 +879,42 @@ mod tests {
                 job_id,
             }
         );
+
+        let ctrl_cmd = ControlCommand::ResolveApproval {
+            job_id,
+            request_id: "req-1".to_string(),
+            approved: true,
+            note: Some("Looks safe".to_string()),
+        };
+        let ctrl_payload = encode_control_notify(origin, &ctrl_cmd).unwrap();
+        let parsed_ctrl = parse_pg_notification(PG_CHANNEL_CONTROL, &ctrl_payload).unwrap();
+        assert_eq!(
+            parsed_ctrl,
+            StoreNotification::Control {
+                origin,
+                command: ctrl_cmd,
+            }
+        );
+
+        let steer_cmd = ControlCommand::Steer {
+            job_id,
+            message: "Focus on unit tests".to_string(),
+        };
+        let steer_payload = encode_control_notify(origin, &steer_cmd).unwrap();
+        assert_eq!(
+            parse_pg_notification(PG_CHANNEL_CONTROL, &steer_payload),
+            Some(StoreNotification::Control {
+                origin,
+                command: steer_cmd,
+            })
+        );
+
+        // Oversized control notification is rejected safely before PG 8KB limit
+        let huge_steer = ControlCommand::Steer {
+            job_id,
+            message: "x".repeat(MAX_PG_NOTIFY_BYTES + 100),
+        };
+        assert!(encode_control_notify(origin, &huge_steer).is_err());
 
         assert!(parse_pg_notification("unknown_channel", &ev_payload).is_none());
         assert!(parse_pg_notification(PG_CHANNEL_JOB_EVENTS, "not-json").is_none());

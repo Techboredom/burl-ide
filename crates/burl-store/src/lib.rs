@@ -1,8 +1,10 @@
+pub mod migrations;
 pub mod postgres;
 
+pub use migrations::{AppliedMigration, LATEST_SCHEMA_VERSION};
 pub use postgres::{
-    DashboardNotifyKind, PostgresStore, StoreNotification, PG_CHANNEL_DASHBOARD,
-    PG_CHANNEL_JOB_EVENTS,
+    ControlCommand, DashboardNotifyKind, PostgresStore, StoreNotification, PG_CHANNEL_CONTROL,
+    PG_CHANNEL_DASHBOARD, PG_CHANNEL_JOB_EVENTS,
 };
 
 use burl_core::{
@@ -10,12 +12,60 @@ use burl_core::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqlitePool};
-use std::collections::HashSet;
+use sqlx::{Executor, Row, SqlitePool};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreMetricsSnapshot {
+    pub by_status: BTreeMap<String, u64>,
+    pub active_jobs: u64,
+    pub queued_jobs: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_estimated_cost_usd: f64,
+}
+
+/// Selects terminal jobs eligible for retention pruning based on age (`cutoff`) and/or
+/// maximum retained terminal job count (`max_terminal_jobs`). Active jobs are never returned.
+pub(crate) fn select_expired_terminal_jobs(
+    jobs: Vec<Job>,
+    cutoff: Option<DateTime<Utc>>,
+    max_terminal_jobs: Option<usize>,
+) -> Vec<Job> {
+    if cutoff.is_none() && max_terminal_jobs.is_none() {
+        return Vec::new();
+    }
+
+    let mut terminal: Vec<Job> = jobs
+        .into_iter()
+        .filter(|j| j.status.is_terminal())
+        .collect();
+
+    // Sort newest first by finished_at (falling back to created_at)
+    terminal.sort_by(|a, b| {
+        let ta = a.finished_at.unwrap_or(a.created_at);
+        let tb = b.finished_at.unwrap_or(b.created_at);
+        tb.cmp(&ta)
+    });
+
+    let mut expired_ids = HashSet::new();
+    let mut expired = Vec::new();
+
+    for (idx, job) in terminal.into_iter().enumerate() {
+        let ts = job.finished_at.unwrap_or(job.created_at);
+        let over_age = cutoff.is_some_and(|c| ts < c);
+        let over_count = max_terminal_jobs.is_some_and(|max| idx >= max);
+        if (over_age || over_count) && expired_ids.insert(job.id) {
+            expired.push(job);
+        }
+    }
+
+    expired
+}
 
 /// Unified persistence facade supporting embedded SQLite WAL (single-binary default)
 /// and PostgreSQL (stateless / HA Kubernetes control plane).
@@ -41,6 +91,24 @@ impl JobStore {
         }
     }
 
+    pub fn is_cluster_backed(&self) -> bool {
+        matches!(self, Self::Postgres(_))
+    }
+
+    pub async fn ping(&self) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => s.ping().await,
+            Self::Postgres(p) => p.ping().await,
+        }
+    }
+
+    pub async fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
+        match self {
+            Self::Sqlite(s) => s.applied_migrations().await,
+            Self::Postgres(p) => p.applied_migrations().await,
+        }
+    }
+
     pub async fn create_job(&self, job: &Job) -> Result<()> {
         match self {
             Self::Sqlite(s) => s.create_job(job).await,
@@ -59,6 +127,30 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => s.list_jobs().await,
             Self::Postgres(p) => p.list_jobs().await,
+        }
+    }
+
+    pub async fn list_expired_terminal_jobs(
+        &self,
+        cutoff: Option<DateTime<Utc>>,
+        max_terminal_jobs: Option<usize>,
+    ) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => {
+                s.list_expired_terminal_jobs(cutoff, max_terminal_jobs)
+                    .await
+            }
+            Self::Postgres(p) => {
+                p.list_expired_terminal_jobs(cutoff, max_terminal_jobs)
+                    .await
+            }
+        }
+    }
+
+    pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
+        match self {
+            Self::Sqlite(s) => s.metrics_snapshot().await,
+            Self::Postgres(p) => p.metrics_snapshot().await,
         }
     }
 
@@ -203,10 +295,40 @@ impl JobStore {
         }
     }
 
+    /// Broadcasts a live control command over PostgreSQL `burl_control_commands`.
+    /// Returns `Ok(true)` when published to cluster peers, or `Ok(false)` on single-node SQLite.
+    pub async fn publish_control_command(&self, command: &ControlCommand) -> Result<bool> {
+        match self {
+            Self::Sqlite(_) => Ok(false),
+            Self::Postgres(p) => {
+                p.publish_control_command(command).await?;
+                Ok(true)
+            }
+        }
+    }
+
     pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
         match self {
             Self::Sqlite(s) => s.mark_interrupted_jobs(keep_active_ids).await,
             Self::Postgres(p) => p.mark_interrupted_jobs(keep_active_ids).await,
+        }
+    }
+
+    pub async fn mark_interrupted_jobs_with_options(
+        &self,
+        keep_active_ids: &[Uuid],
+        min_age_secs: Option<i64>,
+        message: &str,
+    ) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => {
+                s.mark_interrupted_jobs_with_options(keep_active_ids, min_age_secs, message)
+                    .await
+            }
+            Self::Postgres(p) => {
+                p.mark_interrupted_jobs_with_options(keep_active_ids, min_age_secs, message)
+                    .await
+            }
         }
     }
 }
@@ -237,125 +359,20 @@ impl SqliteStore {
             .map_err(|e| BurlError::Store(format!("failed to connect sqlite: {e}")))?;
 
         let store = Self { pool };
-        store.init_schema().await?;
+        migrations::run_sqlite_migrations(&store.pool).await?;
         Ok(store)
     }
 
-    async fn init_schema(&self) -> Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY NOT NULL,
-                title TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                agent TEXT NOT NULL,
-                repo_path TEXT NOT NULL,
-                base_branch TEXT,
-                worktree_branch TEXT,
-                workspace_path TEXT,
-                command_override TEXT,
-                model TEXT,
-                status TEXT NOT NULL,
-                exit_code INTEGER,
-                error_message TEXT,
-                created_at TEXT NOT NULL,
-                started_at TEXT,
-                finished_at TEXT,
-                last_seq INTEGER NOT NULL DEFAULT 0,
-                turns INTEGER NOT NULL DEFAULT 0,
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                estimated_cost_usd REAL,
-                checkpoint_json TEXT,
-                require_approval INTEGER NOT NULL DEFAULT 0,
-                max_turns INTEGER,
-                max_cost_usd REAL
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init jobs table failed: {e}")))?;
-
-        // Idempotent column migrations for databases created in earlier phases
-        let existing_cols: HashSet<String> = sqlx::query("PRAGMA table_info(jobs)")
-            .fetch_all(&self.pool)
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
             .await
-            .map_err(|e| BurlError::Store(format!("inspect jobs columns failed: {e}")))?
-            .into_iter()
-            .map(|r| r.get::<String, _>("name"))
-            .collect();
-
-        let migrations = [
-            (
-                "turns",
-                "ALTER TABLE jobs ADD COLUMN turns INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "input_tokens",
-                "ALTER TABLE jobs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "output_tokens",
-                "ALTER TABLE jobs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "estimated_cost_usd",
-                "ALTER TABLE jobs ADD COLUMN estimated_cost_usd REAL",
-            ),
-            (
-                "checkpoint_json",
-                "ALTER TABLE jobs ADD COLUMN checkpoint_json TEXT",
-            ),
-            (
-                "require_approval",
-                "ALTER TABLE jobs ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "max_turns",
-                "ALTER TABLE jobs ADD COLUMN max_turns INTEGER",
-            ),
-            (
-                "max_cost_usd",
-                "ALTER TABLE jobs ADD COLUMN max_cost_usd REAL",
-            ),
-        ];
-
-        for (col, ddl) in migrations {
-            if !existing_cols.contains(col) {
-                sqlx::query(ddl)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| BurlError::Store(format!("migrate column '{col}' failed: {e}")))?;
-            }
-        }
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS job_events (
-                job_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                ts TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                PRIMARY KEY (job_id, seq),
-                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-            );
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init job_events table failed: {e}")))?;
-
-        sqlx::query(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
-            "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| BurlError::Store(format!("init index failed: {e}")))?;
-
+            .map_err(|e| BurlError::Store(format!("sqlite health ping failed: {e}")))?;
         Ok(())
+    }
+
+    pub async fn applied_migrations(&self) -> Result<Vec<AppliedMigration>> {
+        migrations::list_sqlite_migrations(&self.pool).await
     }
 
     pub async fn create_job(&self, job: &Job) -> Result<()> {
@@ -448,6 +465,74 @@ impl SqliteStore {
         .map_err(|e| BurlError::Store(format!("list_jobs failed: {e}")))?;
 
         rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn list_expired_terminal_jobs(
+        &self,
+        cutoff: Option<DateTime<Utc>>,
+        max_terminal_jobs: Option<usize>,
+    ) -> Result<Vec<Job>> {
+        let jobs = self.list_jobs().await?;
+        Ok(select_expired_terminal_jobs(
+            jobs,
+            cutoff,
+            max_terminal_jobs,
+        ))
+    }
+
+    pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                status,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(input_tokens), 0) AS sum_in,
+                COALESCE(SUM(output_tokens), 0) AS sum_out,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS sum_cost
+            FROM jobs
+            GROUP BY status
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite metrics_snapshot failed: {e}")))?;
+
+        let mut by_status = BTreeMap::new();
+        let mut active_jobs = 0_u64;
+        let mut queued_jobs = 0_u64;
+        let mut total_input_tokens = 0_u64;
+        let mut total_output_tokens = 0_u64;
+        let mut total_estimated_cost_usd = 0.0_f64;
+
+        for row in rows {
+            let status_str: String = row.get("status");
+            let cnt = row.get::<i64, _>("cnt").max(0) as u64;
+            let sum_in = row.get::<i64, _>("sum_in").max(0) as u64;
+            let sum_out = row.get::<i64, _>("sum_out").max(0) as u64;
+            let sum_cost: f64 = row.get("sum_cost");
+
+            if let Ok(st) = JobStatus::from_str(&status_str) {
+                if st.is_active() {
+                    active_jobs += cnt;
+                }
+                if st == JobStatus::Queued {
+                    queued_jobs += cnt;
+                }
+            }
+            by_status.insert(status_str, cnt);
+            total_input_tokens += sum_in;
+            total_output_tokens += sum_out;
+            total_estimated_cost_usd += sum_cost;
+        }
+
+        Ok(StoreMetricsSnapshot {
+            by_status,
+            active_jobs,
+            queued_jobs,
+            total_input_tokens,
+            total_output_tokens,
+            total_estimated_cost_usd,
+        })
     }
 
     pub async fn update_job_workspace(
@@ -574,60 +659,79 @@ impl SqliteStore {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Appends a sequenced event inside an explicit `BEGIN IMMEDIATE` write transaction so
+    /// concurrent SQLite writers serialize cleanly via `busy_timeout` without `SQLITE_BUSY`
+    /// deferred-upgrade errors or `(job_id, seq)` collisions.
     pub async fn append_event(&self, job_id: Uuid, payload: EventPayload) -> Result<JobEvent> {
-        let mut tx = self
+        let mut conn = self
             .pool
-            .begin()
+            .acquire()
             .await
-            .map_err(|e| BurlError::Store(format!("begin tx failed: {e}")))?;
+            .map_err(|e| BurlError::Store(format!("acquire sqlite conn failed: {e}")))?;
 
-        let row = sqlx::query("SELECT last_seq FROM jobs WHERE id = ?1")
-            .bind(job_id.to_string())
-            .fetch_optional(&mut *tx)
+        conn.execute("BEGIN IMMEDIATE")
             .await
-            .map_err(|e| BurlError::Store(format!("select last_seq failed: {e}")))?;
+            .map_err(|e| BurlError::Store(format!("begin immediate tx failed: {e}")))?;
 
-        let current_seq: i64 = match row {
-            Some(r) => r.get("last_seq"),
-            None => return Err(BurlError::JobNotFound(job_id)),
-        };
+        let result = async {
+            let row = sqlx::query("SELECT last_seq FROM jobs WHERE id = ?1")
+                .bind(job_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| BurlError::Store(format!("select last_seq failed: {e}")))?;
 
-        let next_seq = (current_seq + 1) as u64;
-        let ts = Utc::now();
-        let payload_json = serde_json::to_string(&payload)
-            .map_err(|e| BurlError::Store(format!("serialize event payload failed: {e}")))?;
+            let current_seq: i64 = match row {
+                Some(r) => r.get("last_seq"),
+                None => return Err(BurlError::JobNotFound(job_id)),
+            };
 
-        sqlx::query(
-            r#"
-            INSERT INTO job_events (job_id, seq, ts, payload)
-            VALUES (?1, ?2, ?3, ?4)
-            "#,
-        )
-        .bind(job_id.to_string())
-        .bind(next_seq as i64)
-        .bind(ts.to_rfc3339())
-        .bind(payload_json)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| BurlError::Store(format!("insert job_event failed: {e}")))?;
+            let next_seq = (current_seq + 1) as u64;
+            let ts = Utc::now();
+            let payload_json = serde_json::to_string(&payload)
+                .map_err(|e| BurlError::Store(format!("serialize event payload failed: {e}")))?;
 
-        sqlx::query("UPDATE jobs SET last_seq = ?2 WHERE id = ?1")
+            sqlx::query(
+                r#"
+                INSERT INTO job_events (job_id, seq, ts, payload)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+            )
             .bind(job_id.to_string())
             .bind(next_seq as i64)
-            .execute(&mut *tx)
+            .bind(ts.to_rfc3339())
+            .bind(payload_json)
+            .execute(&mut *conn)
             .await
-            .map_err(|e| BurlError::Store(format!("update last_seq failed: {e}")))?;
+            .map_err(|e| BurlError::Store(format!("insert job_event failed: {e}")))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| BurlError::Store(format!("commit event tx failed: {e}")))?;
+            sqlx::query("UPDATE jobs SET last_seq = ?2 WHERE id = ?1")
+                .bind(job_id.to_string())
+                .bind(next_seq as i64)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| BurlError::Store(format!("update last_seq failed: {e}")))?;
 
-        Ok(JobEvent {
-            job_id,
-            seq: next_seq,
-            ts,
-            payload,
-        })
+            Ok(JobEvent {
+                job_id,
+                seq: next_seq,
+                ts,
+                payload,
+            })
+        }
+        .await;
+
+        match result {
+            Ok(ev) => {
+                conn.execute("COMMIT")
+                    .await
+                    .map_err(|e| BurlError::Store(format!("commit event tx failed: {e}")))?;
+                Ok(ev)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK").await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_event(&self, job_id: Uuid, seq: u64) -> Result<Option<JobEvent>> {
@@ -673,42 +777,64 @@ impl SqliteStore {
     }
 
     pub async fn mark_interrupted_jobs(&self, keep_active_ids: &[Uuid]) -> Result<Vec<Job>> {
+        self.mark_interrupted_jobs_with_options(
+            keep_active_ids,
+            None,
+            "Server restarted before local job completed",
+        )
+        .await
+    }
+
+    pub async fn mark_interrupted_jobs_with_options(
+        &self,
+        keep_active_ids: &[Uuid],
+        min_age_secs: Option<i64>,
+        message: &str,
+    ) -> Result<Vec<Job>> {
+        let now = Utc::now();
         let jobs = self.list_jobs().await?;
         let mut updated = Vec::new();
         for job in jobs {
-            if job.status.is_active() && !keep_active_ids.contains(&job.id) {
-                let msg = "Server restarted before local job completed".to_string();
-                let _ = self
-                    .append_event(
-                        job.id,
-                        EventPayload::SystemNotice {
-                            level: NoticeLevel::Warn,
-                            message: msg.clone(),
-                        },
-                    )
-                    .await;
-                let _ = self
-                    .append_event(
-                        job.id,
-                        EventPayload::StatusChanged {
-                            from: Some(job.status),
-                            to: JobStatus::Failed,
-                            message: Some(msg.clone()),
-                        },
-                    )
-                    .await;
-                let finished = self
-                    .update_job_status(
-                        job.id,
-                        JobStatus::Failed,
-                        None,
-                        Some(Utc::now()),
-                        None,
-                        Some(&msg),
-                    )
-                    .await?;
-                updated.push(finished);
+            if !job.status.is_active() || keep_active_ids.contains(&job.id) {
+                continue;
             }
+            if let Some(min_age) = min_age_secs {
+                let ref_ts = job.started_at.unwrap_or(job.created_at);
+                if (now - ref_ts).num_seconds() < min_age {
+                    continue;
+                }
+            }
+            let msg = message.to_string();
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    },
+                )
+                .await;
+            let _ = self
+                .append_event(
+                    job.id,
+                    EventPayload::StatusChanged {
+                        from: Some(job.status),
+                        to: JobStatus::Failed,
+                        message: Some(msg.clone()),
+                    },
+                )
+                .await;
+            let finished = self
+                .update_job_status(
+                    job.id,
+                    JobStatus::Failed,
+                    None,
+                    Some(Utc::now()),
+                    None,
+                    Some(&msg),
+                )
+                .await?;
+            updated.push(finished);
         }
         Ok(updated)
     }
@@ -781,4 +907,186 @@ fn row_to_event(row: sqlx::sqlite::SqliteRow) -> Result<JobEvent> {
         ts: parse_dt(&ts_str)?,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    fn test_db_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("burl-store-test-{label}-{}.db", Uuid::new_v4()))
+    }
+
+    fn make_job(status: JobStatus, created_at: DateTime<Utc>, finished_at: Option<DateTime<Utc>>) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            title: "Test".to_string(),
+            prompt: "Do work".to_string(),
+            agent: AgentKind::CustomShell,
+            repo_path: "/tmp/repo".to_string(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: None,
+            command_override: None,
+            model: None,
+            status,
+            exit_code: None,
+            error_message: None,
+            created_at,
+            started_at: Some(created_at),
+            finished_at,
+            last_seq: 0,
+            turns: 2,
+            input_tokens: 100,
+            output_tokens: 50,
+            estimated_cost_usd: Some(0.05),
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: None,
+            max_cost_usd: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrations_are_versioned_idempotent_and_upgrade_legacy_schema() {
+        let path = test_db_path("legacy-upgrade");
+
+        // 1. Seed a legacy Phase 1 database without `schema_migrations` or Phase 2/3/5 columns
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    repo_path TEXT NOT NULL,
+                    base_branch TEXT,
+                    worktree_branch TEXT,
+                    workspace_path TEXT,
+                    command_override TEXT,
+                    model TEXT,
+                    status TEXT NOT NULL,
+                    exit_code INTEGER,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    last_seq INTEGER NOT NULL DEFAULT 0
+                );
+                "#,
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        // 2. Connect via SqliteStore — should run migrations 1..=LATEST_SCHEMA_VERSION cleanly
+        let store = SqliteStore::connect(&path).await.unwrap();
+        store.ping().await.unwrap();
+        let applied = store.applied_migrations().await.unwrap();
+        assert_eq!(applied.len() as i64, LATEST_SCHEMA_VERSION);
+        assert_eq!(applied.last().unwrap().version, LATEST_SCHEMA_VERSION);
+
+        // 3. Reconnecting must be idempotent
+        let store2 = SqliteStore::connect(&path).await.unwrap();
+        let applied2 = store2.applied_migrations().await.unwrap();
+        assert_eq!(applied, applied2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_append_event_serializes_concurrent_writers() {
+        let path = test_db_path("concurrent-events");
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let job = make_job(JobStatus::Running, Utc::now(), None);
+        let job_id = job.id;
+        store.create_job(&job).await.unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..24 {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                s.append_event(
+                    job_id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Info,
+                        message: format!("event-{i}"),
+                    },
+                )
+                .await
+            }));
+        }
+
+        let mut seqs = Vec::new();
+        for h in handles {
+            let ev = h.await.unwrap().expect("concurrent append_event must succeed");
+            seqs.push(ev.seq);
+        }
+        seqs.sort_unstable();
+        let expected: Vec<u64> = (1..=24).collect();
+        assert_eq!(seqs, expected);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn retention_selects_old_and_excess_terminal_jobs_only() {
+        let path = test_db_path("retention");
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let now = Utc::now();
+
+        let active_old = make_job(JobStatus::Running, now - ChronoDuration::days(30), None);
+        let term_recent_1 = make_job(
+            JobStatus::Succeeded,
+            now - ChronoDuration::hours(2),
+            Some(now - ChronoDuration::hours(1)),
+        );
+        let term_recent_2 = make_job(
+            JobStatus::Failed,
+            now - ChronoDuration::hours(4),
+            Some(now - ChronoDuration::hours(3)),
+        );
+        let term_old = make_job(
+            JobStatus::Cancelled,
+            now - ChronoDuration::days(10),
+            Some(now - ChronoDuration::days(10)),
+        );
+
+        for j in [&active_old, &term_recent_1, &term_recent_2, &term_old] {
+            store.create_job(j).await.unwrap();
+        }
+
+        let cutoff = now - ChronoDuration::days(7);
+        let expired = store
+            .list_expired_terminal_jobs(Some(cutoff), Some(1))
+            .await
+            .unwrap();
+        let expired_ids: HashSet<Uuid> = expired.iter().map(|j| j.id).collect();
+
+        // active_old is NEVER expired; term_recent_1 is kept (newest 1); term_recent_2 & term_old are expired
+        assert!(!expired_ids.contains(&active_old.id));
+        assert!(!expired_ids.contains(&term_recent_1.id));
+        assert!(expired_ids.contains(&term_recent_2.id));
+        assert!(expired_ids.contains(&term_old.id));
+
+        let snap = store.metrics_snapshot().await.unwrap();
+        assert_eq!(snap.active_jobs, 1);
+        assert_eq!(snap.total_input_tokens, 400);
+        assert_eq!(snap.total_output_tokens, 200);
+        assert!((snap.total_estimated_cost_usd - 0.20).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
