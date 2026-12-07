@@ -781,6 +781,7 @@ impl ForgeService {
             title: Some(trigger.title.clone()),
             prompt: trigger.prompt.clone(),
             agent: integration.agent,
+            runtime_plugin_id: None,
             repo_path: Some(integration.repo_path.clone()),
             base_branch: trigger.branch.clone().or(integration.base_branch.clone()),
             command_override: None,

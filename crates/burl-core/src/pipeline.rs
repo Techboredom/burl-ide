@@ -102,6 +102,8 @@ pub struct PipelineStepDef {
     pub depends_on: Vec<StepDependency>,
     #[serde(default = "default_step_agent")]
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_plugin_id: Option<String>,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]

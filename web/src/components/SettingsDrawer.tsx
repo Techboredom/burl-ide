@@ -14,6 +14,7 @@ import {
   Play,
   Plug,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Save,
@@ -48,9 +49,10 @@ import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
 import { ForgeIntegrationsTab } from "./ForgeIntegrationsTab";
 import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
+import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 
-export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -739,6 +741,7 @@ export function SettingsDrawer({
               ["team", "Team & Audit", Users, canManageSystem],
               ["providers", "Providers", Cpu, true],
               ["runtimes", "Runtimes", Terminal, true],
+              ["plugins", "Plugins", Puzzle, true],
               ["mcp-knowledge", "MCP & RAG", Plug, true],
               ["forge", "Forge Bots", GitPullRequest, true],
               ["git-auth", "Git Auth", KeyRound, true],
@@ -2190,6 +2193,12 @@ export function SettingsDrawer({
           )}
 
           {/* ================= MCP & RAG TAB ================= */}
+          {activeTab === "plugins" && (
+            <RuntimePluginsTab
+              canManageSystem={canManageSystem}
+              onConfigChanged={onConfigChanged}
+            />
+          )}
           {activeTab === "mcp-knowledge" && (
             <KnowledgeAndMcpTab canManageSystem={canManageSystem} />
           )}

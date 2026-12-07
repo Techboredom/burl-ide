@@ -38,7 +38,11 @@ import type {
   RepoSummary,
   Role,
   RuntimeConfigPublic,
+  RuntimePluginDef,
+  RuntimePluginPublic,
+  RuntimePluginTestResult,
   RuntimeTestResult,
+  UpsertRuntimePluginRequest,
   ServerInfo,
   UpsertGitCredentialRequest,
   UpsertModelProviderRequest,
@@ -442,6 +446,40 @@ export const api = {
   testRuntime: async (kind: AgentKind): Promise<RuntimeTestResult> => {
     const res = await apiFetch<{ result: RuntimeTestResult }>(
       `/api/v1/settings/runtimes/${encodeURIComponent(kind)}/test`,
+      { method: "POST" }
+    );
+    return res.result;
+  },
+  listRuntimePlugins: async (): Promise<{
+    plugins: RuntimePluginPublic[];
+    starters: RuntimePluginDef[];
+  }> => {
+    return apiFetch<{ plugins: RuntimePluginPublic[]; starters: RuntimePluginDef[] }>(
+      "/api/v1/settings/runtime-plugins"
+    );
+  },
+  upsertRuntimePlugin: async (
+    req: UpsertRuntimePluginRequest
+  ): Promise<RuntimePluginPublic> => {
+    const res = await apiFetch<{ plugin: RuntimePluginPublic }>(
+      "/api/v1/settings/runtime-plugins",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.plugin;
+  },
+  deleteRuntimePlugin: async (id: string): Promise<boolean> => {
+    const res = await apiFetch<{ deleted: boolean }>(
+      `/api/v1/settings/runtime-plugins/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    );
+    return res.deleted;
+  },
+  testRuntimePlugin: async (id: string): Promise<RuntimePluginTestResult> => {
+    const res = await apiFetch<{ result: RuntimePluginTestResult }>(
+      `/api/v1/settings/runtime-plugins/${encodeURIComponent(id)}/test`,
       { method: "POST" }
     );
     return res.result;

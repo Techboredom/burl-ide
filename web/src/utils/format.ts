@@ -50,7 +50,7 @@ export function formatCost(usd: number | null | undefined): string | null {
   return `$${usd.toFixed(3)}`;
 }
 
-export function agentDisplayName(agent: AgentKind): string {
+export function agentDisplayName(agent: AgentKind, pluginId?: string | null): string {
   switch (agent) {
     case "claude-code":
       return "Claude Code";
@@ -66,6 +66,8 @@ export function agentDisplayName(agent: AgentKind): string {
       return "Native Rust";
     case "custom-shell":
       return "Shell";
+    case "plugin":
+      return pluginId ? `Plugin · ${pluginId}` : "Plugin";
   }
 }
 

@@ -2,11 +2,13 @@ use crate::redact::SecretRedactor;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConfig, NativeRoutingConfig};
+use burl_agent::plugin::resolve_plugin_binary;
 use burl_agent::resolve_binary;
 use burl_core::{
-    default_policy_rules, ActorContext, AgentKind, BurlError, KnowledgeSourceKind,
-    KnowledgeSourcePublic, McpServerPublic, McpTransport, PolicyAction, PolicyEngine, PolicyRule,
-    PolicyTarget, Result, CONTROL_PLANE_SECRET_ENVS,
+    default_policy_rules, validate_runtime_plugin, validate_runtime_plugin_id, ActorContext,
+    AgentKind, BurlError, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
+    McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
+    RuntimePluginPublic, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -31,6 +33,7 @@ const NS_POLICY_RULES: &str = "policy_rules";
 const NS_POLICY_META: &str = "policy_meta";
 const NS_MCP_SERVERS: &str = "mcp_servers";
 const NS_KNOWLEDGE_SOURCES: &str = "knowledge_sources";
+const NS_RUNTIME_PLUGINS: &str = "runtime_plugins";
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -403,6 +406,43 @@ pub struct WriteCliConfigRequest {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuntimePluginStored {
+    def: RuntimePluginDef,
+    #[serde(default)]
+    secret_env_enc: BTreeMap<String, String>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertRuntimePluginRequest {
+    /// Optional raw YAML or JSON manifest text (takes precedence if non-empty).
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// Structured plugin definition when creating/editing via the Settings form.
+    #[serde(default)]
+    pub plugin: Option<RuntimePluginDef>,
+    #[serde(default)]
+    pub secret_env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remove_secret_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedRuntimePlugin {
+    pub def: RuntimePluginDef,
+    pub secret_env_vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RuntimePluginTestResult {
+    pub ok: bool,
+    pub id: String,
+    pub binary: Option<String>,
+    pub version_output: Option<String>,
+    pub error: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // SettingsService
 // ---------------------------------------------------------------------------
@@ -412,6 +452,7 @@ pub struct SettingsService {
     secret_box: SecretBox,
     redactor: Arc<SecretRedactor>,
     http: reqwest::Client,
+    plugins_dir: Option<PathBuf>,
 }
 
 impl SettingsService {
@@ -430,9 +471,15 @@ impl SettingsService {
             secret_box,
             redactor,
             http,
+            plugins_dir: None,
         };
         svc.register_all_secrets_into_redactor().await;
         Ok(svc)
+    }
+
+    pub fn with_plugins_dir(mut self, dir: PathBuf) -> Self {
+        self.plugins_dir = Some(dir);
+        self
     }
 
     pub fn encryption_source(&self) -> &'static str {
@@ -504,6 +551,17 @@ impl SettingsService {
             for (_, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<KnowledgeSourceStored>(&json_str) {
                     if let Some(enc) = rec.api_key_enc.as_deref() {
+                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                            self.redactor.register_secret(&plain);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_RUNTIME_PLUGINS).await {
+            for (_, json_str) in rows {
+                if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&json_str) {
+                    for enc in rec.secret_env_enc.values() {
                         if let Ok(plain) = self.secret_box.decrypt(enc) {
                             self.redactor.register_secret(&plain);
                         }
@@ -1559,6 +1617,388 @@ impl SettingsService {
         }
     }
 
+    // ---- Pluggable Agent Runtimes (Phase 13) ----
+
+    fn load_runtime_plugins_from_dir(dir: &Path) -> Vec<RuntimePluginDef> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "yaml" | "yml" | "json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let parsed: std::result::Result<RuntimePluginDef, String> = if ext == "json" {
+                serde_json::from_str(&raw).map_err(|e| e.to_string())
+            } else {
+                serde_yaml::from_str(&raw).map_err(|e| e.to_string())
+            };
+            match parsed {
+                Ok(mut def) => {
+                    if let Ok(norm_id) = validate_runtime_plugin_id(&def.id) {
+                        def.id = norm_id;
+                        if validate_runtime_plugin(&def).is_ok() {
+                            out.push(def);
+                        } else {
+                            warn!(path = %path.display(), "ignoring invalid runtime plugin manifest");
+                        }
+                    } else {
+                        warn!(path = %path.display(), "ignoring runtime plugin manifest with invalid id");
+                    }
+                }
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "failed to parse runtime plugin manifest");
+                }
+            }
+        }
+        out
+    }
+
+    fn plugin_to_public(
+        def: RuntimePluginDef,
+        secret_env_keys: Vec<String>,
+        source: &str,
+        updated_at: Option<DateTime<Utc>>,
+    ) -> RuntimePluginPublic {
+        let resolved = resolve_plugin_binary(&def.binary);
+        RuntimePluginPublic {
+            id: def.id,
+            display_name: def.display_name,
+            description: def.description,
+            protocol: def.protocol,
+            binary: def.binary,
+            args_template: def.args_template,
+            model_flag: def.model_flag,
+            max_turns_flag: def.max_turns_flag,
+            version_args: def.version_args,
+            supports_model: def.supports_model,
+            default_model: def.default_model,
+            k8s_image: def.k8s_image,
+            env_vars: def.env_vars,
+            secret_env_keys,
+            stream_json: def.stream_json,
+            enabled: def.enabled,
+            source: source.to_string(),
+            available: resolved.is_some(),
+            resolved_binary: resolved.map(|p| p.display().to_string()),
+            updated_at,
+        }
+    }
+
+    pub async fn list_runtime_plugins(&self) -> Result<Vec<RuntimePluginPublic>> {
+        let mut by_id: BTreeMap<String, RuntimePluginPublic> = BTreeMap::new();
+
+        if let Some(dir) = self.plugins_dir.as_deref() {
+            for def in Self::load_runtime_plugins_from_dir(dir) {
+                let id = def.id.clone();
+                by_id.insert(id, Self::plugin_to_public(def, Vec::new(), "file", None));
+            }
+        }
+
+        let rows = self.store.list_settings(NS_RUNTIME_PLUGINS).await?;
+        for (_, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&raw) {
+                let id = rec.def.id.clone();
+                let secret_keys: Vec<String> = rec.secret_env_enc.keys().cloned().collect();
+                by_id.insert(
+                    id,
+                    Self::plugin_to_public(rec.def, secret_keys, "settings", Some(rec.updated_at)),
+                );
+            }
+        }
+
+        let mut out: Vec<RuntimePluginPublic> = by_id.into_values().collect();
+        out.sort_by_key(|p| p.display_name.to_lowercase());
+        Ok(out)
+    }
+
+    pub async fn list_enabled_runtime_plugin_defs(&self) -> Vec<(RuntimePluginDef, String)> {
+        let mut by_id: BTreeMap<String, (RuntimePluginDef, String)> = BTreeMap::new();
+        if let Some(dir) = self.plugins_dir.as_deref() {
+            for def in Self::load_runtime_plugins_from_dir(dir) {
+                by_id.insert(def.id.clone(), (def, "file".to_string()));
+            }
+        }
+        if let Ok(rows) = self.store.list_settings(NS_RUNTIME_PLUGINS).await {
+            for (_, raw) in rows {
+                if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&raw) {
+                    by_id.insert(rec.def.id.clone(), (rec.def, "settings".to_string()));
+                }
+            }
+        }
+        let mut out: Vec<(RuntimePluginDef, String)> = by_id
+            .into_values()
+            .filter(|(def, _)| def.enabled)
+            .collect();
+        out.sort_by_key(|(d, _)| d.display_name.to_lowercase());
+        out
+    }
+
+    pub async fn resolve_runtime_plugin(
+        &self,
+        plugin_id: &str,
+        repo_root: Option<&Path>,
+    ) -> Option<ResolvedRuntimePlugin> {
+        let normalized = validate_runtime_plugin_id(plugin_id).ok()?;
+
+        if let Ok(Some(raw)) = self
+            .store
+            .get_setting(NS_RUNTIME_PLUGINS, &normalized)
+            .await
+        {
+            if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&raw) {
+                let mut secret_env_vars = BTreeMap::new();
+                for (k, enc) in rec.secret_env_enc {
+                    match self.secret_box.decrypt(&enc) {
+                        Ok(plain) => {
+                            self.redactor.register_secret(&plain);
+                            secret_env_vars.insert(k, plain);
+                        }
+                        Err(e) => {
+                            warn!(plugin = %normalized, env_key = %k, error = %e, "failed to decrypt runtime plugin secret");
+                        }
+                    }
+                }
+                return Some(ResolvedRuntimePlugin {
+                    def: rec.def,
+                    secret_env_vars,
+                });
+            }
+        }
+
+        if let Some(dir) = self.plugins_dir.as_deref() {
+            if let Some(def) = Self::load_runtime_plugins_from_dir(dir)
+                .into_iter()
+                .find(|d| d.id == normalized)
+            {
+                return Some(ResolvedRuntimePlugin {
+                    def,
+                    secret_env_vars: BTreeMap::new(),
+                });
+            }
+        }
+
+        if let Some(repo) = repo_root {
+            let repo_plugins = repo.join(".burl").join("runtimes");
+            if let Some(def) = Self::load_runtime_plugins_from_dir(&repo_plugins)
+                .into_iter()
+                .find(|d| d.id == normalized)
+            {
+                return Some(ResolvedRuntimePlugin {
+                    def,
+                    secret_env_vars: BTreeMap::new(),
+                });
+            }
+        }
+
+        None
+    }
+
+    pub async fn upsert_runtime_plugin(
+        &self,
+        req: UpsertRuntimePluginRequest,
+    ) -> Result<RuntimePluginPublic> {
+        let mut def = if let Some(raw) = req
+            .manifest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            serde_yaml::from_str::<RuntimePluginDef>(raw).map_err(|e| {
+                BurlError::InvalidRequest(format!("invalid runtime plugin YAML/JSON manifest: {e}"))
+            })?
+        } else if let Some(plugin) = req.plugin {
+            plugin
+        } else {
+            return Err(BurlError::InvalidRequest(
+                "either 'plugin' or 'manifest' must be provided".to_string(),
+            ));
+        };
+
+        def.id = validate_runtime_plugin_id(&def.id)?;
+        def.display_name = def.display_name.trim().to_string();
+        def.description = def.description.trim().to_string();
+        def.binary = def.binary.trim().to_string();
+        def.model_flag = def
+            .model_flag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        def.max_turns_flag = def
+            .max_turns_flag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        def.default_model = def
+            .default_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        def.k8s_image = def
+            .k8s_image
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if def.version_args.is_empty() {
+            def.version_args = vec!["--version".to_string()];
+        }
+        def.env_vars = def
+            .env_vars
+            .into_iter()
+            .filter(|(k, _)| {
+                let key = k.trim();
+                !key.is_empty()
+                    && !CONTROL_PLANE_SECRET_ENVS
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(key))
+            })
+            .map(|(k, v)| (k.trim().to_string(), v))
+            .collect();
+
+        validate_runtime_plugin(&def)?;
+
+        let existing = self
+            .store
+            .get_setting(NS_RUNTIME_PLUGINS, &def.id)
+            .await?
+            .and_then(|s| serde_json::from_str::<RuntimePluginStored>(&s).ok());
+        let mut secret_env_enc = existing.map(|e| e.secret_env_enc).unwrap_or_default();
+
+        for rm in req.remove_secret_keys {
+            secret_env_enc.remove(rm.trim());
+        }
+        for (k, v) in req.secret_env_vars {
+            let key = k.trim().to_string();
+            let val = v.trim();
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            if CONTROL_PLANE_SECRET_ENVS
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&key))
+            {
+                return Err(BurlError::InvalidRequest(format!(
+                    "environment variable '{key}' is reserved for control-plane security"
+                )));
+            }
+            secret_env_enc.insert(key, self.secret_box.encrypt(val)?);
+            self.redactor.register_secret(val);
+        }
+
+        let now = Utc::now();
+        let rec = RuntimePluginStored {
+            def: def.clone(),
+            secret_env_enc: secret_env_enc.clone(),
+            updated_at: now,
+        };
+        let encoded = serde_json::to_string(&rec)
+            .map_err(|e| BurlError::Store(format!("serialize runtime plugin failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_RUNTIME_PLUGINS, &def.id, &encoded)
+            .await?;
+
+        Ok(Self::plugin_to_public(
+            def,
+            secret_env_enc.keys().cloned().collect(),
+            "settings",
+            Some(now),
+        ))
+    }
+
+    pub async fn delete_runtime_plugin(&self, id: &str) -> Result<bool> {
+        let normalized = validate_runtime_plugin_id(id)?;
+        self.store
+            .delete_setting(NS_RUNTIME_PLUGINS, &normalized)
+            .await
+    }
+
+    pub async fn test_runtime_plugin(&self, id: &str) -> Result<RuntimePluginTestResult> {
+        let normalized = validate_runtime_plugin_id(id)?;
+        let Some(resolved) = self.resolve_runtime_plugin(&normalized, None).await else {
+            return Err(BurlError::InvalidRequest(format!(
+                "runtime plugin '{normalized}' not found"
+            )));
+        };
+
+        let Some(bin_path) = resolve_plugin_binary(&resolved.def.binary) else {
+            return Ok(RuntimePluginTestResult {
+                ok: false,
+                id: normalized,
+                binary: None,
+                version_output: None,
+                error: Some(format!(
+                    "executable '{}' not found on PATH",
+                    resolved.def.binary
+                )),
+            });
+        };
+        let bin_str = bin_path.display().to_string();
+
+        let mut cmd = Command::new(&bin_path);
+        for k in CONTROL_PLANE_SECRET_ENVS {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &resolved.def.env_vars {
+            cmd.env(k, v);
+        }
+        for (k, v) in &resolved.secret_env_vars {
+            cmd.env(k, v);
+        }
+        if resolved.def.version_args.is_empty() {
+            cmd.arg("--version");
+        } else {
+            cmd.args(&resolved.def.version_args);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .trim()
+                .to_string();
+                Ok(RuntimePluginTestResult {
+                    ok: out.status.success(),
+                    id: normalized,
+                    binary: Some(bin_str),
+                    version_output: (!text.is_empty()).then_some(self.redactor.redact_str(&text)),
+                    error: if out.status.success() {
+                        None
+                    } else {
+                        Some(format!("exited with {}", out.status))
+                    },
+                })
+            }
+            Ok(Err(e)) => Ok(RuntimePluginTestResult {
+                ok: false,
+                id: normalized,
+                binary: Some(bin_str),
+                version_output: None,
+                error: Some(format!("failed to execute: {e}")),
+            }),
+            Err(_) => Ok(RuntimePluginTestResult {
+                ok: false,
+                id: normalized,
+                binary: Some(bin_str),
+                version_output: None,
+                error: Some("version check timed out after 5s".to_string()),
+            }),
+        }
+    }
+
     // ---- Guided OpenCode / Pi Config File Editor ----
 
     fn cli_config_path(tool: &str) -> Result<PathBuf> {
@@ -2581,6 +3021,93 @@ mod tests {
         assert_eq!(resolved.model, "qwen2.5-coder:32b");
         assert!(svc.delete_provider(&prov.id).await.unwrap());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_plugins_load_from_yaml_files_and_persist_encrypted_secrets() {
+        let dir = std::env::temp_dir().join(format!("burl-plugins-{}", Uuid::new_v4()));
+        let plugins_dir = dir.join("plugins").join("runtimes");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("echo-file.yaml"),
+            r#"
+id: echo-file
+display_name: Echo File Plugin
+description: Loaded from drop-in YAML
+protocol: plain-text
+binary: /bin/echo
+args_template:
+  - "{{prompt}}"
+version_args:
+  - "ok"
+"#,
+        )
+        .unwrap();
+
+        let store = JobStore::connect_sqlite(&dir.join("burl.db"))
+            .await
+            .unwrap();
+        let sb = SecretBox::from_env_or_data_dir(None, &dir).unwrap();
+        let redactor = Arc::new(SecretRedactor::new(Vec::new()));
+        let svc = SettingsService::new(store.clone(), sb, Arc::clone(&redactor))
+            .await
+            .unwrap()
+            .with_plugins_dir(plugins_dir);
+
+        let listed = svc.list_runtime_plugins().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "echo-file");
+        assert_eq!(listed[0].source, "file");
+
+        // Upsert via YAML manifest + encrypted secret env var
+        let mut secrets = BTreeMap::new();
+        secrets.insert("OPENAI_API_KEY".to_string(), "sk-plugin-secret-999888777".to_string());
+        let saved = svc
+            .upsert_runtime_plugin(UpsertRuntimePluginRequest {
+                manifest: Some(
+                    r#"
+id: my-codex
+display_name: My Codex
+protocol: stream-json
+binary: /bin/echo
+args_template: ["{{prompt}}"]
+version_args: ["v1.0.0"]
+"#
+                    .to_string(),
+                ),
+                plugin: None,
+                secret_env_vars: secrets,
+                remove_secret_keys: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.id, "my-codex");
+        assert_eq!(saved.source, "settings");
+        assert_eq!(saved.secret_env_keys, vec!["OPENAI_API_KEY".to_string()]);
+        assert_eq!(
+            redactor.redact_str("key=sk-plugin-secret-999888777"),
+            "key=[REDACTED:SECRET]"
+        );
+
+        let raw_db = store
+            .get_setting(NS_RUNTIME_PLUGINS, "my-codex")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!raw_db.contains("sk-plugin-secret-999888777"));
+
+        let resolved = svc.resolve_runtime_plugin("my-codex", None).await.unwrap();
+        assert_eq!(
+            resolved.secret_env_vars.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-plugin-secret-999888777")
+        );
+
+        let test_res = svc.test_runtime_plugin("my-codex").await.unwrap();
+        assert!(test_res.ok);
+        assert_eq!(test_res.version_output.as_deref(), Some("v1.0.0"));
+
+        assert!(svc.delete_runtime_plugin("my-codex").await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

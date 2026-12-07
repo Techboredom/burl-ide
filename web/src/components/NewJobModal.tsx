@@ -55,6 +55,7 @@ export function NewJobModal({
     agents.find((a) => a.available && a.kind !== "custom-shell")?.kind ?? "custom-shell";
 
   const [agent, setAgent] = useState<AgentKind>(defaultAgent);
+  const [runtimePluginId, setRuntimePluginId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [repoPath, setRepoPath] = useState(defaultRepoPath);
@@ -82,6 +83,7 @@ export function NewJobModal({
 
   const applyTemplate = (tpl: JobTemplate) => {
     setAgent(tpl.agent);
+    setRuntimePluginId(null);
     setTitle(tpl.name);
     setPrompt(tpl.prompt);
     setModel(tpl.model ?? "");
@@ -117,8 +119,15 @@ export function NewJobModal({
 
   if (!open) return null;
 
-  const selectedPreset = agents.find((a) => a.kind === agent);
-  const supportsHitl = agent === "native" || agent === "acp";
+  const selectedPreset = agents.find((a) =>
+    agent === "plugin"
+      ? a.kind === "plugin" && a.plugin_id === runtimePluginId
+      : a.kind === agent
+  );
+  const supportsHitl =
+    agent === "native" ||
+    agent === "acp" ||
+    (agent === "plugin" && selectedPreset?.protocol === "acp");
 
   const handleCloneRepo = async () => {
     const trimmed = cloneUrl.trim();
@@ -195,6 +204,7 @@ export function NewJobModal({
         title: title.trim() || undefined,
         prompt: prompt.trim(),
         agent,
+        runtime_plugin_id: agent === "plugin" ? runtimePluginId ?? undefined : undefined,
         repo_path: repoPath.trim() || undefined,
         base_branch: baseBranch.trim() || undefined,
         model: model.trim() || undefined,
@@ -221,6 +231,7 @@ export function NewJobModal({
 
   const fillStreamingDemo = () => {
     setAgent("custom-shell");
+    setRuntimePluginId(null);
     setTitle("Structured Agent Timeline Demo");
     setPrompt(
       `echo '{"type":"system","subtype":"init","message":"Starting simulated structured agent run"}'\n` +
@@ -313,12 +324,19 @@ export function NewJobModal({
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {agents.map((preset) => {
-                const selected = preset.kind === agent;
+                const key = preset.plugin_id ? `plugin:${preset.plugin_id}` : preset.kind;
+                const selected =
+                  preset.kind === "plugin"
+                    ? agent === "plugin" && runtimePluginId === (preset.plugin_id ?? null)
+                    : agent === preset.kind;
                 return (
                   <button
-                    key={preset.kind}
+                    key={key}
                     type="button"
-                    onClick={() => setAgent(preset.kind)}
+                    onClick={() => {
+                      setAgent(preset.kind);
+                      setRuntimePluginId(preset.plugin_id ?? null);
+                    }}
                     className={`flex flex-col items-start rounded-lg border p-3 text-left transition ${
                       selected
                         ? "border-amber-500/80 bg-amber-500/10"
@@ -326,8 +344,13 @@ export function NewJobModal({
                     }`}
                   >
                     <div className="flex w-full items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-zinc-100">
+                      <span className="flex items-center gap-1.5 text-sm font-medium text-zinc-100">
                         {preset.display_name}
+                        {preset.plugin_id && (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 font-mono text-[9px] font-normal uppercase text-amber-300">
+                            {preset.protocol ?? "plugin"}
+                          </span>
+                        )}
                       </span>
                       {preset.available ? (
                         <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">

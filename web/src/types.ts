@@ -15,7 +15,8 @@ export type AgentKind =
   | "antigravity"
   | "acp"
   | "native"
-  | "custom-shell";
+  | "custom-shell"
+  | "plugin";
 
 export interface AgentPresetInfo {
   kind: AgentKind;
@@ -25,6 +26,9 @@ export interface AgentPresetInfo {
   resolved_binary: string | null;
   available: boolean;
   supports_model: boolean;
+  plugin_id?: string | null;
+  protocol?: string | null;
+  source?: string | null;
 }
 
 export interface Job {
@@ -32,6 +36,7 @@ export interface Job {
   title: string;
   prompt: string;
   agent: AgentKind;
+  runtime_plugin_id?: string | null;
   repo_path: string;
   base_branch: string | null;
   worktree_branch: string | null;
@@ -62,6 +67,7 @@ export interface CreateJobRequest {
   title?: string;
   prompt: string;
   agent: AgentKind;
+  runtime_plugin_id?: string;
   repo_path?: string;
   base_branch?: string;
   command_override?: string;
@@ -967,4 +973,67 @@ export interface UpsertForgeIntegrationRequest {
 export interface UpsertForgeIntegrationResponse {
   integration: ForgeIntegrationPublic;
   webhook_secret?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 13: Pluggable Agent Runtimes
+// ---------------------------------------------------------------------------
+
+export type RuntimePluginProtocol = "stream-json" | "acp" | "plain-text";
+
+export interface StreamJsonMapping {
+  type_field?: string | null;
+  text_delta_types?: string[];
+  text_field?: string | null;
+  assistant_types?: string[];
+  tool_use_types?: string[];
+  tool_name_field?: string | null;
+  tool_input_field?: string | null;
+  tool_result_types?: string[];
+  tool_output_field?: string | null;
+  error_types?: string[];
+  usage_input_field?: string | null;
+  usage_output_field?: string | null;
+  cost_field?: string | null;
+}
+
+export interface RuntimePluginDef {
+  id: string;
+  display_name: string;
+  description: string;
+  protocol: RuntimePluginProtocol;
+  binary: string;
+  args_template: string[];
+  model_flag?: string | null;
+  max_turns_flag?: string | null;
+  version_args: string[];
+  supports_model: boolean;
+  default_model?: string | null;
+  k8s_image?: string | null;
+  env_vars: Record<string, string>;
+  stream_json?: StreamJsonMapping | null;
+  enabled: boolean;
+}
+
+export interface RuntimePluginPublic extends RuntimePluginDef {
+  secret_env_keys: string[];
+  source: string;
+  available: boolean;
+  resolved_binary: string | null;
+  updated_at?: string | null;
+}
+
+export interface UpsertRuntimePluginRequest {
+  manifest?: string;
+  plugin?: RuntimePluginDef;
+  secret_env_vars?: Record<string, string>;
+  remove_secret_keys?: string[];
+}
+
+export interface RuntimePluginTestResult {
+  ok: boolean;
+  id: string;
+  binary: string | null;
+  version_output: string | null;
+  error: string | null;
 }

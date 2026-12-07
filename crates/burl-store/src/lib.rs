@@ -928,14 +928,14 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility
+                created_by, created_by_name, visibility, runtime_plugin_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27
+                ?25, ?26, ?27, ?28
             )
             "#,
         )
@@ -966,6 +966,7 @@ impl SqliteStore {
         .bind(job.created_by.map(|u| u.to_string()))
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
+        .bind(&job.runtime_plugin_id)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -983,7 +984,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility
+                created_by, created_by_name, visibility, runtime_plugin_id
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1006,7 +1007,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility
+                created_by, created_by_name, visibility, runtime_plugin_id
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1366,6 +1367,10 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         title: row.get("title"),
         prompt: row.get("prompt"),
         agent: AgentKind::from_str(&agent_str).map_err(BurlError::Store)?,
+        runtime_plugin_id: row
+            .try_get::<Option<String>, _>("runtime_plugin_id")
+            .ok()
+            .flatten(),
         repo_path: row.get("repo_path"),
         base_branch: row.get("base_branch"),
         worktree_branch: row.get("worktree_branch"),
@@ -1437,6 +1442,7 @@ mod tests {
             title: "Test".to_string(),
             prompt: "Do work".to_string(),
             agent: AgentKind::CustomShell,
+            runtime_plugin_id: None,
             repo_path: "/tmp/repo".to_string(),
             base_branch: None,
             worktree_branch: None,

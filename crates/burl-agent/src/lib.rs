@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod control;
 pub mod native;
+pub mod plugin;
 pub mod tools;
 pub mod worker_protocol;
 
@@ -15,7 +16,11 @@ use std::path::{Path, PathBuf};
 
 /// Returns all supported agent presets with live availability detection on this host.
 pub fn list_presets() -> Vec<AgentPresetInfo> {
-    AgentKind::all().iter().copied().map(preset_info).collect()
+    AgentKind::built_ins()
+        .iter()
+        .copied()
+        .map(preset_info)
+        .collect()
 }
 
 pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
@@ -38,6 +43,9 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
                     }
                 }),
                 supports_model: false,
+                plugin_id: None,
+                protocol: Some("acp".to_string()),
+                source: Some("builtin".to_string()),
             };
         }
         AgentKind::Native => {
@@ -53,6 +61,23 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
                 available: detected.is_some(),
                 resolved_binary: detected.map(|c| format!("{:?} · {}", c.provider, c.model)),
                 supports_model: true,
+                plugin_id: None,
+                protocol: Some("native".to_string()),
+                source: Some("builtin".to_string()),
+            };
+        }
+        AgentKind::Plugin => {
+            return AgentPresetInfo {
+                kind,
+                display_name: "Runtime Plugin".to_string(),
+                description: "Declarative external agent runtime plugin".to_string(),
+                default_binary: String::new(),
+                available: false,
+                resolved_binary: None,
+                supports_model: true,
+                plugin_id: None,
+                protocol: None,
+                source: Some("plugin".to_string()),
             };
         }
         _ => {}
@@ -90,7 +115,7 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
             "/bin/sh",
             false,
         ),
-        AgentKind::Acp | AgentKind::Native => unreachable!(),
+        AgentKind::Acp | AgentKind::Native | AgentKind::Plugin => unreachable!(),
     };
 
     AgentPresetInfo {
@@ -101,6 +126,9 @@ pub fn preset_info(kind: AgentKind) -> AgentPresetInfo {
         available: resolved.is_some(),
         resolved_binary: resolved.map(|p| p.display().to_string()),
         supports_model,
+        plugin_id: None,
+        protocol: Some(if kind == AgentKind::CustomShell { "plain-text" } else { "stream-json" }.to_string()),
+        source: Some("builtin".to_string()),
     }
 }
 
@@ -110,7 +138,7 @@ fn env_var_for_kind(kind: AgentKind) -> Option<&'static str> {
         AgentKind::OpenCode => Some("BURL_OPENCODE_BIN"),
         AgentKind::Pi => Some("BURL_PI_BIN"),
         AgentKind::Antigravity => Some("BURL_ANTIGRAVITY_BIN"),
-        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => None,
+        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell | AgentKind::Plugin => None,
     }
 }
 
@@ -121,7 +149,7 @@ fn binary_candidates(kind: AgentKind) -> &'static [&'static str] {
         AgentKind::Pi => &["pi"],
         AgentKind::Antigravity => &["agy", "antigravity"],
         AgentKind::CustomShell => &["/bin/sh", "sh"],
-        AgentKind::Acp | AgentKind::Native => &[],
+        AgentKind::Acp | AgentKind::Native | AgentKind::Plugin => &[],
     }
 }
 
@@ -180,7 +208,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.components().count() > 1 || candidate.is_absolute() {
         return is_executable_file(candidate).then(|| candidate.to_path_buf());
@@ -197,7 +225,7 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 }
 
 /// Ensures a prompt passed as a CLI argument cannot be misinterpreted as a CLI option flag.
-fn safe_cli_prompt_arg(prompt: &str) -> String {
+pub(crate) fn safe_cli_prompt_arg(prompt: &str) -> String {
     if prompt.starts_with('-') {
         format!(" {prompt}")
     } else {
@@ -244,7 +272,7 @@ pub fn build_launch_spec_with_resolution(
         });
     }
 
-    if matches!(job.agent, AgentKind::Acp | AgentKind::Native) {
+    if matches!(job.agent, AgentKind::Acp | AgentKind::Native | AgentKind::Plugin) {
         return Err(BurlError::Agent(format!(
             "agent '{}' runs via structured runtime rather than LaunchSpec",
             job.agent
@@ -321,7 +349,7 @@ pub fn build_launch_spec_with_resolution(
             ],
             false,
         ),
-        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell => unreachable!(),
+        AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell | AgentKind::Plugin => unreachable!(),
     };
     if let Some(model) = validated_model {
         args.push("--model".to_string());
@@ -819,6 +847,7 @@ mod tests {
             title: "Test job".to_string(),
             prompt: "Fix unit tests".to_string(),
             agent,
+            runtime_plugin_id: None,
             repo_path: "https://github.com/example/repo.git".to_string(),
             base_branch: None,
             worktree_branch: None,

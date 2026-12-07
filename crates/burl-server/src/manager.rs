@@ -7,7 +7,7 @@ use crate::notify::Notifier;
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
 use crate::repos;
-use crate::settings::SettingsService;
+use crate::settings::{ResolvedRuntimePlugin, SettingsService};
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::ServerToWorker;
@@ -16,8 +16,8 @@ use burl_core::{
     AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, CreateJobRequest,
     DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus, LaunchSpec, NewCommandRun,
     NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine, RecoveredJobState,
-    RemoteTerminal, Result, ResumeJobRequest, RunSpec, RunningProcess, SteerJobRequest,
-    WorkspaceHandle,
+    RemoteTerminal, Result, ResumeJobRequest, RunSpec, RunningProcess, RuntimePluginProtocol,
+    SteerJobRequest, WorkspaceHandle,
 };
 use burl_runner_k8s::workspace_subpath_for_job;
 use burl_runner_local::LocalWorktreeRunner;
@@ -887,10 +887,22 @@ impl JobManager {
             ));
         }
 
-        if self.runner_name == "k8s-pod" && req.agent == AgentKind::Acp {
+        let runtime_plugin_id = req
+            .runtime_plugin_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let effective_agent = if runtime_plugin_id.is_some() {
+            AgentKind::Plugin
+        } else {
+            req.agent
+        };
+
+        if self.runner_name == "k8s-pod" && effective_agent == AgentKind::Acp {
             return Err(BurlError::InvalidRequest(format!(
                 "agent '{}' executes on the control-plane host and is disabled in k8s-pod mode; select Native Rust Agent or a containerized CLI agent",
-                req.agent
+                effective_agent
             )));
         }
 
@@ -951,6 +963,31 @@ impl JobManager {
             self.verify_allowed_repo_path(Path::new(&repo_path))?;
         }
 
+        if effective_agent == AgentKind::Plugin {
+            let pid = runtime_plugin_id.as_deref().ok_or_else(|| {
+                BurlError::InvalidRequest(
+                    "agent 'plugin' requires a non-empty 'runtime_plugin_id'".to_string(),
+                )
+            })?;
+            let plugin = self
+                .settings
+                .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)))
+                .await
+                .ok_or_else(|| {
+                    BurlError::InvalidRequest(format!("runtime plugin '{pid}' is not registered"))
+                })?;
+            if !plugin.def.enabled {
+                return Err(BurlError::InvalidRequest(format!(
+                    "runtime plugin '{pid}' is disabled"
+                )));
+            }
+            if self.runner_name == "k8s-pod" && plugin.def.protocol == RuntimePluginProtocol::Acp {
+                return Err(BurlError::InvalidRequest(format!(
+                    "ACP runtime plugin '{pid}' executes on the control-plane host and is disabled in k8s-pod mode"
+                )));
+            }
+        }
+
         let title = req
             .title
             .as_deref()
@@ -969,7 +1006,8 @@ impl JobManager {
             id: Uuid::new_v4(),
             title,
             prompt: req.prompt,
-            agent: req.agent,
+            agent: effective_agent,
+            runtime_plugin_id,
             repo_path,
             base_branch,
             worktree_branch: None,
@@ -1013,7 +1051,10 @@ impl JobManager {
                 EventPayload::StatusChanged {
                     from: None,
                     to: JobStatus::Queued,
-                    message: Some(format!("Job queued with agent '{}'", job.agent)),
+                    message: Some(match job.runtime_plugin_id.as_deref() {
+                        Some(pid) => format!("Job queued with runtime plugin '{pid}'"),
+                        None => format!("Job queued with agent '{}'", job.agent),
+                    }),
                 },
             )
             .await;
@@ -1106,7 +1147,10 @@ impl JobManager {
 
         if !handled_locally {
             if self.store.is_cluster_backed()
-                && matches!(job.agent, AgentKind::Native | AgentKind::Acp)
+                && matches!(
+                    job.agent,
+                    AgentKind::Native | AgentKind::Acp | AgentKind::Plugin
+                )
             {
                 self.store
                     .publish_control_command(&ControlCommand::Pause { job_id })
@@ -1205,7 +1249,10 @@ impl JobManager {
                 .await
                 .map_err(|_| BurlError::InvalidState("agent steering channel closed".to_string()))?;
         } else if self.store.is_cluster_backed()
-            && matches!(job.agent, AgentKind::Native | AgentKind::Acp)
+            && matches!(
+                job.agent,
+                AgentKind::Native | AgentKind::Acp | AgentKind::Plugin
+            )
         {
             self.store
                 .publish_control_command(&ControlCommand::Steer {
@@ -1552,7 +1599,7 @@ impl JobManager {
 
         match job.agent {
             AgentKind::Acp => {
-                self.execute_acp_job(&job, &handle, &extra_env).await;
+                self.execute_acp_job(&job, &handle, &extra_env, None).await;
             }
             AgentKind::Native => {
                 self.execute_native_job(
@@ -1564,8 +1611,32 @@ impl JobManager {
                 )
                 .await;
             }
+            AgentKind::Plugin => {
+                let plugin_id = job.runtime_plugin_id.as_deref().unwrap_or("");
+                let resolved = self
+                    .settings
+                    .resolve_runtime_plugin(plugin_id, Some(&handle.path))
+                    .await;
+                let Some(plugin) = resolved else {
+                    self.fail_job_with_notice(
+                        job_id,
+                        Some(JobStatus::Provisioning),
+                        "Runtime plugin not found",
+                        &format!("Runtime plugin '{plugin_id}' is no longer registered"),
+                    )
+                    .await;
+                    return;
+                };
+                if plugin.def.protocol == RuntimePluginProtocol::Acp {
+                    self.execute_acp_job(&job, &handle, &extra_env, Some(plugin))
+                        .await;
+                } else {
+                    self.execute_cli_job(&job, &handle, &extra_env, Some(plugin))
+                        .await;
+                }
+            }
             _ => {
-                self.execute_cli_job(&job, &handle, &extra_env).await;
+                self.execute_cli_job(&job, &handle, &extra_env, None).await;
             }
         }
 
@@ -1579,17 +1650,27 @@ impl JobManager {
         info!(job_id = %job_id, "job execution finished");
     }
 
-    async fn execute_acp_job(self: &Arc<Self>, job: &Job, handle: &WorkspaceHandle, job_extra_env: &HashMap<String, String>) {
+    async fn execute_acp_job(
+        self: &Arc<Self>,
+        job: &Job,
+        handle: &WorkspaceHandle,
+        job_extra_env: &HashMap<String, String>,
+        plugin: Option<ResolvedRuntimePlugin>,
+    ) {
         let job_id = job.id;
         let (control, mut approval_rx, policy) =
             self.register_control(job_id, job.require_approval).await;
 
+        let status_msg = match plugin.as_ref() {
+            Some(p) => format!("ACP plugin '{}' session running", p.def.display_name),
+            None => "ACP agent session running".to_string(),
+        };
         let _ = self
             .transition_status(
                 job_id,
                 Some(JobStatus::Provisioning),
                 JobStatus::Running,
-                Some("ACP agent session running".to_string()),
+                Some(status_msg),
                 None,
                 None,
             )
@@ -1598,12 +1679,43 @@ impl JobManager {
         let (tx, mut rx) = mpsc::channel::<EventPayload>(256);
         let job_clone = job.clone();
         let ws_path = handle.path.clone();
-        let runtime_cfg = self.settings.resolve_runtime_config(AgentKind::Acp).await;
+        let runtime_cfg = if plugin.is_none() {
+            self.settings.resolve_runtime_config(AgentKind::Acp).await
+        } else {
+            None
+        };
         let job_env_clone = job_extra_env.clone();
         let acp_task = tokio::spawn(async move {
-            let (bin_ov, extra_args, mut extra_env) = match runtime_cfg {
-                Some(c) => (c.binary_path, c.extra_args, c.env_vars),
-                None => (None, Vec::new(), std::collections::BTreeMap::new()),
+            let (bin_ov, extra_args, mut extra_env) = if let Some(p) = plugin {
+                let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
+                let mut env_map = std::collections::BTreeMap::new();
+                for (k, v) in p.def.env_vars {
+                    if !burl_core::CONTROL_PLANE_SECRET_ENVS
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&k))
+                    {
+                        env_map.insert(k, v);
+                    }
+                }
+                for (k, v) in p.secret_env_vars {
+                    if !burl_core::CONTROL_PLANE_SECRET_ENVS
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&k))
+                    {
+                        env_map.insert(k, v);
+                    }
+                }
+                let bin = job_clone
+                    .command_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Some(p.def.binary.clone()));
+                (bin, args, env_map)
+            } else {
+                match runtime_cfg {
+                    Some(c) => (c.binary_path, c.extra_args, c.env_vars),
+                    None => (None, Vec::new(), std::collections::BTreeMap::new()),
+                }
             };
             for (k, v) in job_env_clone {
                 if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
@@ -2211,10 +2323,20 @@ impl JobManager {
         }
     }
 
-    async fn execute_cli_job(&self, job: &Job, handle: &WorkspaceHandle, job_extra_env: &HashMap<String, String>) {
+    async fn execute_cli_job(
+        &self,
+        job: &Job,
+        handle: &WorkspaceHandle,
+        job_extra_env: &HashMap<String, String>,
+        plugin: Option<ResolvedRuntimePlugin>,
+    ) {
         let job_id = job.id;
         let resolve_locally = self.runner_name != "k8s-pod";
-        let runtime_cfg = self.settings.resolve_runtime_config(job.agent).await;
+        let runtime_cfg = if plugin.is_none() {
+            self.settings.resolve_runtime_config(job.agent).await
+        } else {
+            None
+        };
         let mut effective_job = job.clone();
         if let Some(ref cfg) = runtime_cfg {
             if effective_job.command_override.is_none() && cfg.binary_path.is_some() {
@@ -2224,11 +2346,21 @@ impl JobManager {
                 effective_job.model = cfg.default_model.clone();
             }
         }
-        let mut launch_spec = match burl_agent::build_launch_spec_with_resolution(
-            &effective_job,
-            handle.path.clone(),
-            resolve_locally,
-        ) {
+        let spec_result = if let Some(ref p) = plugin {
+            burl_agent::plugin::build_plugin_launch_spec(
+                &p.def,
+                &effective_job,
+                handle.path.clone(),
+                resolve_locally,
+            )
+        } else {
+            burl_agent::build_launch_spec_with_resolution(
+                &effective_job,
+                handle.path.clone(),
+                resolve_locally,
+            )
+        };
+        let mut launch_spec = match spec_result {
             Ok(spec) => spec,
             Err(e) => {
                 self.fail_job_with_notice(
@@ -2241,6 +2373,29 @@ impl JobManager {
                 return;
             }
         };
+
+        if let Some(ref p) = plugin {
+            for (k, v) in &p.secret_env_vars {
+                if !burl_core::CONTROL_PLANE_SECRET_ENVS
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(k))
+                {
+                    launch_spec.env.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(img) = p
+                .def
+                .k8s_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                launch_spec
+                    .env
+                    .entry("BURL_K8S_STEP_IMAGE".to_string())
+                    .or_insert_with(|| img.to_string());
+            }
+        }
 
         if let Some(ref cfg) = runtime_cfg {
             if !cfg.extra_args.is_empty() && job.agent != AgentKind::CustomShell {
@@ -2511,6 +2666,18 @@ impl JobManager {
             .workspace_path
             .clone()
             .unwrap_or_else(|| job.repo_path.clone());
+        let plugin_def = if job.agent == AgentKind::Plugin {
+            if let Some(pid) = job.runtime_plugin_id.as_deref() {
+                self.settings
+                    .resolve_runtime_plugin(pid, Some(Path::new(&ws_display)))
+                    .await
+                    .map(|p| p.def)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut tracker = CliEventAuditTracker::new(job.clone(), ws_display, Arc::clone(&policy));
         let mut shell_output_excerpt = String::new();
         let mut delta_buf = DeltaCoalescer::default();
@@ -2529,7 +2696,10 @@ impl JobManager {
                         }
                         shell_output_excerpt.push_str(&chunk.line);
                     }
-                    let events = burl_agent::parse_output_line(job.agent, chunk.stream, &chunk.line);
+                    let events = match plugin_def.as_ref() {
+                        Some(p) => burl_agent::plugin::parse_plugin_output_line(p, chunk.stream, &chunk.line),
+                        None => burl_agent::parse_output_line(job.agent, chunk.stream, &chunk.line),
+                    };
                     for payload in events {
                         match payload {
                             EventPayload::AgentMessageDelta { message_id, role, delta } => {
@@ -2776,6 +2946,7 @@ impl JobManager {
             title: Some(existing.title),
             prompt: existing.prompt,
             agent: existing.agent,
+            runtime_plugin_id: existing.runtime_plugin_id,
             repo_path: Some(existing.repo_path),
             base_branch: existing.base_branch,
             command_override: existing.command_override,

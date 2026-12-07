@@ -750,6 +750,7 @@ mod tests {
             title: "Audit test".into(),
             prompt: "Run tests".into(),
             agent: AgentKind::ClaudeCode,
+            runtime_plugin_id: None,
             repo_path: "/repo".into(),
             base_branch: None,
             worktree_branch: None,

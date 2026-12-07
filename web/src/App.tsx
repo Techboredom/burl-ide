@@ -417,7 +417,7 @@ export function App() {
                   ? `Job failed: ${job.title}`
                   : `Job cancelled: ${job.title}`;
             const notif = new Notification(heading, {
-              body: `${agentDisplayName(job.agent)} · ${repoBasename(job.repo_path)}`,
+              body: `${agentDisplayName(job.agent, job.runtime_plugin_id)} · ${repoBasename(job.repo_path)}`,
               tag: `burl-job-${job.id}-${job.status}`,
             });
             notif.onclick = () => {
@@ -1417,7 +1417,7 @@ export function App() {
                     <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-400">
                       <span className="inline-flex items-center gap-1 font-mono text-amber-300/90">
                         <Cpu className="h-3 w-3" />
-                        {agentDisplayName(job.agent)}
+                        {agentDisplayName(job.agent, job.runtime_plugin_id)}
                       </span>
                       <span className="inline-flex items-center gap-1 truncate">
                         <FolderGit2 className="h-3 w-3 shrink-0 text-zinc-500" />
@@ -1575,7 +1575,7 @@ export function App() {
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-400">
                       <span className="inline-flex items-center gap-1 font-mono text-amber-300">
                         <Cpu className="h-3.5 w-3.5" />
-                        {agentDisplayName(selectedJob.agent)}
+                        {agentDisplayName(selectedJob.agent, selectedJob.runtime_plugin_id)}
                         {selectedJob.model ? ` (${selectedJob.model})` : ""}
                       </span>
                       <span className="inline-flex items-center gap-1 font-mono text-[11px]">

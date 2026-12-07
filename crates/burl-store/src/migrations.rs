@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -597,6 +597,29 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 7, name = "0007_pipelines_artifacts_triggers", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&8) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 8 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("runtime_plugin_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN runtime_plugin_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 8 (jobs.runtime_plugin_id) failed: {e}"))
+                })?;
+        }
+
+        record_sqlite_migration(&mut tx, 8, "0008_runtime_plugins").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 8 failed: {e}")))?;
+        info!(version = 8, name = "0008_runtime_plugins", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1051,6 +1074,15 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
 
         record_pg_migration(&mut tx, 7, "0007_pipelines_artifacts_triggers").await?;
         info!(version = 7, name = "0007_pipelines_artifacts_triggers", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&8) {
+        sqlx::query("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS runtime_plugin_id TEXT")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("postgres migration 8 failed: {e}")))?;
+        record_pg_migration(&mut tx, 8, "0008_runtime_plugins").await?;
+        info!(version = 8, name = "0008_runtime_plugins", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

@@ -698,7 +698,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     let secret_box = SecretBox::from_env_or_data_dir(encryption_key.as_deref(), &args.data_dir)?;
     let settings = Arc::new(
-        SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor)).await?,
+        SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor))
+            .await?
+            .with_plugins_dir(args.data_dir.join("plugins").join("runtimes")),
     );
     let repos_dir = args.data_dir.join("repos");
 

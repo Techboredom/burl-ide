@@ -2429,6 +2429,7 @@ mod tests {
             title: "Native test".to_string(),
             prompt: prompt.to_string(),
             agent: AgentKind::Native,
+            runtime_plugin_id: None,
             repo_path: ".".to_string(),
             base_branch: None,
             worktree_branch: None,

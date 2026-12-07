@@ -18,7 +18,7 @@ use crate::repos::{self, CloneRepoRequest};
 use crate::settings::{
     SettingsService, UpsertGitCredentialRequest, UpsertModelProviderRequest,
     UpsertKnowledgeSourceRequest, UpsertMcpServerRequest, UpsertPolicyRuleRequest,
-    UpsertRuntimeConfigRequest, WriteCliConfigRequest,
+    UpsertRuntimeConfigRequest, UpsertRuntimePluginRequest, WriteCliConfigRequest,
 };
 use crate::workspace::{
     self, GitAuthor, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
@@ -37,7 +37,8 @@ use burl_core::{
     constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
     AuthMethod, BurlError, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
     NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, Role, SessionRecord,
-    starter_pipeline_templates, PipelineTriggerKind, SteerJobRequest, User, UserJobTemplate,
+    starter_pipeline_templates, starter_runtime_plugins, PipelineTriggerKind, SteerJobRequest,
+    User, UserJobTemplate,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -189,6 +190,15 @@ pub fn router(state: AppState) -> Router {
         .route("/settings/runtimes", get(list_runtimes))
         .route("/settings/runtimes/{kind}", put(upsert_runtime))
         .route("/settings/runtimes/{kind}/test", post(test_runtime))
+        .route(
+            "/settings/runtime-plugins",
+            get(list_runtime_plugins).post(upsert_runtime_plugin),
+        )
+        .route("/settings/runtime-plugins/{id}", delete(delete_runtime_plugin))
+        .route(
+            "/settings/runtime-plugins/{id}/test",
+            post(test_runtime_plugin),
+        )
         .route(
             "/settings/cli-config/{tool}",
             get(read_cli_config).put(write_cli_config),
@@ -1778,6 +1788,13 @@ async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
         }
     }
 
+    for (plugin_def, source) in state.settings.list_enabled_runtime_plugin_defs().await {
+        presets.push(burl_agent::plugin::plugin_to_preset_info(
+            &plugin_def,
+            &source,
+        ));
+    }
+
     Json(serde_json::json!({
         "agents": presets,
     }))
@@ -2793,6 +2810,77 @@ async fn test_runtime(
         .parse()
         .map_err(|e: String| ApiError(BurlError::InvalidRequest(e)))?;
     let result = state.settings.test_runtime(kind).await?;
+    Ok(Json(serde_json::json!({ "result": result })))
+}
+
+async fn list_runtime_plugins(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let plugins = state.settings.list_runtime_plugins().await?;
+    let starters = starter_runtime_plugins();
+    Ok(Json(serde_json::json!({
+        "plugins": plugins,
+        "starters": starters,
+    })))
+}
+
+async fn upsert_runtime_plugin(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<UpsertRuntimePluginRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let plugin = state.settings.upsert_runtime_plugin(req).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "runtime_plugin.upsert",
+        Some("runtime_plugin"),
+        Some(&plugin.id),
+        format!("Saved runtime plugin '{}' ({})", plugin.display_name, plugin.id),
+        serde_json::json!({
+            "display_name": plugin.display_name,
+            "protocol": plugin.protocol,
+            "binary": plugin.binary,
+        }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "plugin": plugin })))
+}
+
+async fn delete_runtime_plugin(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let deleted = state.settings.delete_runtime_plugin(&id).await?;
+    if deleted {
+        record_control_audit(
+            state.manager.store(),
+            Some(&actor),
+            "runtime_plugin.delete",
+            Some("runtime_plugin"),
+            Some(&id),
+            format!("Deleted runtime plugin '{id}'"),
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn test_runtime_plugin(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let result = state.settings.test_runtime_plugin(&id).await?;
     Ok(Json(serde_json::json!({ "result": result })))
 }
 

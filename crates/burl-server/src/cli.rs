@@ -37,9 +37,13 @@ pub struct RunArgs {
     /// Task prompt (or shell script for `custom-shell`). Pass `-` to read from stdin.
     pub prompt: Option<String>,
 
-    /// Agent runtime (`claude-code`, `opencode`, `pi`, `antigravity`, `acp`, `native`, `custom-shell`)
+    /// Agent runtime (`claude-code`, `opencode`, `pi`, `antigravity`, `acp`, `native`, `custom-shell`, `plugin`)
     #[arg(short, long, default_value = "native")]
     pub agent: AgentKind,
+
+    /// Declarative runtime plugin ID (e.g. `codex`, `gemini-cli`, `aider`); sets `--agent plugin` automatically
+    #[arg(long)]
+    pub plugin: Option<String>,
 
     /// Optional human-readable job title
     #[arg(short, long)]
@@ -463,10 +467,23 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         bail!("prompt or --command cannot be empty");
     }
 
+    let runtime_plugin_id = args
+        .plugin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let agent = if runtime_plugin_id.is_some() {
+        AgentKind::Plugin
+    } else {
+        args.agent
+    };
+
     let req = CreateJobRequest {
         title: args.title,
         prompt,
-        agent: args.agent,
+        agent,
+        runtime_plugin_id,
         repo_path: args.repo,
         base_branch: args.branch,
         command_override: args.command,
@@ -1154,6 +1171,7 @@ mod tests {
             title: title.to_string(),
             prompt: "test".to_string(),
             agent: AgentKind::CustomShell,
+            runtime_plugin_id: None,
             repo_path: "/tmp".to_string(),
             base_branch: None,
             worktree_branch: None,

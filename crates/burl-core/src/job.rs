@@ -82,10 +82,24 @@ pub enum AgentKind {
     Acp,
     Native,
     CustomShell,
+    Plugin,
 }
 
 impl AgentKind {
     pub fn all() -> &'static [AgentKind] {
+        &[
+            Self::ClaudeCode,
+            Self::OpenCode,
+            Self::Pi,
+            Self::Antigravity,
+            Self::Acp,
+            Self::Native,
+            Self::CustomShell,
+            Self::Plugin,
+        ]
+    }
+
+    pub fn built_ins() -> &'static [AgentKind] {
         &[
             Self::ClaudeCode,
             Self::OpenCode,
@@ -106,6 +120,7 @@ impl AgentKind {
             Self::Acp => "acp",
             Self::Native => "native",
             Self::CustomShell => "custom-shell",
+            Self::Plugin => "plugin",
         }
     }
 }
@@ -128,6 +143,7 @@ impl FromStr for AgentKind {
             "acp" => Ok(Self::Acp),
             "native" | "burl-native" => Ok(Self::Native),
             "custom-shell" | "shell" => Ok(Self::CustomShell),
+            "plugin" => Ok(Self::Plugin),
             other => Err(format!("unknown agent kind: {other}")),
         }
     }
@@ -142,6 +158,12 @@ pub struct AgentPresetInfo {
     pub resolved_binary: Option<String>,
     pub available: bool,
     pub supports_model: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +201,8 @@ pub struct Job {
     pub title: String,
     pub prompt: String,
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_plugin_id: Option<String>,
     pub repo_path: String,
     pub base_branch: Option<String>,
     pub worktree_branch: Option<String>,
@@ -221,6 +245,8 @@ pub struct CreateJobRequest {
     pub title: Option<String>,
     pub prompt: String,
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_plugin_id: Option<String>,
     pub repo_path: Option<String>,
     pub base_branch: Option<String>,
     pub command_override: Option<String>,

@@ -4,6 +4,7 @@ pub mod event;
 pub mod identity;
 pub mod job;
 pub mod pipeline;
+pub mod plugin;
 pub mod runner;
 pub mod security;
 
@@ -33,6 +34,10 @@ pub use pipeline::{
     PipelineArtifact, PipelineDefinition, PipelineRun, PipelineRunDetail, PipelineRunStatus,
     PipelineStarterTemplate, PipelineStepDef, PipelineStepKind, PipelineStepRun,
     PipelineStepStatus, PipelineTriggerKind, StepDependency, StepResources,
+};
+pub use plugin::{
+    starter_runtime_plugins, validate_runtime_plugin, validate_runtime_plugin_id, RuntimePluginDef,
+    RuntimePluginProtocol, RuntimePluginPublic, StreamJsonMapping,
 };
 pub use runner::{
     ExecOutput, JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RecoveredJobState,

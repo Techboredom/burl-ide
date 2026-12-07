@@ -1162,6 +1162,7 @@ impl PipelineManager {
                 title: Some(format!("[{}] {}", pipeline.name, step_def.name)),
                 prompt: rendered_prompt.clone(),
                 agent: step_def.agent,
+                runtime_plugin_id: step_def.runtime_plugin_id.clone(),
                 repo_path: repo_path.clone(),
                 base_branch: base_branch.clone(),
                 command_override: step_def.command_override.clone(),

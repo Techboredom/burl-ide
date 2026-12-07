@@ -318,16 +318,18 @@ pub trait JobRunner: Send + Sync {
   - Implemented `@burl` issue/PR comment mention triggers (with `<!-- burl-bot -->` marker loop prevention), issue label triggers, and failed CI workflow/pipeline auto-remediation triggers (`workflow_run` / `Pipeline Hook`), plus automatic start and completion summary comment-back via `post_issue_comment`.
   - Added **Settings → Forge Bots** (`ForgeIntegrationsTab.tsx`) for managing Forgejo/GitHub/GitLab webhook integrations, one-time secret reveal, and secret rotation.
 
-### Phase 13 — Pluggable Agent Runtime Architecture (Planned)
+### Phase 13 — Pluggable Agent Runtime Architecture (Completed)
 
 *Goal: Keep Burl's core built-in runtimes (`native`, `claude-code`, `opencode`, `pi`, `antigravity`, `acp`, `custom-shell`) first-class while allowing users and teams to drop in any external CLI or ACP coding agent declaratively—without modifying or recompiling Burl.*
 
-- **13A — Declarative Runtime Plugin Schema & Unified Runtime Abstraction:**
-  - Define `RuntimePluginDef` in `burl-core` (YAML/JSON): `id`, `display_name`, `description`, `protocol` (`stream-json` | `acp` | `plain-text`), `binary`, safe argv `args_template` (`{{prompt}}`, `{{model}}`, `{{workspace}}`, `{{max_turns}}`, `{{branch}}` substituted as discrete argv tokens with zero shell interpolation), `prompt_delivery` (`arg` | `stdin` | `env`), `model_flag`, `max_turns_flag`, `version_args`, `default_model`, `k8s_image`, default/secret env vars, and configurable `StreamJsonMapping` extractors (`text_delta`, `assistant_message`, `tool_use`, `tool_result`, `usage`, `error`).
-  - Add `AgentKind::Plugin` + `runtime_plugin_id` (`jobs` schema migration v8 in SQLite & PostgreSQL) and unify launch spec + output parsing in `burl-agent` so plugin runtimes work identically across local worktrees, Kubernetes Pods, pipelines, Forge bots, and `burl run --plugin <id>`.
-- **13B — Plugin Discovery, Community Starter Catalog & Management UI:**
-  - Load runtime plugins from Settings DB (with AES-256-GCM encrypted secret env vars and `/api/v1/settings/runtime-plugins` CRUD + `/test` probe), drop-in host files (`<data-dir>/plugins/runtimes/*.yaml`), and repo-local manifests (`.burl/runtimes/*.yaml`).
-  - Ship built-in one-click starter manifests (**OpenAI Codex CLI**, **Gemini CLI**, **Aider**, **Goose**, **Generic ACP Adapter**) that users can import, customize, or export as YAML in **Settings → Runtime Plugins**, automatically appearing in the **New Job** launcher with live binary availability status.
+- **13A — Declarative Runtime Plugin Schema & Unified Runtime Abstraction (Completed):**
+  - Added `crates/burl-core/src/plugin.rs` defining `RuntimePluginDef`, `RuntimePluginPublic`, `RuntimePluginProtocol` (`stream-json` | `acp` | `plain-text`), `StreamJsonMapping`, validation helpers, and 5 starter manifests (**OpenAI Codex CLI**, **Gemini CLI**, **Aider**, **Goose**, **Custom ACP Agent**).
+  - Added `AgentKind::Plugin` and `runtime_plugin_id` across `Job`, `CreateJobRequest`, `PipelineStepDef`, and SQLite/PostgreSQL schema migration **v8** (`0008_runtime_plugins`).
+  - Added `crates/burl-agent/src/plugin.rs` with discrete argv template rendering (`{{prompt}}`, `{{model}}`, `{{workspace}}`, `{{max_turns}}`, `{{branch}}` with flag-injection guards and `CONTROL_PLANE_SECRET_ENVS` stripping), ACP plugin argument rendering, and dot-path `StreamJsonMapping` + built-in JSON fallback output parsing.
+  - Wired plugin execution into `JobManager` (supporting CLI `stream-json`/`plain-text` jobs, ACP plugin jobs with HITL approvals & steering, per-plugin `k8s_image` overrides via `BURL_K8S_STEP_IMAGE`, job retries, and K8s re-attachment) and added `burl run --plugin <id>` to the CLI.
+- **13B — Plugin Discovery, Community Starter Catalog & Management UI (Completed):**
+  - Added `SettingsService` plugin management (`NS_RUNTIME_PLUGINS` with AES-256-GCM encrypted secret env vars registered in `SecretRedactor`), drop-in YAML/JSON discovery from `<data-dir>/plugins/runtimes/` and repo-local `.burl/runtimes/`, plus `/api/v1/settings/runtime-plugins` CRUD, `/test` binary probe, and live `/api/v1/agents` inclusion.
+  - Added **Settings → Plugins** (`RuntimePluginsTab.tsx`) with one-click starter catalog installs, form & raw YAML/JSON manifest editor, encrypted secret env var management, live binary test probe, and seamless integration into `NewJobModal.tsx` and job badges.
 
 ### Phase 14 — Interactive Diff Review & Turn Checkpoint Time-Travel (Planned)
 
@@ -349,14 +351,16 @@ pub trait JobRunner: Send + Sync {
 - **15B — Embedded Browser IDE Preview Tab:**
   - Add a **Preview** pane in the Web IDE split view with detected port selector, URL bar, reload/open-in-new-tab controls, and responsive mobile/tablet viewport toggles.
 
-### Phase 16 — Docker Container Runner (`burl-runner-docker`) (Planned)
+### Phase 16 — Docker & Podman Container Runner (`burl-runner-container`) (Planned)
 
-*Goal: Provide lightweight, hardened container isolation for single-server and homelab deployments without requiring a full Kubernetes cluster.*
+*Goal: Provide lightweight, hardened OCI container isolation (including rootless, daemonless Podman) for single-server, workstation, and homelab deployments without requiring a full Kubernetes cluster.*
 
-- **16A — `burl-runner-docker` Crate & Hardened Container Lifecycle:**
-  - Implement `DockerRunner` behind the `JobRunner` trait (`--runner docker`), supporting per-job / per-plugin container images, `--cap-drop=ALL`, `--security-opt no-new-privileges`, configurable `--memory`, `--cpus`, `--pids-limit`, optional `--network=none` sandboxing, workspace bind mounts, and startup container reconciliation/GC.
-- **16B — Interactive `docker exec` PTY & Containerized `burl worker` Support:**
-  - Wire interactive `open_terminal` and non-TTY `exec_command` via `docker exec` for full `Code`, `Diff & Git`, and `Terminal` parity, and support running headless `burl worker` inside Docker containers over the authenticated WS bridge.
+- **16A — `burl-runner-container` Crate (Docker & Podman Engines) & Hardened Lifecycle:**
+  - Implement `ContainerRunner` behind the `JobRunner` trait supporting both `--runner docker` and `--runner podman` (with optional `--container-cli` binary override for compatible OCI CLIs like `nerdctl`), sharing a unified OCI container lifecycle while handling engine-specific ergonomics:
+    - **Hardened defaults:** per-job / per-plugin container images, `--cap-drop=ALL`, `--security-opt no-new-privileges`, configurable `--memory`, `--cpus`, `--pids-limit`, optional `--network=none` sandboxing, isolated git worktree bind mounts, and startup container reconciliation/GC (`burl.job_id` labels).
+    - **Podman first-class support:** rootless/daemonless execution (no root daemon socket required), automatic `--userns=keep-id` UID/GID mapping so workspace files retain host ownership, configurable SELinux bind-mount relabeling (`:Z` / `:z`), and `host.containers.internal` control-plane bridge routing.
+- **16B — Interactive Container PTY (`exec`) & Containerized `burl worker` Support:**
+  - Wire interactive `open_terminal` and non-TTY `exec_command` via `<engine> exec` for full `Code`, `Diff & Git`, and `Terminal` parity across both Docker and Podman, and support running headless `burl worker` inside containers over the authenticated WS bridge.
 
 ### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Planned)
 

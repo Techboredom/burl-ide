@@ -847,6 +847,7 @@ export function AuditTrailPane({
             <option value="antigravity">Antigravity</option>
             <option value="acp">ACP</option>
             <option value="custom-shell">Custom Shell</option>
+            <option value="plugin">Runtime Plugin</option>
           </select>
 
           {globalKind === "commands" && (
