@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.0.0"
+  tag: "1.1.0"
 
 serviceAccount:
   create: true
@@ -49,7 +49,7 @@ metrics:
   prometheusScrape: false
 
 config:
-  # Runner backend: "k8s" (recommended in Kubernetes) or "local"
+  # Runner backend: "k8s" (recommended in Kubernetes), "docker", "podman", or "local"
   runner: k8s
   # Default repository URL or path pre-filled in the Web UI
   defaultRepo: ""
@@ -85,7 +85,7 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.0.0
+    image: ghcr.io/burl-dev/burl-agent:1.1.0
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""

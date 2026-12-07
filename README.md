@@ -1,20 +1,22 @@
 # Burl
 
-**Burl** is a Rust-based web IDE and control plane for **long-running agentic coding jobs**. It runs as a single Rust binary (with its React + TypeScript UI embedded) on a laptop, dev server, or Kubernetes cluster, giving you a unified, reconnectable workspace across desktop, tablet, and mobile browsers—plus a built-in remote CLI client (`burl run`, `ls`, `logs -f`, `cancel`, `attach`) and a self-contained headless Kubernetes worker (`burl worker`).
+**Burl** is a Rust-based web IDE and control plane for **long-running agentic coding jobs**. It runs as a single Rust binary (with its installable React + TypeScript PWA UI embedded) on a laptop, dev server, Docker/Podman host, or Kubernetes cluster, giving you a unified, reconnectable workspace across desktop, tablet, and mobile browsers—plus a built-in remote CLI client (`burl run`, `ls`, `logs -f`, `cancel`, `attach`) and a self-contained headless container/Kubernetes worker (`burl worker`).
 
 ---
 
 ## Highlights
 
 - **Decoupled Long-Running Execution** — Jobs outlive closed browser tabs, sleeping laptops, and dropped mobile connections. Every event is persisted with a monotonic sequence number (`seq`), and WebSocket clients reconnect via `?after_seq=N` with zero missed events.
-- **First-Class Native Rust Agent & Hybrid Runtime** — Run Burl's production-grade built-in **Native Rust Agent** locally or inside isolated Kubernetes Pods via headless `burl worker` with zero external Node/Python CLI dependencies: live SSE token-by-token streaming (Anthropic / OpenAI-compatible / Ollama / LM Studio / vLLM), parallel read-only tool execution, automatic context-window compaction, jailed tools (`list_dir`, `find_files`, `read_file`, `grep_search`, `git_status`, `git_diff`, `write_file`, `edit_file`, atomic `apply_patch`, `delete_file`, `run_command`, SSRF-guarded `web_fetch`, and read-only `spawn_subagent` delegation), `.burl/AGENTS.md` project instructions, prompt profiles, rate-limit retries with automatic provider/model fallback, fast-model routing, and durable turn checkpoints. Also supports external CLI agents (**Claude Code**, **OpenCode**, **Pi**, **Antigravity**), **ACP JSON-RPC 2.0**, and **Custom Shell** scripts, all configurable right in Settings.
+- **First-Class Native Rust Agent, Live MCP & Pluggable Runtimes** — Run Burl's production-grade built-in **Native Rust Agent** locally, inside Docker/Podman containers, or in isolated Kubernetes Pods via headless `burl worker` with zero external Node/Python CLI dependencies: live SSE token-by-token streaming (Anthropic / OpenAI-compatible / Ollama / LM Studio / vLLM), parallel read-only tool execution, automatic context-window compaction, jailed tools (`list_dir`, `find_files`, `read_file`, `grep_search`, `git_status`, `git_diff`, `write_file`, `edit_file`, atomic `apply_patch`, `delete_file`, `run_command`, compiler/linter `get_diagnostics`, SSRF-guarded `web_fetch`, and read-only `spawn_subagent` delegation), **live MCP JSON-RPC 2.0 tool execution** (`stdio`, `sse`, `streamable_http` servers discovered and called directly by the agent), `.burl/AGENTS.md` project instructions, prompt profiles, rate-limit retries with automatic provider/model fallback, fast-model routing, and durable **turn checkpoints with time-travel rewind**. Also supports external CLI agents (**Claude Code**, **OpenCode**, **Pi**, **Antigravity**), **ACP JSON-RPC 2.0**, **Custom Shell** scripts, and user-defined **Pluggable Runtime Plugins** (`burl run --plugin <id>`) configurable in Settings with zero Rust recompilation.
+- **Built-in Browser IDE, LSP Intelligence, Live App Preview & Native Forge PRs** — Code-first workspace with a lazy file tree, workspace-wide text search (`Cmd/Ctrl+Shift+F`), inline file/folder create/rename/delete, Quick File Finder (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+K`), **CodeMirror 6** editor (`Cmd/Ctrl+S`) with live **LSP code intelligence** (inline diagnostics, hover docs, go-to-definition, and autocomplete over WebSocket for `rust-analyzer`, `typescript-language-server`, `pyright`/`pylsp`, `gopls`, etc.), expanded **Git Diff / Stage / Unstage / Discard / Branch Switch / Fetch / Pull / Commit / Push / Commit Log** viewer, **Interactive Diff Review Comments** that queue line-anchored feedback directly into structured agent steering, **Turn Checkpoint Time-Travel Rewind** (revert workspace + conversation state to any prior turn), an **Authenticated Live App Preview Proxy** (auto-discovers listening dev-server ports inside the workspace with responsive Desktop/Tablet/Mobile viewports), **Native Forgejo / Gitea / GitHub / GitLab API Pull Request creation & inbound `@burl` bot webhooks** (launch jobs from issues or PR comments with automatic status/PR replies), managed **Remote Git Cloning** (`<data-dir>/repos/`) with AES-256-GCM encrypted HTTPS PAT & SSH Key credentials, persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), draggable **Split View**, Markdown/JSON transcript export, windowed timeline rendering, and server-backed per-user **Job Templates**.
+- **Parallel "Best-of-N" Model Arena & Cost/Usage Analytics** — Launch side-by-side **Arena** comparison runs across multiple models, agents, or plugins against the same prompt and repo, compare live status/tokens/cost/unified diffs in one split view, and promote the winning branch/workspace with one click. Track team spend, token consumption, success rates, and duration in the **Analytics** dashboard (daily charts, breakdowns by model/agent/user/repo, CSV export) and enforce configurable **Monthly USD Spend Caps** (global and per-user soft warnings or hard launch blocks).
 - **Multi-Stage Job Pipelines (DAGs), Artifacts & RAG / MCP Wiring** — Compose multi-stage YAML/JSON DAG pipelines with parallel fan-out/fan-in, conditional edges, standalone Approval Gates, per-step K8s image/resource overrides, `.burl/pipelines/*.yaml` import, interactive SVG DAG graph UI, typed step outputs & artifact storage (local / K8s RWX PVC / S3 SigV4), 5-field UTC cron schedules, HMAC-SHA256 inbound webhooks, and encrypted **MCP Server** & **Knowledge Source** wiring.
-- **Built-in Browser IDE & Full Git Management** — Code-first workspace with a lazy file tree, workspace-wide text search (`Cmd/Ctrl+Shift+F`), inline file/folder create/rename/delete, Quick File Finder (`Cmd/Ctrl+P`), Command Palette (`Cmd/Ctrl+K`), **CodeMirror 6** editor (`Cmd/Ctrl+S`), expanded **Git Diff / Stage / Unstage / Discard / Branch Switch / Fetch / Pull / Commit / Push / Commit Log / Create PR (`gh`)** viewer, managed **Remote Git Cloning** (`<data-dir>/repos/`) with AES-256-GCM encrypted HTTPS PAT & SSH Key credentials (team global or per-user personal scope), persistent attachable **xterm.js** PTY terminal (128 KB scrollback replay), draggable **Split View**, Markdown/JSON transcript export, windowed timeline rendering, browser desktop notifications & unread tab badges, and server-backed per-user **Job Templates**.
+- **Installable PWA & Native Web Push Notifications** — Install Burl directly onto desktop, iOS, or Android home screens with offline app-shell caching (`site.webmanifest` + service worker) and receive native OS push alerts on job completion, failures, and pending HITL approval gates even when all browser tabs are closed—powered by a zero-dependency Rust RFC 8291 / VAPID (`P-256` ECDH + `AES-128-GCM`) Web Push implementation with auto-generated encrypted VAPID keys.
 - **Multi-User Identity, RBAC & Enterprise OIDC SSO** — Full multi-user collaboration with `Admin`, `Operator`, `Developer`, `Approver`, and `Viewer` roles enforced across REST & WebSockets, `HttpOnly; SameSite=Lax` session cookies, scoped Personal Access Tokens (`burl_pat_...`), standards-based **OIDC Authorization Code + PKCE** SSO (Discovery + JWKS RS/ES verification, JIT provisioning, group-to-role mapping), Private/Shared job visibility, per-user Git commit authorship, live multi-user presence indicators, and an append-only control-plane audit log (`audit_events`). Zero-config loopback single-user mode and `--trusted-auth-header` remain frictionless.
-- **Remote CLI Client** — Control a local or remote Burl server straight from your terminal via `burl run`, `burl ls`, `burl logs -f`, `burl cancel`, and interactive raw-TTY `burl attach` using `BURL_URL` and `BURL_TOKEN` (static token or Personal Access Token).
-- **Human-in-the-Loop Controls & Audit Trail** — Pause/unpause between turns, inject live mid-run steering instructions, gate mutating file edits, shell commands, or web fetches behind configurable policy rules and interactive **Approve / Deny** prompts (stamped with actor attribution, working seamlessly across local runs and K8s `burl worker` Pods), and inspect/export tamper-evident SHA-256 hash-chained command & file-change audit trails.
-- **Hardened Security & Guardrails** — Constant-time bearer/PAT/session/worker-bridge auth, same-origin `Host`/`Origin`/`Sec-Fetch-Site` guards against DNS rebinding & CSWSH, AES-256-GCM encryption at rest (`BURL_ENCRYPTION_KEY`) for stored credentials/API keys, child-process control-plane & worker secret stripping, SSRF IP blocking on `web_fetch`, automatic **secret redaction** across timelines/checkpoints/webhooks, `--allowed-repo-roots` workspace boundaries, **concurrency queue limits**, per-job **turn & USD cost budgets**, and configurable **per-IP HTTP rate limiting**.
-- **Single-Binary to Kubernetes Scale** — Defaults to embedded **SQLite WAL** + local **`git worktree`** isolation with numbered transactional schema migrations; scales cleanly to stateless HA replicas backed by **PostgreSQL** (`LISTEN/NOTIFY` cross-replica event fan-out and live `cancel`/`pause`/`steer`/`approve` control routing without sticky sessions) and **`K8sPodRunner`** (`kube-rs` Pod lifecycle, self-contained Native `burl worker` Pods over authenticated WS bridge, startup Pod re-attachment, log streaming, interactive `pods/exec` terminals, and full `Code`/`Diff & Git` workspace parity via shared RWX PVC mount or `pods/exec` fallback), complete with DB-backed liveness/readiness probes, graceful `SIGTERM` draining, job retention & orphaned worktree GC, Prometheus `/metrics`, Helm manifests, RBAC, NetworkPolicies, and Webhook / Slack alerts.
+- **Remote CLI Client** — Control a local or remote Burl server straight from your terminal via `burl run` (including `--plugin`), `burl ls`, `burl logs -f`, `burl cancel`, and interactive raw-TTY `burl attach` using `BURL_URL` and `BURL_TOKEN` (static token or Personal Access Token).
+- **Human-in-the-Loop Controls & Audit Trail** — Pause/unpause between turns, inject live mid-run steering instructions (including inline diff review threads), gate mutating file edits, shell commands, or web fetches behind configurable policy rules and interactive **Approve / Deny** prompts (stamped with actor attribution, working seamlessly across local, Docker/Podman, and K8s `burl worker` runs), and inspect/export tamper-evident SHA-256 hash-chained command & file-change audit trails.
+- **Hardened Security & Guardrails** — Constant-time bearer/PAT/session/worker-bridge auth, same-origin `Host`/`Origin`/`Sec-Fetch-Site` guards against DNS rebinding & CSWSH, AES-256-GCM encryption at rest (`BURL_ENCRYPTION_KEY`) for stored credentials/API keys/VAPID keys, child-process control-plane & worker secret stripping, SSRF IP blocking on `web_fetch`, automatic **secret redaction** across timelines/checkpoints/webhooks, `--allowed-repo-roots` workspace boundaries, **concurrency queue limits**, per-job **turn & USD cost budgets**, monthly spend caps, and configurable **per-IP HTTP rate limiting**.
+- **Single-Binary to Container & Kubernetes Scale** — Defaults to embedded **SQLite WAL** + local **`git worktree`** isolation with numbered transactional schema migrations; runs sandboxed local workloads inside **Docker** or **rootless Podman** containers (`--runner docker` / `--runner podman` with `--cap-drop=ALL`, `--pids-limit`, `--userns=keep-id`, SELinux relabeling, container PTY exec, and containerized `burl worker`); and scales cleanly to stateless HA replicas backed by **PostgreSQL** (`LISTEN/NOTIFY` cross-replica event fan-out and live `cancel`/`pause`/`steer`/`approve` control routing without sticky sessions) and **`K8sPodRunner`** (`kube-rs` Pod lifecycle, self-contained Native `burl worker` Pods over authenticated WS bridge, startup Pod re-attachment, log streaming, interactive `pods/exec` terminals, and full `Code`/`Diff & Git` workspace parity via shared RWX PVC mount or `pods/exec` fallback), complete with DB-backed liveness/readiness probes, graceful `SIGTERM` draining, job retention & orphaned worktree GC, Prometheus `/metrics`, Helm manifests, RBAC, NetworkPolicies, and Webhook / Slack / Web Push alerts.
 
 ---
 
@@ -22,16 +24,16 @@
 
 ```mermaid
 flowchart TB
-    UI["Burl Web IDE (React 19 · Vite · Tailwind · CodeMirror 6 · xterm.js)"]
+    UI["Burl Web IDE & PWA (React 19 · Vite · Tailwind · CodeMirror 6 + LSP · xterm.js · Preview · Arena · Analytics)"]
     CLI["Burl CLI Client (run · ls · logs -f · cancel · attach)"]
-    WORKER["K8s Native Agent Pod (burl worker — zero Node/Python deps)"]
+    WORKER["Container / K8s Native Worker (burl worker — zero Node/Python deps)"]
 
     subgraph Server["burl-server (Single Rust Binary — Axum + Tokio)"]
-        API["REST + WebSocket Gateway (OIDC · Sessions · PATs · RBAC · Worker Bridge · Presence · Rate Limit · Metrics · Embedded UI)"]
-        MGR["Job & Pipeline Manager (DAGs · Queue · Control Bus · Settings/Secrets · Artifacts · Repo Cache · Redaction · Budgets · HITL · PTY · Webhooks)"]
-        STORE["JobStore (Versioned Migrations · SQLite WAL default · PostgreSQL LISTEN/NOTIFY HA)"]
-        AGENTS["burl-agent (Native Rust Agent + Subagents · Claude · OpenCode · Pi · Antigravity · ACP)"]
-        RUNNERS["trait JobRunner (LocalWorktreeRunner · K8sPodRunner)"]
+        API["REST + WebSocket Gateway (OIDC · Sessions · PATs · RBAC · Worker Bridge · Live Preview · LSP Proxy · Forge Webhooks · Web Push · Metrics · Embedded PWA)"]
+        MGR["Job, Arena & Pipeline Manager (DAGs · Checkpoints/Rewind · Queue · Spend Caps · Analytics · Control Bus · Settings/Secrets · Artifacts · Repo Cache · Redaction · HITL · PTY)"]
+        STORE["JobStore (Versioned Migrations v1–v10 · SQLite WAL default · PostgreSQL LISTEN/NOTIFY HA)"]
+        AGENTS["burl-agent (Native Rust Agent + Live MCP + Diagnostics + Subagents · Claude · OpenCode · Pi · Antigravity · ACP · Runtime Plugins)"]
+        RUNNERS["trait JobRunner (LocalWorktreeRunner · ContainerRunner [Docker/Podman] · K8sPodRunner)"]
     end
 
     UI <-->|"HTTP / WS (?after_seq=N)"| API
@@ -47,20 +49,21 @@ flowchart TB
 
 ```text
 Burl/
-├── Cargo.toml                  # Rust workspace root
+├── Cargo.toml                      # Rust workspace root (v1.1.0)
 ├── crates/
-│   ├── burl-core/              # Domain types, Job/Pipeline state machines, RBAC/Identity models, JobEvent schema, JobRunner trait, security validators
-│   ├── burl-store/             # Unified JobStore with numbered migrations (SQLite WAL default + PostgreSQL HA, identity/sessions/PATs/audit/pipelines/templates)
-│   ├── burl-runner-local/      # LocalWorktreeRunner (git worktree isolation, orphaned worktree GC, Unix process groups)
-│   ├── burl-runner-k8s/        # K8sPodRunner via kube-rs (hardened Pod specs, init git-clone, Native worker Pods, log stream, pods/exec, reconcile/attach)
-│   ├── burl-agent/             # Native Rust agent (SSE streaming, retry/fallback, compaction, parallel tools, subagents, worker_protocol), CLI parsers, ACP client
-│   └── burl-server/            # Axum HTTP/WS server, `burl worker` subcommand, OIDC/RBAC/Presence auth, CLI client, Pipelines/Artifacts, Settings/Secrets, Repo Cache, Metrics, Rate Limiter, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded UI
-├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS frontend
+│   ├── burl-core/                  # Domain types, Job/Pipeline/Arena/Analytics/WebPush models, RBAC/Identity, RuntimePluginDef, JobEvent schema, JobRunner trait, security validators
+│   ├── burl-store/                 # Unified JobStore with versioned migrations v1–v10 (SQLite WAL default + PostgreSQL HA: jobs, checkpoints, plugins, comparisons, analytics, push subscriptions, identity/audit/pipelines)
+│   ├── burl-runner-local/          # LocalWorktreeRunner (git worktree isolation, orphaned worktree GC, Unix process groups)
+│   ├── burl-runner-container/      # ContainerRunner for Docker & rootless Podman OCI containers (hardened caps/limits, SELinux relabel, PTY exec, containerized burl worker)
+│   ├── burl-runner-k8s/            # K8sPodRunner via kube-rs (hardened Pod specs, init git-clone, Native worker Pods, log stream, pods/exec, reconcile/attach)
+│   ├── burl-agent/                 # Native Rust agent (SSE streaming, retry/fallback, compaction, parallel tools, live MCP JSON-RPC 2.0 client, get_diagnostics, subagents, worker_protocol), CLI parsers, ACP & Runtime Plugin adapters
+│   └── burl-server/                # Axum HTTP/WS server, `burl worker` subcommand, OIDC/RBAC/Presence auth, CLI client, Forge API/webhooks, Live Preview proxy, WebSocket LSP proxy, Arena comparisons, Analytics & Spend Caps, VAPID/RFC 8291 Web Push, Pipelines/Artifacts, Settings/Secrets, Repo Cache, Metrics, Rate Limiter, SecretRedactor, Workspace/Git/PTY APIs, Notifier, embedded PWA UI
+├── web/                            # React 19 + TypeScript + Vite + Tailwind CSS PWA frontend (CodeMirror 6 + LSP, Diff Review Steering, Time-Travel Checkpoints, Live Preview, Model Arena, Analytics, Forge/Plugins/Web Push settings, Service Worker)
 └── deploy/
-    ├── Dockerfile              # Multi-stage production Burl server image
-    ├── Dockerfile.agent        # Self-contained Rust `burl worker` image for Kubernetes Native agent Pods
-    ├── docker-compose.yml      # Turnkey Burl + PostgreSQL 16 stack
-    └── helm/burl/              # Production Helm v3 chart (Deployment, RWX PVC mount, Probes, RBAC, Ingress, NetworkPolicy)
+    ├── Dockerfile                  # Multi-stage production Burl server image
+    ├── Dockerfile.agent            # Self-contained Rust `burl worker` image for Docker/Podman & Kubernetes Native agent Pods
+    ├── docker-compose.yml          # Turnkey Burl + PostgreSQL 16 stack
+    └── helm/burl/                  # Production Helm v3 chart (Deployment, RWX PVC mount, Probes, RBAC, Ingress, NetworkPolicy)
 ```
 
 ---
@@ -71,12 +74,12 @@ Burl/
 
 - **Rust** toolchain (`cargo` / `rustc`)
 - **Node.js** 20+ and `npm`
-- **Git** (plus optional GitHub CLI `gh` for one-click PR creation)
+- **Git** (plus optional `docker`/`podman` for container sandboxing, or `gh` CLI as a fallback to Burl's built-in Forge API PR integration)
 
 ### Build & Run
 
 ```bash
-# 1. Build the embedded Web IDE assets
+# 1. Build the embedded Web IDE / PWA assets
 npm --prefix web install
 npm --prefix web run build
 
@@ -85,6 +88,16 @@ cargo run -p burl-server -- serve
 ```
 
 Open **http://127.0.0.1:3080** in your browser.
+
+To run jobs inside isolated local **Docker** or **rootless Podman** containers instead of host processes:
+
+```bash
+# Docker sandbox
+cargo run -p burl-server -- serve --runner docker --container-image ghcr.io/burl-dev/burl-agent:1.1.0
+
+# Rootless Podman sandbox (automatically enables --userns=keep-id)
+cargo run -p burl-server -- serve --runner podman --container-image ghcr.io/burl-dev/burl-agent:1.1.0
+```
 
 To expose Burl beyond `127.0.0.1`, provide a bearer token, OIDC SSO configuration, or trusted auth proxy header:
 
@@ -113,8 +126,11 @@ Talk to a running local or remote Burl server from any terminal (supports static
 export BURL_URL="http://127.0.0.1:3080"
 export BURL_TOKEN="burl_pat_..." # or static server token; optional on loopback
 
-# Launch a job and stream logs until completion
+# Launch a job with the Native Rust Agent and stream logs until completion
 burl run --agent native --repo /path/to/repo --follow "Add unit tests for parser"
+
+# Launch a job with a user-defined Runtime Plugin (configured in Settings -> Runtime Plugins)
+burl run --plugin codex-cli --repo /path/to/repo --follow "Refactor auth middleware"
 
 # List recent jobs (supports short UUID prefixes)
 burl ls
@@ -133,23 +149,24 @@ burl cancel <job-id-prefix>
 
 ## Multi-User RBAC Roles
 
-| Role | Shared Jobs View & Audit | Private Jobs | Launch / Edit / Commit / Push / PTY | Resolve Approvals & Pause/Cancel | Global Settings, Team Users & Control Audit |
+| Role | Shared Jobs View & Audit | Private Jobs | Launch / Edit / Commit / Push / PTY / Preview | Resolve Approvals & Pause/Cancel | Global Settings, Team Users, Spend Caps & Control Audit |
 | --- | --- | --- | --- | --- | --- |
 | **`Viewer`** | Read-only | Hidden | No | No | No |
 | **`Approver`** | Read-only | Hidden | No | Yes (shared jobs) | No |
-| **`Developer`** | Read-only | Own jobs only | Own jobs + personal Git creds & templates | Own jobs | No |
-| **`Operator`** | Full team access | All jobs | All jobs | All jobs | View users & audit logs; manage team jobs |
-| **`Admin`** | Full team access | All jobs | All jobs | All jobs | Full access (create users, change roles, global settings, policies, webhooks) |
+| **`Developer`** | Read-only | Own jobs only | Own jobs + personal Git creds, templates & push devices | Own jobs | No |
+| **`Operator`** | Full team access | All jobs | All jobs | All jobs | View users, analytics & audit logs; manage team jobs |
+| **`Admin`** | Full team access | All jobs | All jobs | All jobs | Full access (users, roles, global settings, plugins, forge integrations, policies, spend caps, webhooks) |
 
 ---
 
 ## Supported Agent Runtimes
 
-Burl auto-detects installed CLIs on the server's `PATH` (or inside your container image) and shows availability in the **New Job** launcher. Every runtime can also be overridden from **Settings → CLI Runtimes** (binary path, default model, extra args, plain/encrypted env vars, Native routing overrides, plus direct JSON editing & provider sync for OpenCode and Pi).
+Burl auto-detects installed CLIs on the server's `PATH` (or inside your container image) and shows availability in the **New Job** launcher and **Model Arena**. Every runtime can be customized from **Settings → CLI Runtimes** (binary path, default model, extra args, plain/encrypted env vars, Native routing overrides, plus direct JSON editing & provider sync for OpenCode and Pi), and you can register unlimited custom agents in **Settings → Runtime Plugins**.
 
 | Runtime | Kind | Discovery / Configuration | Notes |
 | --- | --- | --- | --- |
-| **Native Rust Agent** | `native` | Settings Model Providers (Ollama / LM Studio / vLLM / OpenAI / Anthropic) + **Settings → CLI Runtimes → Native Rust** or env vars | Runs locally or inside K8s Pods via `burl worker`; live SSE streaming, parallel read-only tools, automatic compaction, jailed tools (`list_dir`, `find_files`, `read_file`, `grep_search`, `git_status`, `git_diff`, `write_file`, `edit_file`, `apply_patch`, `delete_file`, `run_command`, SSRF-guarded `web_fetch`, `spawn_subagent`), `.burl/AGENTS.md`, retry/fallback, fast-model routing, HITL pause/steer/approvals & durable checkpoints |
+| **Native Rust Agent** | `native` | Settings Model Providers (Ollama / LM Studio / vLLM / OpenAI / Anthropic) + **Settings → CLI Runtimes → Native Rust** or env vars | Runs locally, in Docker/Podman containers, or in K8s Pods via `burl worker`; live SSE streaming, parallel read-only tools, automatic compaction, jailed tools (`list_dir`, `find_files`, `read_file`, `grep_search`, `git_status`, `git_diff`, `write_file`, `edit_file`, `apply_patch`, `delete_file`, `run_command`, `get_diagnostics`, SSRF-guarded `web_fetch`, `spawn_subagent`), **live MCP JSON-RPC 2.0 tool execution**, `.burl/AGENTS.md`, retry/fallback, fast-model routing, HITL pause/steer/approvals & durable turn checkpoints with time-travel rewind |
+| **Runtime Plugins** | `plugin` | **Settings → Runtime Plugins** (e.g. Codex CLI, Gemini CLI, Aider, Goose, or custom ACP/CLI wrappers) | Zero-recompile pluggable adapters with command/arg templates (`{prompt}`, `{model}`, `{repo}`), NDJSON/JSON/plain output parsers, encrypted env vars, health checks, and `burl run --plugin <id>` support |
 | **Claude Code** | `claude-code` | `claude` on `PATH`, `BURL_CLAUDE_BIN`, or Settings | Runs `-p ... --output-format stream-json --verbose --include-partial-messages` with `--max-turns` forwarding & live coalesced `text_delta` streaming |
 | **OpenCode** | `opencode` | `opencode` on `PATH`, `BURL_OPENCODE_BIN`, or Settings | Runs `run --format json`; guided `~/.config/opencode/opencode.json` editor & provider sync in Settings |
 | **Pi** | `pi` | `pi` on `PATH`, `BURL_PI_BIN`, or Settings | Runs `-p --mode json`; guided `~/.pi/agent/models.json` editor & provider sync in Settings |
@@ -165,7 +182,7 @@ Configure these in **Settings → CLI Runtimes → Native Rust** (or via server 
 - **`BURL_LLM_FAST_MODEL`** — Fast/cheap or local model (e.g. `ollama/qwen2.5-coder:7b`) used for conversation context compaction and read-only `spawn_subagent` research tasks.
 - **`BURL_AGENT_PROFILE`** / **`BURL_NATIVE_SYSTEM_PROMPT`** — Select a built-in system prompt profile (`default`, `reviewer`, `researcher`, `minimal`) and/or append custom instructions. Repository-local `.burl/AGENTS.md`, `AGENTS.md`, or `CLAUDE.md` files are loaded automatically.
 - **`BURL_NATIVE_COMPACT_TOKENS`** — Approximate token threshold triggering automatic history compaction (defaults to `80000`).
-- **`BURL_NATIVE_WORKER_MODE=subprocess`** — Optional local execution mode that spawns a separate headless `burl worker` child process over the authenticated WebSocket bridge (identical to Kubernetes Pod execution).
+- **`BURL_NATIVE_WORKER_MODE=subprocess`** — Optional local execution mode that spawns a separate headless `burl worker` child process over the authenticated WebSocket bridge (identical to Docker/Podman and Kubernetes Pod execution).
 
 ---
 
@@ -177,11 +194,11 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | --- | --- | --- | --- |
 | `--host` | `BURL_HOST` | `127.0.0.1` | Bind IP address |
 | `--port` | `BURL_PORT` | `3080` | Listen port |
-| `--control-plane-url` | `BURL_CONTROL_PLANE_URL` | *(inferred)* | Internal HTTP(S) base URL used by `burl worker` Pods/subprocesses to dial the authenticated worker bridge |
+| `--control-plane-url` | `BURL_CONTROL_PLANE_URL` | *(inferred)* | Internal HTTP(S) base URL used by `burl worker` containers/Pods/subprocesses to dial the authenticated worker bridge |
 | `--data-dir` | `BURL_DATA_DIR` | `.burl-data` | SQLite DB, managed repo cache (`repos/`), & local git worktrees directory |
 | `--database-url` | `BURL_DATABASE_URL` | *(SQLite)* | PostgreSQL DSN for stateless/HA mode |
-| `--encryption-key` | `BURL_ENCRYPTION_KEY` | *(`<data-dir>/.burl-master.key`)* | Master key (hex/base64/passphrase) for AES-256-GCM encryption of stored Git credentials, provider API keys, & runtime secret env vars |
-| `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` or `k8s` |
+| `--encryption-key` | `BURL_ENCRYPTION_KEY` | *(`<data-dir>/.burl-master.key`)* | Master key (hex/base64/passphrase) for AES-256-GCM encryption of stored Git credentials, provider API keys, VAPID keys, & runtime secret env vars |
+| `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` (git worktrees), `docker` (Docker containers), `podman` (rootless Podman containers), or `k8s` (Kubernetes Pods) |
 | `--default-repo` | `BURL_DEFAULT_REPO` | *(cwd)* | Default repository path or git URL in UI |
 | `--allowed-repo-roots` | `BURL_ALLOWED_REPO_ROOTS` | *(unrestricted)* | Comma-separated parent directories permitted as local `repo_path` targets (managed `<data-dir>/repos/` is auto-allowed) |
 | `--token` | `BURL_TOKEN` | *(none)* | Constant-time static Admin bearer token (`Authorization: Bearer`, cookie exchange via `/auth/token-login`, or `?token=` on WS upgrades) |
@@ -210,6 +227,16 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--rate-limit-burst` | `BURL_RATE_LIMIT_BURST` | `60` | Burst capacity for the per-IP API rate limiter |
 | `--metrics-public` | `BURL_METRICS_PUBLIC` | `false` | Expose Prometheus `/metrics` without auth (useful for in-cluster scrapers) |
 | `--shutdown-grace-secs` | `BURL_SHUTDOWN_GRACE_SECS` | `15` | Graceful shutdown drain timeout in seconds on `SIGTERM`/`SIGINT` |
+| `--disable-preview` | `BURL_DISABLE_PREVIEW` | `false` | Disable the authenticated per-job live app preview reverse proxy |
+| `--preview-allow-ports` | `BURL_PREVIEW_ALLOW_PORTS` | *(dev ports 1024–65535 minus DB/infra ports)* | Comma-separated TCP ports or ranges allowed for live app preview (e.g. `3000-3999,5173,8000-8999`) |
+| `--container-image` | `BURL_CONTAINER_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Default OCI container image for `--runner docker` and `--runner podman` jobs |
+| `--container-cli` | `BURL_CONTAINER_CLI` | *(auto: `docker` or `podman`)* | Optional explicit OCI CLI binary override (e.g. `nerdctl`, `/opt/podman/bin/podman`) |
+| `--container-network` | `BURL_CONTAINER_NETWORK` | *(engine default)* | Container network mode (e.g. `none`, `bridge`, `slirp4netns`, or a custom network) |
+| `--container-memory` | `BURL_CONTAINER_MEMORY` | *(unlimited)* | Optional container memory limit passed to `--memory` (e.g. `4g`) |
+| `--container-cpus` | `BURL_CONTAINER_CPUS` | *(unlimited)* | Optional container CPU limit passed to `--cpus` (e.g. `2`) |
+| `--container-pids-limit` | `BURL_CONTAINER_PIDS_LIMIT` | `512` | Maximum PIDs inside each agent container (`--pids-limit`) |
+| `--container-selinux-relabel` | `BURL_CONTAINER_SELINUX_RELABEL` | *(none)* | Optional SELinux bind-mount relabel suffix (`Z` private or `z` shared) |
+| `--podman-no-userns-keep-id` | `BURL_PODMAN_NO_USERNS_KEEP_ID` | `false` | Disable automatic `--userns=keep-id` when using `--runner podman` |
 | `--k8s-namespace` | `BURL_K8S_NAMESPACE` | `default` | Namespace for spawned Kubernetes agent Pods |
 | `--k8s-image` | `BURL_K8S_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Agent Pod container image (ships `/usr/local/bin/burl` for headless `burl worker`) |
 | `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods (`automountServiceAccountToken` disabled when unset) |
@@ -225,7 +252,7 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--webhook-url` | `BURL_WEBHOOK_URL` | *(none)* | JSON webhook URL for job completion & approvals |
 | `--webhook-secret` | `BURL_WEBHOOK_SECRET` | *(none)* | Shared secret sent in `X-Burl-Webhook-Secret` |
 | `--slack-webhook-url` | `BURL_SLACK_WEBHOOK_URL` | *(none)* | Slack Incoming Webhook URL |
-| `--public-url` | `BURL_PUBLIC_URL` | *(none)* | Public URL used for `?job=<id>` notification links |
+| `--public-url` | `BURL_PUBLIC_URL` | *(none)* | Public URL used for `?job=<id>` notification links & Web Push clicks |
 | `--audit-webhook-url` | `BURL_AUDIT_WEBHOOK_URL` | *(none)* | Optional SIEM webhook URL receiving real-time secret-redacted JSON audit records |
 | `--audit-webhook-secret` | `BURL_AUDIT_WEBHOOK_SECRET` | *(none)* | Optional shared secret sent in `X-Burl-Audit-Secret` header for SIEM webhooks |
 
@@ -234,10 +261,10 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 ## Security Model
 
 - **Identity, Sessions & RBAC** — Supports OIDC Authorization Code + PKCE (`S256`) with JWKS RS/ES cryptographic verification, `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) session cookies (stored as SHA-256 hashes in DB), scoped Personal Access Tokens (`burl_pat_...`, stored as SHA-256 hashes and shown once on creation), constant-time static token auth, and `--trusted-auth-header`. Centralized Axum RBAC guards enforce role permissions and Private/Shared job isolation on every REST endpoint and WebSocket upgrade, while an append-only `audit_events` ledger records all control-plane security actions.
-- **Network & Browser Defenses** — Refuses non-loopback binds without auth; enforces `Host`, `Origin`, and `Sec-Fetch-Site` validation on API/WebSocket routes (blocking localhost drive-by CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding); serves strict `Content-Security-Policy` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY` headers; omits query strings from HTTP trace logs; restricts `--trusted-auth-header` and `X-Forwarded-For` to `--trusted-proxy-ips`; enforces strict SSRF IP filtering (rejecting loopback, RFC1918 private, link-local/`169.254.169.254`, CGNAT, and multicast addresses across redirects) in Native `web_fetch`; supports per-IP token-bucket HTTP rate limiting.
-- **Encryption at Rest & Secret Isolation** — Git credentials (HTTPS PATs & SSH private keys, global or personal per-user scope), Model Provider API keys, MCP/Knowledge tokens, and CLI runtime secret env vars are encrypted at rest with **AES-256-GCM** (`BURL_ENCRYPTION_KEY`, or auto-generated `0600` `<data-dir>/.burl-master.key`), never returned in plaintext from Settings `GET` routes, and injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (cleaned up via RAII on drop). Control-plane secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_ENCRYPTION_KEY`, `BURL_OIDC_CLIENT_SECRET`, `BURL_S3_SECRET_KEY`, `BURL_WEBHOOK_URL`, `BURL_WEBHOOK_SECRET`, `BURL_SLACK_WEBHOOK_URL`, `POSTGRES_PASSWORD`) and single-use worker tokens (`BURL_WORKER_TOKEN`, verified via constant-time SHA-256 and removed from `burl worker` env immediately on startup) are stripped from spawned agent, Git, tool, and PTY child environments. `SecretRedactor` scrubs API keys, cloud/git/Slack tokens, PEM private keys, `Authorization` headers, URL passwords, and dynamically registered runtime/DB/worker secrets across events, native checkpoints, and outbound webhooks.
-- **Filesystem & Argument Jailing** — Workspace file/search/CRUD/diff endpoints and Native agent tools enforce canonicalized worktree jails, ignore symlinks pointing outside the worktree, block `.git` and protected system directories, optionally enforce `--allowed-repo-roots`, and validate git refs/models/prompts against CLI flag injection.
-- **Kubernetes Pod Hardening** — Agent Pods run non-root (`uid/gid 10001`), drop `ALL` Linux capabilities, set `allowPrivilegeEscalation: false` and `RuntimeDefault` seccomp, disable ServiceAccount token auto-mounting unless explicitly requested, block cloud metadata egress (`169.254.169.254/32`), permit only narrow worker-bridge egress to Burl control-plane Pods, and disable control-plane host execution when `--runner k8s` is active.
+- **Network, Preview & Browser Defenses** — Refuses non-loopback binds without auth; enforces `Host`, `Origin`, and `Sec-Fetch-Site` validation on API/WebSocket routes (blocking localhost drive-by CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding); serves strict `Content-Security-Policy` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY` headers; isolates the **Live App Preview** proxy behind authenticated job access, strict TCP port allowlisting (`--preview-allow-ports`), response header sanitization, and iframe sandboxing; verifies inbound Forge & Pipeline webhooks in constant time (`X-Hub-Signature-256`, `X-Gitea-Signature`, `X-Gitlab-Token`); omits query strings from HTTP trace logs; restricts `--trusted-auth-header` and `X-Forwarded-For` to `--trusted-proxy-ips`; enforces strict SSRF IP filtering (rejecting loopback, RFC1918 private, link-local/`169.254.169.254`, CGNAT, and multicast addresses across redirects) in Native `web_fetch`; supports per-IP token-bucket HTTP rate limiting.
+- **Encryption at Rest & Secret Isolation** — Git credentials (HTTPS PATs & SSH private keys, global or personal per-user scope), Model Provider API keys, MCP/Knowledge tokens, Forge webhook secrets, Runtime Plugin secret env vars, and auto-generated Web Push VAPID private keys are encrypted at rest with **AES-256-GCM** (`BURL_ENCRYPTION_KEY`, or auto-generated `0600` `<data-dir>/.burl-master.key`), never returned in plaintext from Settings `GET` routes, and injected ephemerally via `GIT_ASKPASS` / `GIT_SSH_COMMAND` (cleaned up via RAII on drop). Control-plane secrets (`BURL_TOKEN`, `BURL_DATABASE_URL`, `BURL_ENCRYPTION_KEY`, `BURL_OIDC_CLIENT_SECRET`, `BURL_S3_SECRET_KEY`, `BURL_WEBHOOK_URL`, `BURL_WEBHOOK_SECRET`, `BURL_SLACK_WEBHOOK_URL`, `POSTGRES_PASSWORD`) and single-use worker tokens (`BURL_WORKER_TOKEN`, verified via constant-time SHA-256 and removed from `burl worker` env immediately on startup) are stripped from spawned agent, Git, tool, and PTY child environments. `SecretRedactor` scrubs API keys, cloud/git/Slack tokens, PEM private keys, `Authorization` headers, URL passwords, and dynamically registered runtime/DB/worker secrets across events, native checkpoints, and outbound webhooks.
+- **Filesystem & Argument Jailing** — Workspace file/search/CRUD/diff/LSP endpoints and Native agent tools enforce canonicalized worktree jails, ignore symlinks pointing outside the worktree, block `.git` and protected system directories, optionally enforce `--allowed-repo-roots`, and validate git refs/models/prompts against CLI flag injection.
+- **Container & Kubernetes Hardening** — Docker/Podman agent containers enforce `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, configurable `--memory`/`--cpus`/`--pids-limit`, optional `--network none`, optional SELinux `:Z`/`:z` volume relabeling, and automatic `--userns=keep-id` for rootless Podman. Kubernetes Agent Pods run non-root (`uid/gid 10001`), drop `ALL` Linux capabilities, set `allowPrivilegeEscalation: false` and `RuntimeDefault` seccomp, disable ServiceAccount token auto-mounting unless explicitly requested, block cloud metadata egress (`169.254.169.254/32`), permit only narrow worker-bridge egress to Burl control-plane Pods, and disable control-plane host execution when `--runner k8s` is active.
 
 ---
 
@@ -259,7 +286,7 @@ To build standalone images:
 # Burl control-plane server image
 docker build -f deploy/Dockerfile -t ghcr.io/burl-dev/burl:latest .
 
-# Self-contained Rust `burl worker` image for Kubernetes Native agent Pods (zero Node/Python deps)
+# Self-contained Rust `burl worker` image for Docker/Podman & Kubernetes Native agent Pods (zero Node/Python deps)
 docker build -f deploy/Dockerfile.agent -t ghcr.io/burl-dev/burl-agent:latest .
 ```
 
@@ -298,7 +325,7 @@ Burl maintains isolated pipelines for internal Forgejo testing (`.forgejo/workfl
 - **GitHub CI (`.github/workflows/ci.yml`):**
   - Runs web + Rust tests/clippy, Helm lint/template, and Docker smoke builds on pushes/PRs to `main`.
 - **GitHub Releases (`.github/workflows/release.yml`):**
-  - Triggered by pushing a semver tag (e.g. `git tag v1.0.0 && git push github v1.0.0`) or via `workflow_dispatch`.
+  - Triggered by pushing a semver tag (e.g. `git tag v1.1.0 && git push github v1.1.0`) or via `workflow_dispatch`.
   - Publishes:
     - **Prebuilt binaries** (`linux/x86_64`, `linux/aarch64`, `macos/aarch64`, `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
     - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` and `ghcr.io/<owner>/burl-agent`.
@@ -318,29 +345,38 @@ Burl maintains isolated pipelines for internal Forgejo testing (`.forgejo/workfl
 | `GET /api/v1/me` | Current authenticated actor identity, role, auth method, and effective RBAC permission flags |
 | `GET/POST /api/v1/me/tokens`, `DELETE /{id}` | Self-service Personal Access Token (`burl_pat_...`) listing, creation, and revocation |
 | `GET/POST /api/v1/me/templates`, `DELETE /{id}` | Server-persisted per-user Job Templates |
+| `GET/POST /api/v1/me/push-subscriptions`, `DELETE /{id}`, `POST /test` | Retrieve server VAPID public key, register/list/remove per-device Web Push subscriptions, and send a test push |
 | `GET/POST /api/v1/users`, `PATCH /api/v1/users/{id}/role` | Team user roster, Admin user provisioning (with optional initial PAT), role updates, and enable/disable |
 | `GET /api/v1/audit/events` | Append-only control-plane security audit log (Operator/Admin; filterable by `action`, `actor_id`, `resource_id`) |
 | `GET /metrics`, `GET /api/v1/metrics` | Prometheus text exposition metrics (auth-gated unless `--metrics-public`) |
-| `GET /api/v1/info` | Server version, active runner, store, schema version, encryption key source, OIDC/auth/retention/rate-limit/concurrency/budget config, PVC & notification status |
-| `GET /api/v1/agents` | Available agent runtimes & detected binaries/providers (including Native fallback & fast-model routing details) |
+| `GET /api/v1/info` | Server version, active runner, store, schema version, encryption key source, OIDC/auth/preview/retention/rate-limit/concurrency/budget config, PVC & notification status |
+| `GET /api/v1/agents` | Available agent runtimes, detected binaries/providers, and user-defined Runtime Plugins |
 | `GET /api/v1/models` | Aggregated live-discovered models across all configured Model Providers (`/api/tags`, `/v1/models`) |
 | `GET /api/v1/repos`, `POST /api/v1/repos/clone` | Discover local/cached Git repositories or clone/fetch a remote HTTPS/SSH repo into `<data-dir>/repos/` |
-| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List visible jobs or launch a new job (local path or remote Git URL, `shared` / `private` visibility, optional `max_turns` & `max_cost_usd` guardrails) |
-| `GET /api/v1/jobs/{id}`, `DELETE /api/v1/jobs/{id}`, `GET /jobs/{id}/presence` | Inspect job, delete job & clean up worktree/Pod/PVC subPath, or query live presence participants |
+| `GET /api/v1/jobs`, `POST /api/v1/jobs` | List visible jobs or launch a new job (local path or remote Git URL, `shared` / `private` visibility, optional `plugin_id`, `max_turns` & `max_cost_usd` guardrails; enforces monthly spend caps) |
+| `GET /api/v1/jobs/{id}`, `DELETE /api/v1/jobs/{id}`, `GET /jobs/{id}/presence` | Inspect job, delete job & clean up worktree/container/Pod/PVC subPath, or query live presence participants |
 | `POST /api/v1/jobs/{id}/cancel`, `/retry`, `/resume` | Cancel (including queued or cross-replica jobs), retry, or resume Native Rust job from checkpoint |
-| `POST /api/v1/jobs/{id}/pause`, `/unpause`, `/steer` | Live human-in-the-loop pause/unpause & mid-run steering (works across HA replicas & K8s `burl worker` Pods) |
-| `POST /api/v1/jobs/{id}/approvals/{request_id}` | Approve or deny a pending tool call (works across HA replicas & K8s `burl worker` Pods, stamped with actor identity) |
-| `WS /api/v1/worker/jobs/{id}/bridge` | Authenticated single-use WebSocket control/event bridge for headless `burl worker` Pods & subprocesses |
+| `GET /api/v1/jobs/{id}/checkpoints`, `POST /api/v1/jobs/{id}/rewind` | List per-turn workspace & conversation checkpoints and time-travel rewind a job back to a selected turn |
+| `POST /api/v1/jobs/{id}/pause`, `/unpause`, `/steer` | Live human-in-the-loop pause/unpause & mid-run steering (including structured inline diff review comments) |
+| `POST /api/v1/jobs/{id}/approvals/{request_id}` | Approve or deny a pending tool call (works across HA replicas & container/K8s `burl worker` runs, stamped with actor identity) |
+| `WS /api/v1/worker/jobs/{id}/bridge` | Authenticated single-use WebSocket control/event bridge for headless `burl worker` containers, Pods & subprocesses |
 | `GET /api/v1/jobs/{id}/events` | Fetch persisted (secret-redacted) job events (`?after_seq=N&limit=M`) |
 | `WS /api/v1/jobs/{id}/stream?after_seq=N` | Zero-gap replay + live job event stream + live multi-user presence updates |
 | `WS /api/v1/stream` | Multiplexed live dashboard snapshot & visibility-filtered job updates |
-| `GET /api/v1/jobs/{id}/files`, `/files/index`, `/files/search`, `POST /files/mkdir`, `/files/rename`, `GET/PUT/DELETE /file` | Jailed workspace file tree, `Cmd+P` index, `Cmd+Shift+F` text search & file/folder CRUD (local, K8s RWX PVC, or K8s `pods/exec`) |
-| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `/branches`, `/log`, `POST /stage`, `/unstage`, `/discard`, `/checkout`, `/fetch`, `/pull`, `/commit`, `/push`, `/pr` | Full worktree Git workflow with per-user Git authorship & ephemeral encrypted credential injection (local, K8s RWX PVC, or K8s `pods/exec`) |
-| `WS /api/v1/jobs/{id}/terminal` | Attachable persistent local PTY shell or Kubernetes `pods/exec` TTY (`input`, `output`, `resize`) with live presence |
+| `GET /api/v1/jobs/{id}/files`, `/files/index`, `/files/search`, `POST /files/mkdir`, `/files/rename`, `GET/PUT/DELETE /file` | Jailed workspace file tree, `Cmd+P` index, `Cmd+Shift+F` text search & file/folder CRUD (local, Docker/Podman, K8s RWX PVC, or K8s `pods/exec`) |
+| `GET /api/v1/jobs/{id}/lsp/status`, `WS /api/v1/jobs/{id}/lsp/{language}` | Detect available workspace language servers and proxy JSON-RPC LSP sessions into CodeMirror 6 |
+| `GET /api/v1/jobs/{id}/ports`, `ANY /api/v1/jobs/{id}/preview/{port}[/{*path}]` | Discover active dev-server ports in a job workspace and reverse-proxy authenticated live app previews (HTTP + WebSocket) |
+| `GET /api/v1/jobs/{id}/git/status`, `/diff`, `/branches`, `/log`, `/forge`, `POST /stage`, `/unstage`, `/discard`, `/checkout`, `/fetch`, `/pull`, `/commit`, `/push`, `/pr` | Full worktree Git workflow with per-user Git authorship, ephemeral encrypted credential injection, and native Forgejo/Gitea/GitHub/GitLab API PR creation |
+| `WS /api/v1/jobs/{id}/terminal` | Attachable persistent local PTY shell, Docker/Podman container exec TTY, or Kubernetes `pods/exec` TTY (`input`, `output`, `resize`) |
+| `GET/POST /api/v1/comparisons`, `GET/DELETE /api/v1/comparisons/{id}`, `POST /api/v1/comparisons/{id}/promote` | Launch and manage parallel "Best-of-N" Model Arena runs and promote the winning workspace/branch |
+| `GET /api/v1/analytics/usage`, `GET /api/v1/analytics/usage/export` | Aggregated cost, token, job, and duration analytics (by day, model, agent, user, repo) + CSV export |
+| `GET/PUT /api/v1/settings/spend-limits` | Configure global and per-user monthly USD spend caps (soft warning vs. hard block enforcement) |
 | `GET/POST /api/v1/settings/git-credentials`, `DELETE /{id}` | Manage AES-256-GCM encrypted Git HTTPS PATs & SSH private keys (Team Global or Personal per-user scope) |
 | `GET/POST /api/v1/settings/providers`, `DELETE /{id}`, `POST /{id}/test` | Manage & test Model Providers (Ollama, LM Studio, vLLM, OpenAI-compatible, Anthropic) |
 | `GET/POST /api/v1/settings/runtimes`, `PUT /{kind}`, `POST /{kind}/test` | Manage & health-check Native Rust & external CLI runtime overrides (binary, model, args, env & secret env vars) |
+| `GET/POST /api/v1/settings/runtime-plugins`, `DELETE /{id}`, `POST /{id}/test` | Manage & health-check user-defined pluggable CLI/ACP agent runtime plugins |
 | `GET/PUT /api/v1/settings/cli-config/{tool}`, `POST /{tool}/sync` | Read, validate/write, or sync Burl Model Providers into `opencode.json` & Pi `models.json` |
+| `GET/POST /api/v1/forge/integrations`, `DELETE /{id}`, `POST /{id}/rotate`, `POST /api/v1/webhooks/forge/{id}` | Manage Forgejo/Gitea/GitHub/GitLab bot integrations & receive signed inbound issue/PR `@burl` webhook triggers |
 | `GET /api/v1/jobs/{id}/audit`, `/audit/export?format=json\|jsonl\|csv` | Per-job tamper-evident SHA-256 hash-chained command & file-change audit trail + compliance export |
 | `GET /api/v1/audit/commands`, `/audit/changes`, `/audit/export` | Cross-job filterable audit ledger (`job_id`, `repo`, `agent`, `command`, `path_glob`, `exit_status`, `since`, `until`) + export |
 | `GET/POST /api/v1/settings/policies`, `DELETE /{id}`, `POST /reset` | Manage pre-execution command & file-path guardrail policies (`allow` / `require_approval` / `deny`) |
@@ -388,16 +424,46 @@ Burl maintains isolated pipelines for internal Forgejo testing (`.forgejo/workfl
 - **11B — Production-Grade Native Agent Capabilities (Completed):** Live SSE token-by-token streaming (`AgentMessageDelta` across Anthropic, OpenAI-compatible & Ollama with non-streaming JSON fallback), parallel read-only tool execution (`JoinSet`), automatic context-window compaction (`BURL_NATIVE_COMPACT_TOKENS`), expanded jailed tools (`find_files`, atomic multi-hunk & unified-diff `apply_patch`, `delete_file`, `git_status`, `git_diff`, policy-gated SSRF-protected `web_fetch`), and automatic `.burl/AGENTS.md` / `AGENTS.md` / `CLAUDE.md` project instructions + prompt profiles (`default`, `reviewer`, `researcher`, `minimal`).
 - **11C — Resilient Model Routing & Native Sub-Agents (Completed):** Exponential-backoff retries honoring `Retry-After` on `408`/`429`/`5xx`/network errors, automatic provider/model fallback (`BURL_LLM_FALLBACK_MODELS` + secondary Settings Model Providers), role-based fast-model routing (`BURL_LLM_FAST_MODEL`) configurable in **Settings → CLI Runtimes → Native Rust**, and native `spawn_subagent` depth-1 read-only delegation with parent cancellation propagation and rolled-up token/cost telemetry.
 
+### Phase 12 — Native Forge PRs & Inbound Bot Webhooks (Completed)
+- Direct REST API Pull Request / Merge Request creation for **Forgejo / Gitea**, **GitHub**, and **GitLab** (no `gh` CLI required, auto-detected from remote URL & encrypted Git credentials) plus **Settings → Forge Integrations** and verified inbound webhook triggers (`POST /api/v1/webhooks/forge/{id}`) so `@burl` comments on issues or PRs launch jobs and automatically post back progress/PR replies.
+
+### Phase 13 — Pluggable Agent Runtime Architecture (Completed)
+- Zero-recompile **Runtime Plugins** (`RuntimePluginDef`, `AgentKind::Plugin`, migration v8) configurable via **Settings → Runtime Plugins** (`GET/POST /api/v1/settings/runtime-plugins`, `DELETE /{id}`, `POST /{id}/test`) with CLI/ACP templates, NDJSON/plain parsers, encrypted env vars, and `burl run --plugin <id>` CLI + Web UI launcher support.
+
+### Phase 14 — Inline Diff Review Steering & Turn Checkpoint Time-Travel (Completed)
+- Add line-anchored review comments directly inside `GitDiffPane` and dispatch them as structured steering feedback to running or paused agents, paired with per-turn workspace + conversation checkpoints (`job_turn_checkpoints`, migration v9, `GET /api/v1/jobs/{id}/checkpoints`) and one-click **Time-Travel Rewind** (`POST /api/v1/jobs/{id}/rewind`).
+
+### Phase 15 — Authenticated Live App Preview Proxy (Completed)
+- Dedicated **Preview** workspace pane (`PreviewPane`) backed by an authenticated per-job reverse proxy (`GET /api/v1/jobs/{id}/ports`, `ANY /api/v1/jobs/{id}/preview/{port}[/{*path}]`) with automatic listening dev-server port discovery, HTTP + WebSocket HMR proxying, responsive Desktop/Tablet/Mobile viewport toggles, and configurable port allowlisting (`--preview-allow-ports`, `--disable-preview`).
+
+### Phase 16 — Docker & Rootless Podman OCI Container Runner (Completed)
+- New `crates/burl-runner-container` crate implementing `--runner docker` and `--runner podman` with hardened container isolation (`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--memory`, `--cpus`, `--pids-limit`, `--network`, SELinux `:Z`/`:z` relabeling, automatic `--userns=keep-id` for rootless Podman), container `exec` interactive PTY terminals, and containerized `burl worker` execution.
+
+### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Completed)
+- Live **MCP JSON-RPC 2.0 Client** (`crates/burl-agent/src/mcp.rs`) discovering and invoking tools from configured `stdio`, `sse`, and `streamable_http` MCP servers directly inside the Native Rust Agent; built-in `get_diagnostics` compiler/linter tool (`cargo check`, `tsc`, `eslint`, `ruff`, `go vet`); and a WebSocket **LSP Proxy** (`WS /api/v1/jobs/{id}/lsp/{language}`) powering inline diagnostics, hover tooltips, go-to-definition, and completions in CodeMirror 6.
+
+### Phase 18 — Parallel "Best-of-N" Model Arena (Completed)
+- Top-level **Arena** workspace (`ArenaPane`, migration v10 `job_comparisons` / `job_comparison_entries`, `GET/POST /api/v1/comparisons`, `POST /api/v1/comparisons/{id}/promote`) for launching parallel runs across multiple models/agents/plugins from one prompt, inspecting live metrics and diffs side-by-side, and promoting the winning workspace/branch.
+
+### Phase 19 — Cost, Usage & Agent Analytics Dashboard with Spend Caps (Completed)
+- Dedicated **Analytics** workspace (`AnalyticsPane`, `GET /api/v1/analytics/usage`, `GET /api/v1/analytics/usage/export`) with daily spend/token/job charts, breakdowns by model, agent, user, and repository, CSV export, and configurable **Monthly USD Spend Caps** (`GET/PUT /api/v1/settings/spend-limits`) enforcing global and per-user soft warnings or hard job-launch blocks.
+
+### Phase 20 — Installable PWA & Native Web Push Notifications (Completed)
+- Installable Progressive Web App (`site.webmanifest`, offline app-shell caching service worker, install banners & deep-link routing) paired with a zero-dependency Rust **RFC 8291 / VAPID** (`P-256` ECDH + `AES-128-GCM`) Web Push service (`GET/POST /api/v1/me/push-subscriptions`, `DELETE /{id}`, `POST /test`, auto-generated encrypted VAPID keys, and **Settings → Alerts → Mobile App & Web Push**) delivering native OS notifications on job completion and HITL approval requests even when all browser tabs are closed.
+
 ---
 
 ## Development & Testing
 
 ```bash
-# Type-check and bundle the React Web IDE
+# Type-check and bundle the React Web IDE / PWA
 npm --prefix web run build
 
 # Run all Rust unit tests across the workspace
 cargo test --workspace
+
+# Run Clippy with warnings denied
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Lint Kubernetes Helm chart
 helm lint deploy/helm/burl
