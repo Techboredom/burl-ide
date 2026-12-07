@@ -1,7 +1,9 @@
 use crate::error::Result;
 use crate::event::OutputStream;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -115,4 +117,39 @@ pub trait JobRunner: Send + Sync {
     ) -> Result<Option<ExecOutput>> {
         Ok(None)
     }
+
+    /// Resolves the isolated TCP preview target host for a job's running dev servers.
+    /// Defaults to loopback (`127.0.0.1` / `::1`) for local worktrees; Kubernetes runners
+    /// resolve the authoritative Running Pod IP from the Kubernetes API.
+    async fn preview_endpoint(&self, _job_id: Uuid) -> Result<PreviewEndpoint> {
+        Ok(PreviewEndpoint::Loopback)
+    }
+
+    /// Returns the root OS PID for an active local job process group, if tracked.
+    async fn active_pid(&self, _job_id: Uuid) -> Option<u32> {
+        None
+    }
+}
+
+/// Network target resolved by a `JobRunner` for authenticated live app preview proxying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewEndpoint {
+    /// Local host loopback (`127.0.0.1` / `::1`).
+    Loopback,
+    /// Isolated remote container/Pod IP address (e.g. Kubernetes Pod IP).
+    PodIp(IpAddr),
+}
+
+/// A listening TCP port detected for a job's running processes or container/Pod.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedPort {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Origin of detection: `"job_process"`, `"terminal_pty"`, `"pod"`, or `"localhost"`.
+    pub source: String,
 }

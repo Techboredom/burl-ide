@@ -12,6 +12,7 @@ use crate::oidc::OidcService;
 use crate::pipelines::{
     ApprovePipelineStepRequest, PipelineManager, TriggerPipelineRunRequest, UpsertPipelineRequest,
 };
+use crate::preview::{self, PreviewPolicy, ProxyContext};
 use crate::pty::{PtyManager, PtySession};
 use crate::ratelimit::IpRateLimiter;
 use crate::repos::{self, CloneRepoRequest};
@@ -27,11 +28,11 @@ use crate::workspace::{
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use burl_core::{
     constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
@@ -77,6 +78,8 @@ pub struct AppState {
     pub default_user_role: Role,
     pub pipelines: Arc<PipelineManager>,
     pub forge: Arc<ForgeService>,
+    pub preview_policy: PreviewPolicy,
+    pub preview_client: reqwest::Client,
 }
 
 impl AppState {
@@ -267,6 +270,9 @@ pub fn router(state: AppState) -> Router {
             "/artifacts/{artifact_id}/download",
             get(download_pipeline_artifact),
         )
+        .route("/jobs/{id}/ports", get(list_job_ports))
+        .route("/jobs/{id}/preview/{port}", any(preview_proxy_root))
+        .route("/jobs/{id}/preview/{port}/{*path}", any(preview_proxy_path))
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -433,6 +439,29 @@ async fn origin_and_host_guard(
                 )
                     .into_response();
             }
+        }
+    }
+
+    // 4. Preview iframe isolation: prevent code running inside a job's live preview iframe
+    // from calling Burl's control-plane APIs or another job's preview proxy.
+    if let Some(ref_prefix) = preview::extract_preview_referer_prefix(req.headers()) {
+        let nested_prefix = ref_prefix.strip_prefix("/api/v1").unwrap_or(&ref_prefix);
+        let req_path = req.uri().path();
+        let in_same_job_preview =
+            req_path.starts_with(nested_prefix) || req_path.starts_with(&ref_prefix);
+        if !in_same_job_preview {
+            warn!(
+                referer_prefix = %ref_prefix,
+                path = %req_path,
+                "blocked control-plane API access originating from preview iframe"
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "forbidden: preview iframe cannot access control-plane APIs"
+                })),
+            )
+                .into_response();
         }
     }
 
@@ -1697,6 +1726,7 @@ struct ServerInfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc_provider_name: Option<String>,
     artifact_storage_kind: &'static str,
+    preview_enabled: bool,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -1733,6 +1763,7 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
             .as_ref()
             .map(|o| o.config().provider_name.clone()),
         artifact_storage_kind: state.pipelines.artifacts().storage_kind().as_str(),
+        preview_enabled: state.preview_policy.enabled,
     })
 }
 
@@ -3263,6 +3294,113 @@ fn default_rows() -> u16 {
 enum TerminalClientFrame {
     Input { data: String },
     Resize { cols: u16, rows: u16 },
+}
+
+// ---------------------------------------------------------------------------
+// Phase 15: Live App Preview Proxy & Listening Port Detection
+// ---------------------------------------------------------------------------
+
+async fn list_job_ports(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    let pty_pid = state.pty.session_pid(id).await;
+    let ports = preview::detect_listening_ports(
+        state.manager.runner().as_ref(),
+        id,
+        pty_pid,
+        &state.preview_policy,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "ports": ports,
+        "preview_enabled": state.preview_policy.enabled,
+        "runner": state.manager.runner_name(),
+    })))
+}
+
+async fn preview_proxy_root(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path((id, port)): Path<(Uuid, u16)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    state.preview_policy.is_port_allowed(port)?;
+
+    // Redirect bare GET/HEAD `/preview/{port}` -> `/preview/{port}/` so relative assets resolve.
+    if !is_websocket_upgrade(&req) && matches!(*req.method(), Method::GET | Method::HEAD) {
+        let mut target = format!("/api/v1/jobs/{id}/preview/{port}/");
+        if let Some(q) = req.uri().query() {
+            target.push('?');
+            target.push_str(q);
+        }
+        return Ok(Redirect::temporary(&target).into_response());
+    }
+
+    dispatch_preview_proxy(state, id, port, String::new(), req).await
+}
+
+async fn preview_proxy_path(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path((id, port, path)): Path<(Uuid, u16, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    dispatch_preview_proxy(state, id, port, path, req).await
+}
+
+async fn dispatch_preview_proxy(
+    state: AppState,
+    job_id: Uuid,
+    port: u16,
+    subpath: String,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let query = req.uri().query().map(ToString::to_string);
+    if is_websocket_upgrade(&req) {
+        let (mut parts, _body) = req.into_parts();
+        let headers_clone = parts.headers.clone();
+        let ws = WebSocketUpgrade::from_request_parts(&mut parts, &state)
+            .await
+            .map_err(|e| BurlError::InvalidRequest(format!("invalid websocket upgrade: {e}")))?;
+        let resp = preview::proxy_websocket_upgrade(
+            ws,
+            &headers_clone,
+            preview::WsProxyParams {
+                runner: Arc::clone(state.manager.runner()),
+                policy: state.preview_policy.clone(),
+                job_id,
+                port,
+                subpath,
+                query,
+            },
+        )
+        .await?;
+        return Ok(resp);
+    }
+
+    let (parts, body) = req.into_parts();
+    let resp = preview::proxy_http_request(
+        ProxyContext {
+            client: &state.preview_client,
+            runner: state.manager.runner().as_ref(),
+            policy: &state.preview_policy,
+            trusted_auth_header: state.trusted_auth_header.as_deref(),
+            job_id,
+            port,
+            subpath,
+            query,
+        },
+        parts.method,
+        parts.headers,
+        body,
+    )
+    .await?;
+    Ok(resp)
 }
 
 async fn terminal_ws(

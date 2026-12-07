@@ -29,6 +29,7 @@ import type {
   HealthInfo,
   Job,
   JobAuditSummary,
+  JobPortsResponse,
   JobCommandRun,
   JobFileChange,
   MeResponse,
@@ -162,6 +163,12 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export function buildPreviewUrl(jobId: string, port: number, rawPath = "/"): string {
+  const trimmed = rawPath.trim();
+  const normalized = !trimmed || trimmed === "/" ? "/" : trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return `/api/v1/jobs/${jobId}/preview/${port}${normalized}`;
+}
+
 export function buildWsUrl(path: string, params?: Record<string, string | number>): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const url = new URL(`${proto}//${window.location.host}${path}`);
@@ -269,6 +276,7 @@ export const api = {
     apiFetch<void>(`/api/v1/jobs/${id}`, {
       method: "DELETE",
     }),
+  listJobPorts: (id: string) => apiFetch<JobPortsResponse>(`/api/v1/jobs/${id}/ports`),
 
   // --- Workspace Files & Search ---
   listFiles: async (id: string, path = "."): Promise<FileEntry[]> => {

@@ -10,6 +10,7 @@ mod metrics;
 mod notify;
 mod oidc;
 mod pipelines;
+mod preview;
 mod pty;
 mod ratelimit;
 mod redact;
@@ -28,6 +29,7 @@ use crate::manager::{JobManager, JobManagerConfig};
 use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
 use crate::oidc::{OidcConfig, OidcService};
+use crate::preview::{build_preview_http_client, PreviewPolicy};
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
@@ -197,6 +199,17 @@ struct ServeArgs {
     /// Graceful shutdown drain timeout in seconds on SIGTERM/SIGINT
     #[arg(long, env = "BURL_SHUTDOWN_GRACE_SECS", default_value_t = 15)]
     shutdown_grace_secs: u64,
+
+    // --- Live App Preview Proxy options (Phase 15) ---
+    /// Disable the authenticated per-job live app preview reverse proxy
+    #[arg(long, env = "BURL_DISABLE_PREVIEW", default_value_t = false)]
+    disable_preview: bool,
+
+    /// Optional comma-separated allowlist of TCP ports or ranges for live app preview
+    /// (e.g. `3000-3999,5173,8000-8999`). Defaults to non-privileged dev ports (1024-65535)
+    /// minus Burl's own port and sensitive database/infrastructure ports.
+    #[arg(long, env = "BURL_PREVIEW_ALLOW_PORTS")]
+    preview_allow_ports: Option<String>,
 
     // --- Kubernetes Runner options ---
     /// Kubernetes namespace for spawned agent Pods
@@ -398,8 +411,27 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration> {
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_preview = {
+        let p = req.uri().path();
+        p.starts_with("/api/v1/jobs/") && p.contains("/preview/")
+    };
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
+    if is_preview {
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'self'"),
+        );
+        return res;
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -412,7 +444,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
     res
@@ -865,6 +897,13 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         });
     }
 
+    let preview_allow_ranges = match args.preview_allow_ports.as_deref() {
+        Some(spec) => PreviewPolicy::parse_port_ranges(spec)?,
+        None => Vec::new(),
+    };
+    let preview_policy = PreviewPolicy::new(!args.disable_preview, args.port, preview_allow_ranges);
+    let preview_client = build_preview_http_client();
+
     let forge = ForgeService::new(manager.store().clone(), Arc::clone(&settings), Arc::clone(&manager))?;
     let presence = PresenceTracker::new();
     let state = AppState {
@@ -888,6 +927,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         default_user_role,
         pipelines,
         forge,
+        preview_policy,
+        preview_client,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

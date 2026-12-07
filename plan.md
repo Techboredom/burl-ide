@@ -342,15 +342,16 @@ pub trait JobRunner: Send + Sync {
   - Added non-invasive temporary-index git tree snapshotting & restoration (`capture_git_snapshot_local` / `_remote`, `restore_git_snapshot_local` / `_remote` in `crates/burl-server/src/workspace.rs`, pinned under `refs/burl/snapshots/<job_id>/turn-<turn>` so `git gc` never prunes them without touching user index/HEAD/branches), wired automatically into `JobManager` on every Native turn checkpoint across local worktrees, shared K8s RWX PVCs, and remote Pod exec.
   - Added `GET /api/v1/jobs/{id}/checkpoints` and `POST /api/v1/jobs/{id}/rewind` (with `job.rewound` control-plane audit logging, telemetry rewind, optional workspace file restoration, and optional immediate branch-with-prompt resume) plus the **Checkpoints** time-travel bar and per-turn **Rewind to TN** controls in `JobEventStream.tsx` with automatic `GitDiffPane` refresh.
 
-### Phase 15 — Live App Preview Proxy (Per-Job Port Forwarding) (Planned)
+### Phase 15 — Live App Preview Proxy (Per-Job Port Forwarding) (Completed)
 
 *Goal: Let developers inspect web apps, APIs, and dev servers spun up by agents inside worktrees or Kubernetes Pods directly from any desktop or mobile browser.*
 
-- **15A — Authenticated Per-Job HTTP & WebSocket Reverse Proxy:**
-  - Add `GET /api/v1/jobs/{id}/ports` to detect listening TCP ports inside a job's local process group or K8s Pod.
-  - Mount an authenticated reverse proxy (`/api/v1/jobs/{id}/preview/{port}/{*path}`) forwarding HTTP and WebSocket (HMR) traffic to loopback ports for local jobs and Pod IPs/port-forward streams for K8s jobs, guarded by RBAC, port allowlists, and strict SSRF isolation.
-- **15B — Embedded Browser IDE Preview Tab:**
-  - Add a **Preview** pane in the Web IDE split view with detected port selector, URL bar, reload/open-in-new-tab controls, and responsive mobile/tablet viewport toggles.
+- **15A — Authenticated Per-Job HTTP & WebSocket Reverse Proxy (Completed):**
+  - Extended `JobRunner` (`burl-core`) with `DetectedPort`, `PreviewEndpoint`, `preview_endpoint(job_id)` (loopback for local worktrees; authoritative Kubernetes Running Pod IP lookup in `K8sPodRunner`), and `active_pid(job_id)` in `LocalWorktreeRunner`, plus `PtyManager::session_pid(job_id)` for embedded terminal PID tree tracking.
+  - Added `crates/burl-server/src/preview.rs` with `PreviewPolicy` (`--preview-allow-ports`, `--disable-preview`, control-plane self-loop protection, privileged & infrastructure port blocks, and cloud-metadata/loopback Pod IP SSRF rejection), listening TCP port detection (`lsof` + `/proc/net/tcp{,6}` + `ps` descendant PID tagging for `job_process` / `terminal_pty` / `pod` / `localhost`), HTTP reverse proxying (stripping `burl_session` / auth headers, rewriting HTML root paths, `Location` redirects, and `Set-Cookie` scopes), and bidirectional WebSocket HMR proxying preserving `Sec-WebSocket-Protocol`.
+  - Mounted `GET /api/v1/jobs/{id}/ports` and `ANY /api/v1/jobs/{id}/preview/{port}[/{*path}]` behind RBAC (`load_job_for_view`), updated `security_headers_middleware` with `SAMEORIGIN` / `frame-ancestors 'self'` for preview routes, and added a `Referer`-based preview iframe isolation guard in `origin_and_host_guard` blocking previewed apps from reaching Burl's control-plane APIs.
+- **15B — Embedded Browser IDE Preview Tab (Completed):**
+  - Added `PreviewPane.tsx` and wired the **Preview** tab into `App.tsx` (full view, split view alongside Timeline, and Command Palette) with automatic & on-demand port scanning, detected port chips (`job`/`pty`/`pod`/`local`), manual port entry, URL path bar, reload, open-in-new-tab, and Desktop / Tablet (`768×1024`) / Mobile (`390×844`) responsive viewport toggles.
 
 ### Phase 16 — Docker & Podman Container Runner (`burl-runner-container`) (Planned)
 

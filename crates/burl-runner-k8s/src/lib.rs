@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use burl_core::{
     validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
-    OutputStream, RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
+    OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result,
+    RunSpec, RunningProcess,
     WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
@@ -827,6 +828,51 @@ impl JobRunner for K8sPodRunner {
             stderr,
             exit_code,
         }))
+    }
+
+    async fn preview_endpoint(&self, job_id: Uuid) -> Result<PreviewEndpoint> {
+        let pods = self.pods_api();
+        let pod_name = pod_name_for_job(job_id);
+        let pod = match pods.get(&pod_name).await {
+            Ok(p) => p,
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                return Err(BurlError::InvalidState(format!(
+                    "Kubernetes pod '{pod_name}' is not running; preview requires a Running pod"
+                )));
+            }
+            Err(e) => {
+                return Err(BurlError::Runner(format!(
+                    "failed to inspect pod '{pod_name}': {e}"
+                )));
+            }
+        };
+        let phase = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .unwrap_or("Unknown");
+        if phase != "Running" {
+            return Err(BurlError::InvalidState(format!(
+                "Kubernetes pod '{pod_name}' is in phase '{phase}'; preview requires a Running pod"
+            )));
+        }
+        let raw_ip = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.pod_ip.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BurlError::InvalidState(format!(
+                    "Kubernetes pod '{pod_name}' has no assigned Pod IP"
+                ))
+            })?;
+        let ip: std::net::IpAddr = raw_ip.parse().map_err(|_| {
+            BurlError::Runner(format!(
+                "invalid Pod IP '{raw_ip}' reported for '{pod_name}'"
+            ))
+        })?;
+        Ok(PreviewEndpoint::PodIp(ip))
     }
 }
 

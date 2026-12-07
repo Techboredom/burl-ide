@@ -100,6 +100,11 @@ impl PtySession {
         matches!(child.try_wait(), Ok(None))
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        let child = self.child.lock().ok()?;
+        child.process_id()
+    }
+
     /// Subscribes BEFORE snapshotting scrollback so no output is missed on attach.
     pub fn attach(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
         let rx = self.output_tx.subscribe();
@@ -181,6 +186,15 @@ impl PtyManager {
         debug!(job_id = %job_id, cwd = %cwd.display(), "spawned persistent PTY terminal session");
         map.insert(job_id, Arc::clone(&session));
         Ok(session)
+    }
+
+    pub async fn session_pid(&self, job_id: Uuid) -> Option<u32> {
+        let map = self.sessions.read().await;
+        let session = map.get(&job_id)?;
+        if !session.is_alive() {
+            return None;
+        }
+        session.pid()
     }
 
     pub async fn close(&self, job_id: Uuid) {

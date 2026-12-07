@@ -239,6 +239,21 @@ export interface ServerInfo {
   oidc_enabled?: boolean;
   oidc_provider_name?: string | null;
   artifact_storage_kind?: string;
+  preview_enabled?: boolean;
+}
+
+export interface DetectedPort {
+  port: number;
+  process?: string | null;
+  pid?: number | null;
+  address?: string | null;
+  source: "job_process" | "terminal_pty" | "pod" | "localhost" | string;
+}
+
+export interface JobPortsResponse {
+  ports: DetectedPort[];
+  preview_enabled: boolean;
+  runner: string;
 }
 
 export interface FileEntry {

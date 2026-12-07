@@ -12,6 +12,7 @@ import {
   FolderGit2,
   GitBranch,
   GitFork,
+  Globe,
   KeyRound,
   Lock,
   LogIn,
@@ -50,6 +51,7 @@ import { GitDiffPane } from "./components/GitDiffPane";
 import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
 import { PipelinesPane } from "./components/PipelinesPane";
+import { PreviewPane } from "./components/PreviewPane";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
 import { roleBadgeClass } from "./components/TeamAndAuditTab";
 import { StatusBadge } from "./components/StatusBadge";
@@ -86,8 +88,8 @@ import {
 
 type FilterTab = "all" | "active" | "done" | "failed";
 type OwnerFilter = "all" | "mine" | "team";
-type IdeTab = "timeline" | "code" | "diff" | "audit" | "terminal";
-type RightPaneTab = "code" | "diff" | "audit" | "terminal";
+type IdeTab = "timeline" | "code" | "diff" | "audit" | "preview" | "terminal";
+type RightPaneTab = "code" | "diff" | "audit" | "preview" | "terminal";
 
 interface PendingApproval {
   requestId: string;
@@ -131,8 +133,8 @@ function loadLayout(): PersistedLayout {
       typeof p.splitRatio === "number" && p.splitRatio >= 0.25 && p.splitRatio <= 0.75
         ? p.splitRatio
         : 0.5;
-    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "audit", "terminal"];
-    const validRightTabs: RightPaneTab[] = ["code", "diff", "audit", "terminal"];
+    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "audit", "preview", "terminal"];
+    const validRightTabs: RightPaneTab[] = ["code", "diff", "audit", "preview", "terminal"];
     return {
       sidebarCollapsed: Boolean(p.sidebarCollapsed),
       splitView: Boolean(p.splitView),
@@ -872,6 +874,12 @@ export function App() {
         run: () => selectIdeTab("audit"),
       },
       {
+        id: "view-preview",
+        category: "View",
+        label: "Switch to Live App Preview",
+        run: () => selectIdeTab("preview"),
+      },
+      {
         id: "view-terminal",
         category: "View",
         label: "Switch to PTY Terminal",
@@ -1163,6 +1171,15 @@ export function App() {
           lastSeq={lastSeq || selectedJob.last_seq}
           onJumpToEvent={handleJumpToEvent}
           onOpenFile={handleQuickOpenFile}
+        />
+      );
+    }
+    if (tab === "preview") {
+      return (
+        <PreviewPane
+          key={`preview-${selectedJob.id}`}
+          jobId={selectedJob.id}
+          previewEnabled={serverInfo?.preview_enabled ?? true}
         />
       );
     }
@@ -1782,6 +1799,7 @@ export function App() {
                       ["timeline", "Timeline", MessageSquareText],
                       ["diff", "Diff & Git", FileDiff],
                       ["audit", "Audit Trail", ShieldCheck],
+                      ["preview", "Preview", Globe],
                       ["terminal", "Terminal", Terminal],
                     ] as const
                   ).map(([key, label, Icon]) => {

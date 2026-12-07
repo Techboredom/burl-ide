@@ -470,6 +470,10 @@ impl JobRunner for LocalWorktreeRunner {
 
         Ok(())
     }
+
+    async fn active_pid(&self, job_id: Uuid) -> Option<u32> {
+        self.active.lock().await.get(&job_id).copied()
+    }
 }
 
 #[cfg(test)]

@@ -40,8 +40,8 @@ pub use plugin::{
     RuntimePluginProtocol, RuntimePluginPublic, StreamJsonMapping,
 };
 pub use runner::{
-    ExecOutput, JobRunner, LaunchSpec, OutputChunk, RecoveredJob, RecoveredJobState,
-    RemoteTerminal, RunSpec, RunningProcess, WorkspaceHandle,
+    DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk, PreviewEndpoint, RecoveredJob,
+    RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess, WorkspaceHandle,
 };
 pub use security::{
     constant_time_eq, validate_git_ref_name, validate_model_name, CONTROL_PLANE_SECRET_ENVS,
