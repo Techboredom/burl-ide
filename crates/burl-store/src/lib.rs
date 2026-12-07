@@ -1,3 +1,4 @@
+mod analytics;
 mod audit;
 mod comparisons;
 mod identity;
@@ -5,6 +6,7 @@ mod migrations;
 mod pipelines;
 mod postgres;
 
+pub use analytics::UsageAnalyticsFilter;
 pub use migrations::{AppliedMigration, LATEST_SCHEMA_VERSION};
 pub use postgres::{ControlCommand, DashboardNotifyKind, PostgresStore, StoreNotification};
 
@@ -14,7 +16,8 @@ use burl_core::{
     JobEvent,
     JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
     NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
-    PipelineStepRun, Result, Role, SessionRecord, User, TurnCheckpointInfo, UserJobTemplate,
+    PipelineStepRun, Result, Role, SessionRecord, TurnCheckpointInfo, UsageAnalyticsBuckets, User,
+    UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -914,6 +917,33 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => pipelines::sqlite_get_pipeline_artifact(&s.pool, artifact_id).await,
             Self::Postgres(p) => pipelines::pg_get_pipeline_artifact(p.pool(), artifact_id).await,
+        }
+    }
+
+    // --- Phase 19: Usage Analytics & Monthly Spend Totals ---
+
+    pub async fn query_usage_analytics(
+        &self,
+        filter: &UsageAnalyticsFilter,
+    ) -> Result<UsageAnalyticsBuckets> {
+        match self {
+            Self::Sqlite(s) => analytics::sqlite_query_usage_analytics(&s.pool, filter).await,
+            Self::Postgres(p) => analytics::pg_query_usage_analytics(p.pool(), filter).await,
+        }
+    }
+
+    pub async fn monthly_spend_totals(
+        &self,
+        month_start: DateTime<Utc>,
+        user_id: Option<Uuid>,
+    ) -> Result<(f64, f64)> {
+        match self {
+            Self::Sqlite(s) => {
+                analytics::sqlite_monthly_spend_totals(&s.pool, month_start, user_id).await
+            }
+            Self::Postgres(p) => {
+                analytics::pg_monthly_spend_totals(p.pool(), month_start, user_id).await
+            }
         }
     }
 
@@ -2332,6 +2362,100 @@ steps:
         assert_eq!(all.len(), 1);
         assert!(store.delete_comparison(cmp_id).await.unwrap());
         assert!(store.get_comparison(cmp_id).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_usage_analytics_and_monthly_spend_work() {
+        let dir = std::env::temp_dir().join(format!("burl-analytics-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("burl.db");
+        let store = JobStore::connect_sqlite(&db_path).await.unwrap();
+
+        let now = Utc::now();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+
+        let mut j1 = make_job(JobStatus::Succeeded, now - chrono::Duration::hours(2), Some(now - chrono::Duration::hours(1)));
+        j1.started_at = Some(now - chrono::Duration::hours(2));
+        j1.agent = AgentKind::Native;
+        j1.model = Some("claude-sonnet-4".into());
+        j1.repo_path = "/repos/api".into();
+        j1.turns = 6;
+        j1.input_tokens = 12_000;
+        j1.output_tokens = 3_000;
+        j1.estimated_cost_usd = Some(0.45);
+        j1.created_by = Some(alice);
+        j1.created_by_name = Some("Alice".into());
+        store.create_job(&j1).await.unwrap();
+
+        let mut j2 = make_job(JobStatus::Failed, now - chrono::Duration::minutes(30), Some(now - chrono::Duration::minutes(20)));
+        j2.started_at = Some(now - chrono::Duration::minutes(30));
+        j2.agent = AgentKind::Plugin;
+        j2.runtime_plugin_id = Some("codex".into());
+        j2.model = Some("gpt-5".into());
+        j2.repo_path = "/repos/web".into();
+        j2.turns = 3;
+        j2.input_tokens = 8_000;
+        j2.output_tokens = 1_500;
+        j2.estimated_cost_usd = Some(0.25);
+        j2.created_by = Some(bob);
+        j2.created_by_name = Some("Bob".into());
+        j2.visibility = JobVisibility::Private;
+        store.create_job(&j2).await.unwrap();
+
+        // Admin sees both jobs
+        let admin_buckets = store
+            .query_usage_analytics(&UsageAnalyticsFilter {
+                since: now - chrono::Duration::days(7),
+                until: now + chrono::Duration::minutes(1),
+                days: 7,
+                viewer_user_id: Some(alice),
+                is_admin: true,
+                repo: None,
+                agent: None,
+                model: None,
+                user_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(admin_buckets.totals.total_jobs, 2);
+        assert_eq!(admin_buckets.totals.succeeded_jobs, 1);
+        assert_eq!(admin_buckets.totals.failed_jobs, 1);
+        assert!((admin_buckets.totals.success_rate_pct - 50.0).abs() < 0.01);
+        assert!((admin_buckets.totals.total_cost_usd - 0.70).abs() < 0.001);
+        assert_eq!(admin_buckets.daily.len(), 7);
+        assert_eq!(admin_buckets.by_agent.len(), 2);
+        assert_eq!(admin_buckets.by_model.len(), 2);
+        assert_eq!(admin_buckets.by_repo.len(), 2);
+
+        // Non-admin Alice does not see Bob's private job
+        let alice_buckets = store
+            .query_usage_analytics(&UsageAnalyticsFilter {
+                since: now - chrono::Duration::days(7),
+                until: now + chrono::Duration::minutes(1),
+                days: 7,
+                viewer_user_id: Some(alice),
+                is_admin: false,
+                repo: None,
+                agent: None,
+                model: None,
+                user_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(alice_buckets.totals.total_jobs, 1);
+        assert!((alice_buckets.totals.total_cost_usd - 0.45).abs() < 0.001);
+
+        // Monthly spend totals
+        let month_start = burl_core::utc_month_start(now);
+        let (global_spent, alice_spent) = store
+            .monthly_spend_totals(month_start, Some(alice))
+            .await
+            .unwrap();
+        assert!((global_spent - 0.70).abs() < 0.001);
+        assert!((alice_spent - 0.45).abs() < 0.001);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

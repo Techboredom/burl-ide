@@ -388,15 +388,16 @@ pub trait JobRunner: Send + Sync {
 - **18B — Side-by-Side Comparison View & Winner Promotion (Completed):**
   - Added `web/src/components/ArenaPane.tsx` and wired the top-level **Arena** workspace mode (`?view=arena`, header nav pill, and Command Palette entry) into `web/src/App.tsx`, featuring a 2–4 variant composer with quick presets & discovered model autocomplete, live side-by-side variant cards (status, diff `+N/-M` & changed files, command pass/fail & exit code, turns, duration, tokens & USD cost, expandable inline unified diff preview, jump to IDE/Diff), auto-polling while active, and one-click **Keep Winner** with optional losing worktree cleanup.
 
-### Phase 19 — Cost, Usage & Agent Analytics Dashboard (Planned)
+### Phase 19 — Cost, Usage & Agent Analytics Dashboard (Completed)
 
 *Goal: Give individuals and engineering leads clear visibility and guardrails over agent spend, token consumption, and run reliability.*
 
-- **19A — Aggregated Analytics Queries & Spend Caps:**
-  - Add SQLite & PostgreSQL aggregation endpoints (`GET /api/v1/analytics/usage`) slicing spend, tokens, job counts, average duration, and success rate by day, user, repository, agent/plugin, and model.
-  - Add optional monthly per-user and global USD spend limits enforced prior to job launch.
-- **19B — Analytics Dashboard UI:**
-  - Add a dedicated **Analytics** view in the Web UI with interactive time-range filters (`7d` / `30d` / `90d`), spend/token breakdowns, top repositories/models, and CSV export.
+- **19A — Aggregated Analytics Queries & Spend Caps (Completed):**
+  - Added `SpendLimitsConfig`, `MonthlySpendStatus`, `UsageTotals`, `DailyUsagePoint`, `UsageBreakdownRow`, `UsageAnalyticsBuckets`, `UsageAnalyticsResponse`, and `utc_month_start` in `crates/burl-core/src/analytics.rs`.
+  - Added SQLite & PostgreSQL usage aggregation (`query_usage_analytics`) and direct SQL monthly spend summation (`monthly_spend_totals`) in `crates/burl-store/src/analytics.rs` respecting private job RBAC visibility and slicing spend, tokens, job counts, average duration, and success rate across continuous daily buckets, users, repositories, agents/plugins, and models.
+  - Added persistent spend limit configuration in `SettingsService` (`NS_SPEND_LIMITS`), pre-launch enforcement in `JobManager::enforce_monthly_spend_limits` (gating both `create_and_start_job_internal` and `create_comparison` when global or per-user monthly USD caps are reached), and REST endpoints `GET /api/v1/analytics/usage`, `GET /api/v1/analytics/usage/export` (CSV), and `GET/PUT /api/v1/settings/spend-limits` (with admin RBAC & `settings.spend_limits_updated` audit events).
+- **19B — Analytics Dashboard UI (Completed):**
+  - Added `web/src/components/AnalyticsPane.tsx` and wired the top-level **Analytics** workspace mode (`?view=analytics`, header nav pill, and Command Palette entry) into `web/src/App.tsx`, featuring `7d`/`30d`/`90d`/`180d` time-range selectors, KPI summary cards, interactive daily Spend/Jobs/Tokens trend bar chart with hover inspection, clickable drill-down breakdown tables (Model, Agent/Plugin, Repository, User), live monthly USD budget progress bars with admin Spend Caps configuration, and one-click CSV export.
 
 ### Phase 20 — PWA & Mobile Web Push Notifications (Planned)
 

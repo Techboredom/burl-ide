@@ -49,7 +49,11 @@ import type {
   UpsertRuntimePluginRequest,
   RewindJobRequest,
   ServerInfo,
+  SpendLimitsConfig,
+  SpendLimitsResponse,
   TurnCheckpointInfo,
+  UsageAnalyticsQuery,
+  UsageAnalyticsResponse,
   UpsertGitCredentialRequest,
   UpsertModelProviderRequest,
   UpsertPolicyRuleRequest,
@@ -872,4 +876,37 @@ export const api = {
       `/api/v1/comparisons/${encodeURIComponent(id)}${deleteJobs ? "?delete_jobs=true" : ""}`,
       { method: "DELETE" }
     ),
+
+  // --- Phase 19: Cost, Usage & Agent Analytics Dashboard + Spend Caps ---
+  usageAnalytics: (query?: UsageAnalyticsQuery): Promise<UsageAnalyticsResponse> => {
+    const params = new URLSearchParams();
+    if (query?.days) params.set("days", String(query.days));
+    if (query?.repo) params.set("repo", query.repo);
+    if (query?.agent) params.set("agent", query.agent);
+    if (query?.model) params.set("model", query.model);
+    if (query?.user_id) params.set("user_id", query.user_id);
+    const qs = params.toString();
+    return apiFetch<UsageAnalyticsResponse>(`/api/v1/analytics/usage${qs ? `?${qs}` : ""}`);
+  },
+  downloadUsageAnalyticsCsv: (query?: UsageAnalyticsQuery): Promise<void> => {
+    const params = new URLSearchParams();
+    if (query?.days) params.set("days", String(query.days));
+    if (query?.repo) params.set("repo", query.repo);
+    if (query?.agent) params.set("agent", query.agent);
+    if (query?.model) params.set("model", query.model);
+    if (query?.user_id) params.set("user_id", query.user_id);
+    const qs = params.toString();
+    const days = query?.days ?? 30;
+    return apiDownload(
+      `/api/v1/analytics/usage/export${qs ? `?${qs}` : ""}`,
+      `burl-usage-analytics-${days}d.csv`
+    );
+  },
+  getSpendLimits: (): Promise<SpendLimitsResponse> =>
+    apiFetch<SpendLimitsResponse>("/api/v1/settings/spend-limits"),
+  updateSpendLimits: (cfg: SpendLimitsConfig): Promise<SpendLimitsResponse> =>
+    apiFetch<SpendLimitsResponse>("/api/v1/settings/spend-limits", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
 };

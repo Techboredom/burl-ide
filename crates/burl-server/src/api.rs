@@ -40,10 +40,11 @@ use burl_core::{
     ApprovalDecisionRequest, AuditQueryFilter, AuthMethod, BurlError, ComparisonDetail,
     CreateComparisonRequest, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
     NoticeLevel, PipelineTriggerKind, PresenceParticipant, PromoteWinnerRequest, RemoteTerminal,
-    ResumeJobRequest, RewindJobRequest, Role, SessionRecord, SteerJobRequest, User,
+    ResumeJobRequest, RewindJobRequest, Role, SessionRecord, SpendLimitsConfig, SteerJobRequest,
+    UsageAnalyticsResponse, User,
     UserJobTemplate,
 };
-use burl_store::LATEST_SCHEMA_VERSION;
+use burl_store::{UsageAnalyticsFilter, LATEST_SCHEMA_VERSION};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -284,6 +285,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/comparisons/{id}/promote",
             post(promote_comparison_winner),
+        )
+        .route("/analytics/usage", get(get_usage_analytics))
+        .route("/analytics/usage/export", get(export_usage_analytics_csv))
+        .route(
+            "/settings/spend-limits",
+            get(get_spend_limits).put(update_spend_limits),
         )
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
@@ -4958,6 +4965,211 @@ async fn delete_comparison(
         .await;
     }
     Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+// --- Phase 19: Cost, Usage & Agent Analytics Dashboard + Spend Caps ---
+
+#[derive(Debug, Deserialize, Default)]
+struct UsageAnalyticsQueryParams {
+    days: Option<u32>,
+    repo: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    user_id: Option<Uuid>,
+}
+
+async fn compute_usage_analytics(
+    state: &AppState,
+    actor: &ActorContext,
+    q: &UsageAnalyticsQueryParams,
+) -> Result<UsageAnalyticsResponse, ApiError> {
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let until = Utc::now();
+    let since = until - ChronoDuration::days(i64::from(days));
+    let filter = UsageAnalyticsFilter {
+        since,
+        until,
+        days,
+        viewer_user_id: actor.user_id,
+        is_admin: actor.role.can_manage_system(),
+        repo: q
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        agent: q
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        model: q
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        user_id: q.user_id,
+    };
+
+    let buckets = state.manager.store().query_usage_analytics(&filter).await?;
+    let monthly_spend = state.manager.get_monthly_spend_status(actor).await?;
+
+    Ok(UsageAnalyticsResponse {
+        days,
+        since,
+        until,
+        totals: buckets.totals,
+        daily: buckets.daily,
+        by_user: buckets.by_user,
+        by_repo: buckets.by_repo,
+        by_agent: buckets.by_agent,
+        by_model: buckets.by_model,
+        monthly_spend,
+    })
+}
+
+async fn get_usage_analytics(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Query(query): Query<UsageAnalyticsQueryParams>,
+) -> Result<Json<UsageAnalyticsResponse>, ApiError> {
+    let report = compute_usage_analytics(&state, &actor, &query).await?;
+    Ok(Json(report))
+}
+
+fn analytics_csv_escape(val: &str) -> String {
+    if val.contains(',') || val.contains('"') || val.contains('\n') || val.contains('\r') {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn render_usage_analytics_csv(report: &UsageAnalyticsResponse) -> String {
+    let mut out = String::from(
+        "section,key,label,jobs,succeeded,failed,cancelled,success_rate_pct,input_tokens,output_tokens,cost_usd,avg_duration_secs\n",
+    );
+
+    for d in &report.daily {
+        let terminal = d.succeeded + d.failed + d.cancelled;
+        let sr = if terminal == 0 {
+            0.0
+        } else {
+            (d.succeeded as f64 / terminal as f64) * 100.0
+        };
+        out.push_str(&format!(
+            "daily,{},{},{},{},{},{},{:.2},{},{},{:.6},{}\n",
+            analytics_csv_escape(&d.day),
+            analytics_csv_escape(&d.day),
+            d.jobs,
+            d.succeeded,
+            d.failed,
+            d.cancelled,
+            sr,
+            d.input_tokens,
+            d.output_tokens,
+            d.cost_usd,
+            d.avg_duration_secs
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_default()
+        ));
+    }
+
+    let push_rows = |out: &mut String, section: &str, rows: &[burl_core::UsageBreakdownRow]| {
+        for r in rows {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{:.2},{},{},{:.6},{}\n",
+                section,
+                analytics_csv_escape(&r.key),
+                analytics_csv_escape(&r.label),
+                r.jobs,
+                r.succeeded,
+                r.failed,
+                r.cancelled,
+                r.success_rate_pct,
+                r.input_tokens,
+                r.output_tokens,
+                r.cost_usd,
+                r.avg_duration_secs
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_default()
+            ));
+        }
+    };
+
+    push_rows(&mut out, "by_user", &report.by_user);
+    push_rows(&mut out, "by_repo", &report.by_repo);
+    push_rows(&mut out, "by_agent", &report.by_agent);
+    push_rows(&mut out, "by_model", &report.by_model);
+    out
+}
+
+async fn export_usage_analytics_csv(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Query(query): Query<UsageAnalyticsQueryParams>,
+) -> Result<Response, ApiError> {
+    let report = compute_usage_analytics(&state, &actor, &query).await?;
+    let csv = render_usage_analytics_csv(&report);
+    let filename = format!("burl-usage-analytics-{}d.csv", report.days);
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+async fn get_spend_limits(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let limits = state.settings.get_spend_limits().await?;
+    let status = state.manager.get_monthly_spend_status(&actor).await?;
+    Ok(Json(serde_json::json!({
+        "limits": limits,
+        "status": status,
+    })))
+}
+
+async fn update_spend_limits(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<SpendLimitsConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let saved = state.settings.set_spend_limits(req).await?;
+    let status = state.manager.get_monthly_spend_status(&actor).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.spend_limits_updated",
+        Some("spend_limits"),
+        Some("config"),
+        format!(
+            "Updated monthly USD spend limits (global={:?}, default_user={:?}, overrides={})",
+            saved.global_monthly_usd,
+            saved.default_user_monthly_usd,
+            saved.per_user_monthly_usd.len()
+        ),
+        serde_json::json!({
+            "global_monthly_usd": saved.global_monthly_usd,
+            "default_user_monthly_usd": saved.default_user_monthly_usd,
+            "overrides_count": saved.per_user_monthly_usd.len(),
+            "warn_threshold_pct": saved.warn_threshold_pct,
+        }),
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "limits": saved,
+        "status": status,
+    })))
 }
 
 #[cfg(test)]

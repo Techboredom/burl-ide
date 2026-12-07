@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
+  BarChart3,
   Check,
   Clock,
   Code2,
@@ -40,6 +41,7 @@ import {
   X,
 } from "lucide-react";
 import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
+import { AnalyticsPane } from "./components/AnalyticsPane";
 import { ArenaPane } from "./components/ArenaPane";
 import { AuditTrailPane } from "./components/AuditTrailPane";
 import { BurlAppIcon, BurlLockup, BurlMark, BurlWordmark } from "./components/BurlBrand";
@@ -208,11 +210,14 @@ export function App() {
 
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
-  const [workspaceMode, setWorkspaceMode] = useState<"jobs" | "pipelines" | "arena">(() => {
+  const [workspaceMode, setWorkspaceMode] = useState<
+    "jobs" | "pipelines" | "arena" | "analytics"
+  >(() => {
     const params = new URLSearchParams(window.location.search);
     const v = params.get("view");
     if (v === "pipelines") return "pipelines";
     if (v === "arena") return "arena";
+    if (v === "analytics") return "analytics";
     return "jobs";
   });
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
@@ -921,6 +926,12 @@ export function App() {
         run: () => setWorkspaceMode("arena"),
       },
       {
+        id: "view-analytics",
+        category: "View",
+        label: "Switch to Cost, Usage & Agent Analytics",
+        run: () => setWorkspaceMode("analytics"),
+      },
+      {
         id: "view-jobs",
         category: "View",
         label: "Switch to Jobs Workspace",
@@ -1263,6 +1274,18 @@ export function App() {
                 <Swords className="h-3.5 w-3.5" />
                 <span>Arena</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("analytics")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "analytics"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                <span>Analytics</span>
+              </button>
             </div>
             {serverInfo && (
               <span
@@ -1449,6 +1472,8 @@ export function App() {
             setWorkspaceMode("jobs");
           }}
         />
+      ) : workspaceMode === "analytics" ? (
+        <AnalyticsPane me={me} />
       ) : (
       <div className="relative flex min-h-0 flex-1">
         {/* Sidebar (Jobs List) */}

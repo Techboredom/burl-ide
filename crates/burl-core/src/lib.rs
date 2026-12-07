@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod audit;
 pub mod error;
 pub mod event;
@@ -8,6 +9,10 @@ pub mod plugin;
 pub mod runner;
 pub mod security;
 
+pub use analytics::{
+    utc_month_start, DailyUsagePoint, MonthlySpendStatus, SpendLimitsConfig,
+    UsageAnalyticsBuckets, UsageAnalyticsResponse, UsageBreakdownRow, UsageTotals,
+};
 pub use audit::{
     compute_command_entry_hash, compute_file_change_entry_hash, default_policy_rules,
     path_glob_match, sha256_hex, verify_job_audit_chain, ApprovalOutcome, AuditChainVerification,

@@ -9,7 +9,7 @@ use burl_core::{
     AgentKind, BurlError, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
     McpServerRuntimeConfig,
     McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
-    RuntimePluginPublic, CONTROL_PLANE_SECRET_ENVS,
+    RuntimePluginPublic, SpendLimitsConfig, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -35,6 +35,7 @@ const NS_POLICY_META: &str = "policy_meta";
 const NS_MCP_SERVERS: &str = "mcp_servers";
 const NS_KNOWLEDGE_SOURCES: &str = "knowledge_sources";
 const NS_RUNTIME_PLUGINS: &str = "runtime_plugins";
+const NS_SPEND_LIMITS: &str = "spend_limits";
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -1912,6 +1913,66 @@ impl SettingsService {
             "settings",
             Some(now),
         ))
+    }
+
+    // --- Phase 19: Monthly USD Spend Limits ---
+
+    pub async fn get_spend_limits(&self) -> Result<SpendLimitsConfig> {
+        let Some(raw) = self.store.get_setting(NS_SPEND_LIMITS, "config").await? else {
+            return Ok(SpendLimitsConfig::default());
+        };
+        serde_json::from_str::<SpendLimitsConfig>(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt spend_limits setting: {e}")))
+    }
+
+    pub async fn set_spend_limits(&self, mut cfg: SpendLimitsConfig) -> Result<SpendLimitsConfig> {
+        if let Some(v) = cfg.global_monthly_usd {
+            if !v.is_finite() || v < 0.0 {
+                return Err(BurlError::InvalidRequest(
+                    "global_monthly_usd must be a non-negative finite number".to_string(),
+                ));
+            }
+            if v == 0.0 {
+                cfg.global_monthly_usd = None;
+            }
+        }
+        if let Some(v) = cfg.default_user_monthly_usd {
+            if !v.is_finite() || v < 0.0 {
+                return Err(BurlError::InvalidRequest(
+                    "default_user_monthly_usd must be a non-negative finite number".to_string(),
+                ));
+            }
+            if v == 0.0 {
+                cfg.default_user_monthly_usd = None;
+            }
+        }
+        let mut cleaned_overrides = BTreeMap::new();
+        for (k, v) in cfg.per_user_monthly_usd {
+            let key = k.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            if !v.is_finite() || v < 0.0 {
+                return Err(BurlError::InvalidRequest(format!(
+                    "per-user limit for '{key}' must be a non-negative finite number"
+                )));
+            }
+            if v > 0.0 {
+                cleaned_overrides.insert(key, v);
+            }
+        }
+        cfg.per_user_monthly_usd = cleaned_overrides;
+        if !cfg.warn_threshold_pct.is_finite() {
+            cfg.warn_threshold_pct = 80.0;
+        }
+        cfg.warn_threshold_pct = cfg.warn_threshold_pct.clamp(1.0, 100.0);
+
+        let encoded = serde_json::to_string(&cfg)
+            .map_err(|e| BurlError::Store(format!("serialize spend_limits failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_SPEND_LIMITS, "config", &encoded)
+            .await?;
+        Ok(cfg)
     }
 
     pub async fn delete_runtime_plugin(&self, id: &str) -> Result<bool> {

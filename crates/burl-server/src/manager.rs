@@ -13,11 +13,13 @@ use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::ServerToWorker;
 use burl_core::{
-    constant_time_eq, sha256_hex, validate_git_ref_name, validate_model_name, ActorContext,
+    constant_time_eq, sha256_hex, utc_month_start, validate_git_ref_name, validate_model_name,
+    ActorContext,
     AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, ComparisonDetail,
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
     DashboardEvent, EventPayload, Job, JobComparison, JobEvent, JobRunner, JobStatus, LaunchSpec,
-    NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine,
+    MonthlySpendStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
+    PolicyEngine,
     PromoteWinnerRequest, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest,
     RewindJobRequest, RunSpec, RunningProcess, RuntimePluginProtocol, SteerJobRequest,
     TurnCheckpointInfo, WorkspaceHandle,
@@ -885,6 +887,62 @@ impl JobManager {
         }
     }
 
+    /// Computes the live monthly USD spend utilization for the global instance and the actor.
+    pub async fn get_monthly_spend_status(
+        &self,
+        actor: &ActorContext,
+    ) -> Result<MonthlySpendStatus> {
+        let now = Utc::now();
+        let limits = self.settings.get_spend_limits().await?;
+        let month_start = utc_month_start(now);
+        let (global_spent, user_spent) = self
+            .store
+            .monthly_spend_totals(month_start, actor.user_id)
+            .await?;
+        Ok(MonthlySpendStatus::compute(
+            now,
+            global_spent,
+            user_spent,
+            &limits,
+            actor.user_id,
+            Some(actor.username.as_str()),
+        ))
+    }
+
+    /// Enforces configured monthly global and per-user USD spend caps prior to launching a job.
+    pub async fn enforce_monthly_spend_limits(&self, actor: &ActorContext) -> Result<()> {
+        let limits = self.settings.get_spend_limits().await?;
+        let global_lim = limits.effective_global_limit();
+        let user_lim = limits.effective_user_limit(actor.user_id, Some(actor.username.as_str()));
+        if global_lim.is_none() && user_lim.is_none() {
+            return Ok(());
+        }
+
+        let now = Utc::now();
+        let month_start = utc_month_start(now);
+        let (global_spent, user_spent) = self
+            .store
+            .monthly_spend_totals(month_start, actor.user_id)
+            .await?;
+
+        if let Some(lim) = global_lim {
+            if global_spent >= lim {
+                return Err(BurlError::Forbidden(format!(
+                    "monthly global USD spend limit reached (${global_spent:.2} / ${lim:.2}); ask an admin to raise the cap in Analytics"
+                )));
+            }
+        }
+        if let Some(lim) = user_lim {
+            if user_spent >= lim {
+                return Err(BurlError::Forbidden(format!(
+                    "monthly user USD spend limit reached (${user_spent:.2} / ${lim:.2}) for {}; ask an admin to raise your cap in Analytics",
+                    actor.display_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_and_start_job(
         self: &Arc<Self>,
         req: CreateJobRequest,
@@ -910,6 +968,8 @@ impl JobManager {
         extra_env: HashMap<String, String>,
         comparison_id: Option<Uuid>,
     ) -> Result<Job> {
+        self.enforce_monthly_spend_limits(actor).await?;
+
         if req.prompt.trim().is_empty()
             && req
                 .command_override
@@ -1118,6 +1178,8 @@ impl JobManager {
         req: CreateComparisonRequest,
         actor: &ActorContext,
     ) -> Result<ComparisonDetail> {
+        self.enforce_monthly_spend_limits(actor).await?;
+
         if req.variants.len() < 2 || req.variants.len() > 4 {
             return Err(BurlError::InvalidRequest(
                 "comparison requires between 2 and 4 variants".to_string(),

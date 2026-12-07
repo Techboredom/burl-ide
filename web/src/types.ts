@@ -1141,3 +1141,93 @@ export interface PromoteWinnerRequest {
   winner_job_id: string;
   cleanup_losers?: boolean;
 }
+
+// --- Phase 19: Cost, Usage & Agent Analytics Dashboard + Spend Caps ---
+
+export interface SpendLimitsConfig {
+  global_monthly_usd?: number | null;
+  default_user_monthly_usd?: number | null;
+  per_user_monthly_usd: Record<string, number>;
+  warn_threshold_pct: number;
+}
+
+export interface MonthlySpendStatus {
+  month: string;
+  global_spent_usd: number;
+  global_limit_usd?: number | null;
+  global_pct?: number | null;
+  user_spent_usd: number;
+  user_limit_usd?: number | null;
+  user_pct?: number | null;
+  warn_threshold_pct: number;
+  global_exceeded: boolean;
+  user_exceeded: boolean;
+}
+
+export interface UsageTotals {
+  total_jobs: number;
+  active_jobs: number;
+  succeeded_jobs: number;
+  failed_jobs: number;
+  cancelled_jobs: number;
+  success_rate_pct: number;
+  total_turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  avg_cost_per_job_usd: number;
+  avg_duration_secs?: number | null;
+}
+
+export interface DailyUsagePoint {
+  day: string;
+  jobs: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  avg_duration_secs?: number | null;
+}
+
+export interface UsageBreakdownRow {
+  key: string;
+  label: string;
+  jobs: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  success_rate_pct: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  avg_duration_secs?: number | null;
+}
+
+export interface UsageAnalyticsResponse {
+  days: number;
+  since: string;
+  until: string;
+  totals: UsageTotals;
+  daily: DailyUsagePoint[];
+  by_user: UsageBreakdownRow[];
+  by_repo: UsageBreakdownRow[];
+  by_agent: UsageBreakdownRow[];
+  by_model: UsageBreakdownRow[];
+  monthly_spend: MonthlySpendStatus;
+}
+
+export interface UsageAnalyticsQuery {
+  days?: number;
+  repo?: string;
+  agent?: string;
+  model?: string;
+  user_id?: string;
+}
+
+export interface SpendLimitsResponse {
+  limits: SpendLimitsConfig;
+  status: MonthlySpendStatus;
+}
