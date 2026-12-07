@@ -12,9 +12,12 @@ import {
   Circle,
   Compass,
   Download,
+  GitBranch,
+  History,
   Info,
   ListChecks,
   Loader2,
+  RotateCcw,
   Search,
   ShieldAlert,
   Terminal,
@@ -25,7 +28,13 @@ import {
 } from "lucide-react";
 import { triggerBlobDownload } from "../api";
 import type { StreamStatus } from "../hooks/useJobStream";
-import type { Job, JobEvent, PlanEntry } from "../types";
+import type {
+  Job,
+  JobEvent,
+  PlanEntry,
+  RewindJobRequest,
+  TurnCheckpointInfo,
+} from "../types";
 import { formatCost, formatTimeShort, formatTokens } from "../utils/format";
 import { MarkdownContent } from "./MarkdownContent";
 
@@ -36,7 +45,9 @@ interface Props {
   lastSeq: number;
   isActive?: boolean;
   focusSeq?: { seq: number; nonce: number } | null;
+  checkpoints?: TurnCheckpointInfo[];
   onResolveApproval?: (requestId: string, approved: boolean, note?: string) => Promise<void>;
+  onRewindTurn?: (req: RewindJobRequest) => Promise<void>;
 }
 
 interface ApprovalResolution {
@@ -265,7 +276,9 @@ export function JobEventStream({
   lastSeq,
   isActive = false,
   focusSeq = null,
+  checkpoints = [],
   onResolveApproval,
+  onRewindTurn,
 }: Props) {
   const [query, setQuery] = useState("");
   const [hideRaw, setHideRaw] = useState(false);
@@ -274,9 +287,58 @@ export function JobEventStream({
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  // Phase 14B: Turn Checkpoint Time-Travel Rewind state
+  const [selectedRewindTurn, setSelectedRewindTurn] = useState<number | null>(null);
+  const [rewindRestoreWorkspace, setRewindRestoreWorkspace] = useState(true);
+  const [rewindPrompt, setRewindPrompt] = useState("");
+  const [rewinding, setRewinding] = useState(false);
+  const [rewindError, setRewindError] = useState<string | null>(null);
+
   useEffect(() => {
     setVisibleLimit(DEFAULT_WINDOW_SIZE);
+    setSelectedRewindTurn(null);
+    setRewindPrompt("");
+    setRewindError(null);
   }, [job?.id]);
+
+  const checkpointsByTurn = useMemo(() => {
+    const map = new Map<number, TurnCheckpointInfo>();
+    for (const cp of checkpoints) {
+      map.set(cp.turn, cp);
+    }
+    return map;
+  }, [checkpoints]);
+
+  const selectedCheckpoint =
+    selectedRewindTurn !== null ? checkpointsByTurn.get(selectedRewindTurn) ?? null : null;
+
+  const openRewindTurn = (turn: number) => {
+    const cp = checkpointsByTurn.get(turn);
+    if (!cp) return;
+    setSelectedRewindTurn(turn);
+    setRewindRestoreWorkspace(Boolean(cp.git_tree_sha));
+    setRewindPrompt("");
+    setRewindError(null);
+  };
+
+  const handleConfirmRewind = async () => {
+    if (!onRewindTurn || selectedRewindTurn === null || !selectedCheckpoint) return;
+    setRewinding(true);
+    setRewindError(null);
+    try {
+      await onRewindTurn({
+        turn: selectedRewindTurn,
+        restore_workspace: Boolean(selectedCheckpoint.git_tree_sha) && rewindRestoreWorkspace,
+        prompt: rewindPrompt.trim() || null,
+      });
+      setSelectedRewindTurn(null);
+      setRewindPrompt("");
+    } catch (err) {
+      setRewindError(err instanceof Error ? err.message : "Failed to rewind turn checkpoint");
+    } finally {
+      setRewinding(false);
+    }
+  };
 
   const resolvedApprovals = useMemo(() => {
     const map = new Map<string, ApprovalResolution>();
@@ -485,6 +547,164 @@ export function JobEventStream({
         </div>
       </div>
 
+      {/* Phase 14B: Turn Checkpoints Time-Travel Bar */}
+      {checkpoints.length > 0 && (
+        <div className="border-b border-zinc-800/80 bg-zinc-900/40 px-4 py-2 font-sans">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+              <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300/90">
+                <History className="h-3.5 w-3.5" />
+                Checkpoints ({checkpoints.length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                {checkpoints.map((cp) => {
+                  const isSelected = selectedRewindTurn === cp.turn;
+                  const canRewind = !isActive && Boolean(onRewindTurn);
+                  return (
+                    <button
+                      key={cp.turn}
+                      type="button"
+                      disabled={!canRewind}
+                      onClick={() =>
+                        isSelected ? setSelectedRewindTurn(null) : openRewindTurn(cp.turn)
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
+                        isSelected
+                          ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                          : canRewind
+                            ? "border-zinc-700/90 bg-zinc-950/75 text-zinc-300 hover:border-amber-500/60 hover:text-amber-200"
+                            : "cursor-not-allowed border-zinc-800/80 bg-zinc-950/40 text-zinc-500"
+                      }`}
+                      title={
+                        canRewind
+                          ? `Rewind to Turn ${cp.turn}${cp.git_tree_sha ? ` (git snapshot ${cp.git_tree_sha.slice(0, 8)})` : ""}${cp.summary ? ` — ${cp.summary}` : ""}`
+                          : "Stop or wait for the active job to finish before rewinding"
+                      }
+                    >
+                      <span>T{cp.turn}</span>
+                      {cp.git_tree_sha && (
+                        <span className="text-[10px] text-emerald-400/85">
+                          {cp.git_tree_sha.slice(0, 7)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {isActive && (
+              <span className="shrink-0 text-[10.5px] text-zinc-500">
+                Rewind available once run finishes
+              </span>
+            )}
+          </div>
+
+          {selectedCheckpoint && !isActive && onRewindTurn && (
+            <div className="mt-2.5 rounded-lg border border-amber-500/45 bg-zinc-950/90 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-200">
+                    <RotateCcw className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Rewind to Turn {selectedCheckpoint.turn}</span>
+                    {selectedCheckpoint.git_tree_sha && (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-950/70 px-1.5 py-0.5 font-mono text-[10px] font-normal text-emerald-300 border border-emerald-800/50">
+                        <GitBranch className="h-2.5 w-2.5" />
+                        tree {selectedCheckpoint.git_tree_sha.slice(0, 8)}
+                      </span>
+                    )}
+                    <span className="font-mono text-[10.5px] font-normal text-zinc-400">
+                      in {formatTokens(selectedCheckpoint.input_tokens)} / out{" "}
+                      {formatTokens(selectedCheckpoint.output_tokens)}
+                      {formatCost(selectedCheckpoint.estimated_cost_usd)
+                        ? ` · ${formatCost(selectedCheckpoint.estimated_cost_usd)}`
+                        : ""}
+                    </span>
+                  </div>
+                  {selectedCheckpoint.summary && (
+                    <p className="text-[11.5px] text-zinc-400 line-clamp-2">
+                      {selectedCheckpoint.summary}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedRewindTurn(null)}
+                  className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                  title="Close rewind panel"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedCheckpoint.git_tree_sha) && rewindRestoreWorkspace}
+                    disabled={!selectedCheckpoint.git_tree_sha || rewinding}
+                    onChange={(e) => setRewindRestoreWorkspace(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  <span>
+                    {selectedCheckpoint.git_tree_sha
+                      ? `Restore workspace files to Turn ${selectedCheckpoint.turn} git snapshot`
+                      : "No git snapshot captured for this turn (conversation state only)"}
+                  </span>
+                </label>
+                {checkpoints.some((c) => c.turn > selectedCheckpoint.turn) && (
+                  <span className="text-[11px] text-amber-400/85">
+                    Later turn checkpoints (&gt; T{selectedCheckpoint.turn}) will be pruned
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={rewindPrompt}
+                  disabled={rewinding}
+                  onChange={(e) => setRewindPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleConfirmRewind();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setSelectedRewindTurn(null);
+                    }
+                  }}
+                  placeholder="Optional: branch immediately with a new instruction (leave blank to rewind & inspect)…"
+                  className="min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  onClick={() => setSelectedRewindTurn(null)}
+                  className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  onClick={() => void handleConfirmRewind()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {rewinding
+                    ? "Rewinding…"
+                    : rewindPrompt.trim()
+                      ? `Rewind & Branch from T${selectedCheckpoint.turn}`
+                      : `Rewind to T${selectedCheckpoint.turn}`}
+                </button>
+              </div>
+
+              {rewindError && <p className="text-xs text-rose-400">{rewindError}</p>}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Scrollable timeline */}
       <div className="relative min-h-0 flex-1">
         <div
@@ -557,6 +777,9 @@ export function JobEventStream({
                         event={item.event}
                         resolvedApprovals={resolvedApprovals}
                         onResolveApproval={onResolveApproval}
+                        checkpointsByTurn={checkpointsByTurn}
+                        canRewind={!isActive && Boolean(onRewindTurn)}
+                        onSelectRewindTurn={openRewindTurn}
                       />
                     )}
                   </div>
@@ -667,10 +890,16 @@ function EventRow({
   event,
   resolvedApprovals,
   onResolveApproval,
+  checkpointsByTurn,
+  canRewind,
+  onSelectRewindTurn,
 }: {
   event: JobEvent;
   resolvedApprovals: Map<string, ApprovalResolution>;
   onResolveApproval?: (requestId: string, approved: boolean, note?: string) => Promise<void>;
+  checkpointsByTurn: Map<number, TurnCheckpointInfo>;
+  canRewind: boolean;
+  onSelectRewindTurn: (turn: number) => void;
 }) {
   const { payload, seq, ts } = event;
   const time = formatTimeShort(ts);
@@ -802,9 +1031,10 @@ function EventRow({
 
     case "usage_updated": {
       const cost = formatCost(payload.estimated_cost_usd);
+      const cp = checkpointsByTurn.get(payload.turn);
       return (
         <div className="my-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800/70 bg-zinc-900/35 px-3 py-1 font-mono text-[11px] text-zinc-400">
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex flex-wrap items-center gap-1.5">
             <Activity className="h-3 w-3 text-emerald-400" />
             <span>turn {payload.turn}</span>
             <span className="text-zinc-600">·</span>
@@ -818,8 +1048,32 @@ function EventRow({
                 <span className="text-emerald-300">{cost}</span>
               </>
             )}
+            {cp?.git_tree_sha && (
+              <>
+                <span className="text-zinc-600">·</span>
+                <span
+                  className="text-emerald-400/80"
+                  title={`Saved workspace git snapshot ${cp.git_tree_sha}`}
+                >
+                  snap {cp.git_tree_sha.slice(0, 7)}
+                </span>
+              </>
+            )}
           </span>
-          <span className="text-zinc-600">{time}</span>
+          <span className="inline-flex items-center gap-2">
+            {cp && canRewind && (
+              <button
+                type="button"
+                onClick={() => onSelectRewindTurn(payload.turn)}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-amber-300 hover:bg-amber-500/20"
+                title={`Rewind conversation and workspace to Turn ${payload.turn}`}
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                Rewind to T{payload.turn}
+              </button>
+            )}
+            <span className="text-zinc-600">{time}</span>
+          </span>
         </div>
       );
     }

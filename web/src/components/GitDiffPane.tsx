@@ -1,27 +1,44 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   Columns2,
+  Copy,
   Download,
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
   History,
+  MessageSquarePlus,
   Minus,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Rows3,
+  Send,
+  Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { api } from "../api";
-import type { ForgeKind, ForgeRemoteInfo, GitLogEntry, GitStatusResponse } from "../types";
+import type {
+  DiffReviewComment,
+  ForgeKind,
+  ForgeRemoteInfo,
+  GitLogEntry,
+  GitStatusResponse,
+} from "../types";
 
 interface Props {
   jobId: string;
   jobTitle?: string;
+  canSendReview?: boolean;
+  reviewSendMode?: "steer" | "resume" | null;
+  onSendReview?: (markdownPrompt: string) => Promise<void>;
+  refreshNonce?: number;
 }
 
 type DiffLayout = "unified" | "split";
@@ -32,6 +49,60 @@ interface DiffLine {
   text: string;
   oldNum?: number;
   newNum?: number;
+  file?: string;
+}
+
+interface CommentDraftTarget {
+  file: string;
+  line: number;
+  side: "new" | "old";
+  codeLine: string;
+  editId?: string;
+}
+
+function commentSlotKey(file: string, side: "new" | "old", line: number): string {
+  return `${file}::${side}::${line}`;
+}
+
+function formatReviewMarkdown(comments: DiffReviewComment[], summary: string): string {
+  const lines: string[] = ["## Code Review Feedback", ""];
+  const cleanSummary = summary.trim();
+  if (cleanSummary) {
+    lines.push(cleanSummary, "");
+  }
+  lines.push(
+    "Please address the following inline diff review comments in the workspace:",
+    ""
+  );
+
+  const byFile = new Map<string, DiffReviewComment[]>();
+  for (const c of comments) {
+    const list = byFile.get(c.file) ?? [];
+    list.push(c);
+    byFile.set(c.file, list);
+  }
+
+  for (const [file, items] of byFile.entries()) {
+    lines.push(`### \`${file}\``);
+    const sorted = [...items].sort((a, b) => a.line - b.line);
+    for (const item of sorted) {
+      const sideLabel = item.side === "old" ? "removed/old" : "new";
+      lines.push(`- **Line ${item.line}** (${sideLabel}):`);
+      const trimmedCode = item.codeLine.trimEnd();
+      if (trimmedCode.length > 0) {
+        const fence = trimmedCode.includes("```") ? "````" : "```";
+        lines.push(`  ${fence}`);
+        lines.push(`  ${trimmedCode}`);
+        lines.push(`  ${fence}`);
+      }
+      for (const noteLine of item.note.trim().split("\n")) {
+        lines.push(`  ${noteLine}`);
+      }
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trim();
 }
 
 function isSafeHttpUrl(url: string | null): url is string {
@@ -40,41 +111,59 @@ function isSafeHttpUrl(url: string | null): url is string {
   return lower.startsWith("https://") || lower.startsWith("http://");
 }
 
-function parseUnifiedDiff(raw: string): DiffLine[] {
+function parseUnifiedDiff(raw: string, fallbackFile?: string | null): DiffLine[] {
   const lines = raw.split("\n");
   const out: DiffLine[] = [];
   let oldNum = 0;
   let newNum = 0;
+  let currentFile: string | undefined = fallbackFile ?? undefined;
 
   for (const line of lines) {
-    if (
-      line.startsWith("diff --git") ||
+    if (line.startsWith("diff --git ")) {
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (m) {
+        currentFile = m[2];
+      }
+      out.push({ kind: "meta", text: line, file: currentFile });
+    } else if (line.startsWith("--- ")) {
+      const pathPart = line.slice(4).trim();
+      if (pathPart.startsWith("a/")) {
+        currentFile = pathPart.slice(2);
+      }
+      out.push({ kind: "meta", text: line, file: currentFile });
+    } else if (line.startsWith("+++ ")) {
+      const pathPart = line.slice(4).trim();
+      if (pathPart.startsWith("b/")) {
+        currentFile = pathPart.slice(2);
+      } else if (pathPart !== "/dev/null" && pathPart.length > 0) {
+        currentFile = pathPart;
+      }
+      out.push({ kind: "meta", text: line, file: currentFile });
+    } else if (
       line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
       line.startsWith("new file") ||
       line.startsWith("deleted file")
     ) {
-      out.push({ kind: "meta", text: line });
+      out.push({ kind: "meta", text: line, file: currentFile });
     } else if (line.startsWith("@@")) {
       const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (m) {
         oldNum = parseInt(m[1], 10);
         newNum = parseInt(m[2], 10);
       }
-      out.push({ kind: "hunk", text: line });
+      out.push({ kind: "hunk", text: line, file: currentFile });
     } else if (line.startsWith("+")) {
-      out.push({ kind: "add", text: line.slice(1), newNum });
+      out.push({ kind: "add", text: line.slice(1), newNum, file: currentFile });
       newNum += 1;
     } else if (line.startsWith("-")) {
-      out.push({ kind: "del", text: line.slice(1), oldNum });
+      out.push({ kind: "del", text: line.slice(1), oldNum, file: currentFile });
       oldNum += 1;
     } else if (line.startsWith(" ")) {
-      out.push({ kind: "ctx", text: line.slice(1), oldNum, newNum });
+      out.push({ kind: "ctx", text: line.slice(1), oldNum, newNum, file: currentFile });
       oldNum += 1;
       newNum += 1;
     } else if (line.length > 0) {
-      out.push({ kind: "meta", text: line });
+      out.push({ kind: "meta", text: line, file: currentFile });
     }
   }
   return out;
@@ -120,7 +209,14 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
   return rows;
 }
 
-export function GitDiffPane({ jobId, jobTitle }: Props) {
+export function GitDiffPane({
+  jobId,
+  jobTitle,
+  canSendReview = false,
+  reviewSendMode = null,
+  onSendReview,
+  refreshNonce = 0,
+}: Props) {
   const [status, setStatus] = useState<GitStatusResponse | null>(null);
   const [branches, setBranches] = useState<string[]>([]);
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
@@ -153,6 +249,21 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
   const [prForgeOverride, setPrForgeOverride] = useState<ForgeKind | "">("");
   const selectedFileRef = useRef<string | null>(null);
   selectedFileRef.current = selectedFile;
+
+  // Phase 14A: Inline Diff Review Comments -> Structured Agent Steering
+  const [comments, setComments] = useState<DiffReviewComment[]>([]);
+  const [draftTarget, setDraftTarget] = useState<CommentDraftTarget | null>(null);
+  const [draftNote, setDraftNote] = useState("");
+  const [reviewSummary, setReviewSummary] = useState("");
+  const [sendingReview, setSendingReview] = useState(false);
+  const [copiedReview, setCopiedReview] = useState(false);
+
+  useEffect(() => {
+    setComments([]);
+    setDraftTarget(null);
+    setDraftNote("");
+    setReviewSummary("");
+  }, [jobId]);
 
   const loadGit = useCallback(
     async (fileOverride?: string | null) => {
@@ -193,6 +304,12 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
   useEffect(() => {
     void loadGit(null);
   }, [loadGit]);
+
+  useEffect(() => {
+    if (refreshNonce > 0) {
+      void loadGit();
+    }
+  }, [refreshNonce, loadGit]);
 
   const selectFile = (filePath: string | null) => {
     setSelectedFile(filePath);
@@ -293,11 +410,131 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
     }
   };
 
-  const parsedLines = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
+  const parsedLines = useMemo(
+    () => parseUnifiedDiff(diffText, selectedFile),
+    [diffText, selectedFile]
+  );
   const splitRows = useMemo(
     () => (layout === "split" ? buildSplitRows(parsedLines) : []),
     [layout, parsedLines]
   );
+
+  const commentsBySlot = useMemo(() => {
+    const map = new Map<string, DiffReviewComment[]>();
+    for (const c of comments) {
+      const k = commentSlotKey(c.file, c.side, c.line);
+      const list = map.get(k) ?? [];
+      list.push(c);
+      map.set(k, list);
+    }
+    return map;
+  }, [comments]);
+
+  const commentCountByFile = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of comments) {
+      map.set(c.file, (map.get(c.file) ?? 0) + 1);
+    }
+    return map;
+  }, [comments]);
+
+  const reviewFileCount = commentCountByFile.size;
+
+  const openCommentComposer = (
+    file: string | undefined,
+    line: number | undefined,
+    side: "new" | "old",
+    codeLine: string
+  ) => {
+    if (!file || line === undefined) return;
+    setDraftTarget({ file, line, side, codeLine });
+    setDraftNote("");
+  };
+
+  const startEditComment = (comment: DiffReviewComment) => {
+    setDraftTarget({
+      file: comment.file,
+      line: comment.line,
+      side: comment.side,
+      codeLine: comment.codeLine,
+      editId: comment.id,
+    });
+    setDraftNote(comment.note);
+  };
+
+  const saveDraftComment = () => {
+    if (!draftTarget) return;
+    const clean = draftNote.trim();
+    if (!clean) return;
+    if (draftTarget.editId) {
+      setComments((prev) =>
+        prev.map((c) => (c.id === draftTarget.editId ? { ...c, note: clean } : c))
+      );
+    } else {
+      const id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setComments((prev) => [
+        ...prev,
+        {
+          id,
+          file: draftTarget.file,
+          line: draftTarget.line,
+          side: draftTarget.side,
+          codeLine: draftTarget.codeLine,
+          note: clean,
+        },
+      ]);
+    }
+    setDraftTarget(null);
+    setDraftNote("");
+  };
+
+  const deleteComment = (id: string) => {
+    setComments((prev) => prev.filter((c) => c.id !== id));
+    if (draftTarget?.editId === id) {
+      setDraftTarget(null);
+      setDraftNote("");
+    }
+  };
+
+  const handleCopyReviewMarkdown = async () => {
+    if (comments.length === 0) return;
+    const md = formatReviewMarkdown(comments, reviewSummary);
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopiedReview(true);
+      window.setTimeout(() => setCopiedReview(false), 1800);
+    } catch {
+      setError("Clipboard access unavailable");
+    }
+  };
+
+  const handleSendReviewToAgent = async () => {
+    if (!onSendReview || !canSendReview || comments.length === 0) return;
+    const count = comments.length;
+    const md = formatReviewMarkdown(comments, reviewSummary);
+    setSendingReview(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await onSendReview(md);
+      setComments([]);
+      setDraftTarget(null);
+      setDraftNote("");
+      setReviewSummary("");
+      setNotice(
+        reviewSendMode === "steer"
+          ? `Injected ${count} diff review comment${count === 1 ? "" : "s"} into running agent`
+          : `Resumed agent with ${count} diff review comment${count === 1 ? "" : "s"}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send review to agent");
+    } finally {
+      setSendingReview(false);
+    }
+  };
 
   if (status && !status.is_git_repo) {
     return (
@@ -690,6 +927,14 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
                         />
                       )}
                       <span className="truncate font-mono text-[11.5px]">{f.path}</span>
+                      {(commentCountByFile.get(f.path) ?? 0) > 0 && (
+                        <span
+                          className="shrink-0 rounded-full bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-cyan-300"
+                          title="Queued inline review comments"
+                        >
+                          {commentCountByFile.get(f.path)}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
@@ -788,10 +1033,17 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
 
       {/* Diff Viewer */}
       <div className="flex min-w-0 min-h-0 flex-1 flex-col">
-        <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5">
-          <span className="truncate font-mono text-xs text-zinc-300">
-            {selectedFile ? `Diff: ${selectedFile}` : "Diff: All changes"}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate font-mono text-xs text-zinc-300">
+              {selectedFile ? `Diff: ${selectedFile}` : "Diff: All changes"}
+            </span>
+            {diffText.trim().length > 0 && (
+              <span className="hidden text-[10.5px] text-zinc-500 xl:inline">
+                Click any line number to add an inline review comment
+              </span>
+            )}
+          </div>
 
           <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
             <button
@@ -816,6 +1068,86 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
             </button>
           </div>
         </div>
+
+        {/* Phase 14A: Queued Diff Review Comments Bar */}
+        {comments.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-500/35 bg-cyan-950/25 px-3 py-2 font-sans text-xs">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
+                <MessageSquarePlus className="h-3 w-3" />
+                {comments.length} comment{comments.length === 1 ? "" : "s"} · {reviewFileCount} file
+                {reviewFileCount === 1 ? "" : "s"}
+              </span>
+              <input
+                type="text"
+                value={reviewSummary}
+                onChange={(e) => setReviewSummary(e.target.value)}
+                placeholder="Optional overall review summary…"
+                className="min-w-[160px] max-w-sm flex-1 rounded-md border border-cyan-500/30 bg-zinc-950/85 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-cyan-400 focus:outline-none"
+              />
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyReviewMarkdown()}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900/90 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                title="Copy review comments as Markdown"
+              >
+                {copiedReview ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    Copy MD
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setComments([]);
+                  setDraftTarget(null);
+                  setDraftNote("");
+                  setReviewSummary("");
+                }}
+                disabled={sendingReview}
+                className="rounded-md border border-zinc-700 bg-zinc-900/80 px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+              >
+                Clear
+              </button>
+              {onSendReview && canSendReview ? (
+                <button
+                  type="button"
+                  disabled={sendingReview}
+                  onClick={() => void handleSendReviewToAgent()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-cyan-500 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50"
+                  title={
+                    reviewSendMode === "steer"
+                      ? "Inject structured Markdown review directly into the running agent"
+                      : "Resume this Native agent job from its checkpoint with your review feedback"
+                  }
+                >
+                  <Send className="h-3 w-3" />
+                  {sendingReview
+                    ? "Sending…"
+                    : reviewSendMode === "steer"
+                      ? `Steer Agent (${comments.length})`
+                      : `Resume With Review (${comments.length})`}
+                </button>
+              ) : (
+                <span
+                  className="text-[10.5px] text-zinc-400"
+                  title="Direct steering requires an active Native/ACP job or a checkpointed Native job"
+                >
+                  Copy MD to share
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {(notice || prUrl) && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-900/60 bg-emerald-950/40 px-3 py-1.5 font-mono text-xs text-emerald-200">
@@ -848,81 +1180,371 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
             </div>
           ) : layout === "unified" ? (
             <div className="min-w-max">
-              {parsedLines.map((line, idx) => (
-                <div
-                  key={idx}
-                  className={`flex px-2 ${
-                    line.kind === "add"
-                      ? "bg-emerald-950/45 text-emerald-200"
-                      : line.kind === "del"
-                        ? "bg-rose-950/45 text-rose-200"
-                        : line.kind === "hunk"
-                          ? "bg-sky-950/50 text-sky-300 py-0.5"
-                          : line.kind === "meta"
-                            ? "bg-zinc-900/80 text-zinc-400 font-semibold py-0.5"
-                            : "text-zinc-300"
-                  }`}
-                >
-                  <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-zinc-600">
-                    {line.oldNum ?? ""}
-                  </span>
-                  <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-zinc-600">
-                    {line.newNum ?? ""}
-                  </span>
-                  <span className="w-4 shrink-0 select-none text-center opacity-70">
-                    {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
-                  </span>
-                  <pre className="whitespace-pre">{line.text}</pre>
-                </div>
-              ))}
+              {parsedLines.map((line, idx) => {
+                const isCommentable =
+                  (line.kind === "add" || line.kind === "del" || line.kind === "ctx") &&
+                  Boolean(line.file) &&
+                  (line.kind === "del" ? line.oldNum !== undefined : line.newNum !== undefined);
+                const side: "new" | "old" = line.kind === "del" ? "old" : "new";
+                const lineNum = side === "old" ? line.oldNum : line.newNum;
+                const slotComments =
+                  isCommentable && line.file && lineNum !== undefined
+                    ? commentsBySlot.get(commentSlotKey(line.file, side, lineNum)) ?? []
+                    : [];
+                const isDraftOpen =
+                  isCommentable &&
+                  draftTarget !== null &&
+                  draftTarget.file === line.file &&
+                  draftTarget.side === side &&
+                  draftTarget.line === lineNum;
+
+                return (
+                  <div key={idx}>
+                    <div
+                      className={`group flex px-2 ${
+                        line.kind === "add"
+                          ? "bg-emerald-950/45 text-emerald-200"
+                          : line.kind === "del"
+                            ? "bg-rose-950/45 text-rose-200"
+                            : line.kind === "hunk"
+                              ? "bg-sky-950/50 text-sky-300 py-0.5"
+                              : line.kind === "meta"
+                                ? "bg-zinc-900/80 text-zinc-400 font-semibold py-0.5"
+                                : "text-zinc-300"
+                      }`}
+                    >
+                      <span className="flex w-6 shrink-0 items-center justify-center select-none">
+                        {isCommentable && (
+                          <button
+                            type="button"
+                            onClick={() => openCommentComposer(line.file, lineNum, side, line.text)}
+                            className={`rounded p-0.5 transition ${
+                              slotComments.length > 0
+                                ? "bg-cyan-500/20 text-cyan-300 opacity-100"
+                                : "text-zinc-500 opacity-0 hover:bg-cyan-500/20 hover:text-cyan-300 group-hover:opacity-100"
+                            }`}
+                            title={`Add inline review comment on ${line.file}:${lineNum}`}
+                          >
+                            <MessageSquarePlus className="h-3 w-3" />
+                          </button>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!isCommentable}
+                        onClick={() => openCommentComposer(line.file, lineNum, side, line.text)}
+                        className={`w-10 shrink-0 select-none pr-2 text-right text-[11px] ${
+                          isCommentable
+                            ? "cursor-pointer text-zinc-600 hover:text-cyan-300"
+                            : "cursor-default text-zinc-600"
+                        }`}
+                      >
+                        {line.oldNum ?? ""}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isCommentable}
+                        onClick={() => openCommentComposer(line.file, lineNum, side, line.text)}
+                        className={`w-10 shrink-0 select-none pr-2 text-right text-[11px] ${
+                          isCommentable
+                            ? "cursor-pointer text-zinc-600 hover:text-cyan-300"
+                            : "cursor-default text-zinc-600"
+                        }`}
+                      >
+                        {line.newNum ?? ""}
+                      </button>
+                      <span className="w-4 shrink-0 select-none text-center opacity-70">
+                        {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
+                      </span>
+                      <pre className="whitespace-pre">{line.text}</pre>
+                    </div>
+
+                    {slotComments.map((c) => (
+                      <InlineReviewCommentCard
+                        key={c.id}
+                        comment={c}
+                        onEdit={() => startEditComment(c)}
+                        onDelete={() => deleteComment(c.id)}
+                      />
+                    ))}
+
+                    {isDraftOpen && draftTarget && (
+                      <InlineReviewComposer
+                        target={draftTarget}
+                        note={draftNote}
+                        onChange={setDraftNote}
+                        onSave={saveDraftComment}
+                        onCancel={() => {
+                          setDraftTarget(null);
+                          setDraftNote("");
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="min-w-[700px]">
-              {splitRows.map((row, idx) =>
-                row.kind !== "pair" ? (
-                  <div
-                    key={idx}
-                    className={`px-3 py-0.5 ${
-                      row.kind === "hunk"
-                        ? "bg-sky-950/50 text-sky-300"
-                        : "bg-zinc-900/80 text-zinc-400 font-semibold"
-                    }`}
-                  >
-                    {row.header}
-                  </div>
-                ) : (
-                  <div key={idx} className="grid grid-cols-2 border-b border-zinc-900/40">
+              {splitRows.map((row, idx) => {
+                if (row.kind !== "pair") {
+                  return (
                     <div
-                      className={`flex border-r border-zinc-800/70 px-2 ${
-                        row.left?.kind === "del" ? "bg-rose-950/45 text-rose-200" : "text-zinc-300"
+                      key={idx}
+                      className={`px-3 py-0.5 ${
+                        row.kind === "hunk"
+                          ? "bg-sky-950/50 text-sky-300"
+                          : "bg-zinc-900/80 text-zinc-400 font-semibold"
                       }`}
                     >
-                      <span className="w-9 shrink-0 select-none pr-2 text-right text-[11px] text-zinc-600">
-                        {row.left?.oldNum ?? ""}
-                      </span>
-                      <pre className="min-w-0 flex-1 overflow-x-hidden whitespace-pre-wrap break-all">
-                        {row.left?.text ?? ""}
-                      </pre>
+                      {row.header}
                     </div>
-                    <div
-                      className={`flex px-2 ${
-                        row.right?.kind === "add"
-                          ? "bg-emerald-950/45 text-emerald-200"
-                          : "text-zinc-300"
-                      }`}
-                    >
-                      <span className="w-9 shrink-0 select-none pr-2 text-right text-[11px] text-zinc-600">
-                        {row.right?.newNum ?? ""}
-                      </span>
-                      <pre className="min-w-0 flex-1 overflow-x-hidden whitespace-pre-wrap break-all">
-                        {row.right?.text ?? ""}
-                      </pre>
+                  );
+                }
+
+                const leftCanComment = Boolean(row.left?.file && row.left.oldNum !== undefined);
+                const rightCanComment = Boolean(row.right?.file && row.right.newNum !== undefined);
+                const leftComments =
+                  leftCanComment && row.left?.file && row.left.oldNum !== undefined
+                    ? commentsBySlot.get(commentSlotKey(row.left.file, "old", row.left.oldNum)) ?? []
+                    : [];
+                const rightComments =
+                  rightCanComment && row.right?.file && row.right.newNum !== undefined
+                    ? commentsBySlot.get(commentSlotKey(row.right.file, "new", row.right.newNum)) ?? []
+                    : [];
+                const rowComments = [...leftComments, ...rightComments];
+                const isDraftOnLeft =
+                  leftCanComment &&
+                  draftTarget !== null &&
+                  draftTarget.side === "old" &&
+                  draftTarget.file === row.left?.file &&
+                  draftTarget.line === row.left?.oldNum;
+                const isDraftOnRight =
+                  rightCanComment &&
+                  draftTarget !== null &&
+                  draftTarget.side === "new" &&
+                  draftTarget.file === row.right?.file &&
+                  draftTarget.line === row.right?.newNum;
+
+                return (
+                  <div key={idx}>
+                    <div className="grid grid-cols-2 border-b border-zinc-900/40">
+                      <div
+                        className={`group flex border-r border-zinc-800/70 px-2 ${
+                          row.left?.kind === "del" ? "bg-rose-950/45 text-rose-200" : "text-zinc-300"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={!leftCanComment}
+                          onClick={() =>
+                            openCommentComposer(
+                              row.left?.file,
+                              row.left?.oldNum,
+                              "old",
+                              row.left?.text ?? ""
+                            )
+                          }
+                          className={`w-10 shrink-0 select-none pr-2 text-right text-[11px] ${
+                            leftCanComment
+                              ? "cursor-pointer text-zinc-600 hover:text-cyan-300"
+                              : "cursor-default text-zinc-600"
+                          }`}
+                          title={
+                            leftCanComment
+                              ? `Comment on old line ${row.left?.oldNum}`
+                              : undefined
+                          }
+                        >
+                          {row.left?.oldNum ?? ""}
+                        </button>
+                        <pre className="min-w-0 flex-1 overflow-x-hidden whitespace-pre-wrap break-all">
+                          {row.left?.text ?? ""}
+                        </pre>
+                      </div>
+                      <div
+                        className={`group flex px-2 ${
+                          row.right?.kind === "add"
+                            ? "bg-emerald-950/45 text-emerald-200"
+                            : "text-zinc-300"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={!rightCanComment}
+                          onClick={() =>
+                            openCommentComposer(
+                              row.right?.file,
+                              row.right?.newNum,
+                              "new",
+                              row.right?.text ?? ""
+                            )
+                          }
+                          className={`w-10 shrink-0 select-none pr-2 text-right text-[11px] ${
+                            rightCanComment
+                              ? "cursor-pointer text-zinc-600 hover:text-cyan-300"
+                              : "cursor-default text-zinc-600"
+                          }`}
+                          title={
+                            rightCanComment
+                              ? `Comment on new line ${row.right?.newNum}`
+                              : undefined
+                          }
+                        >
+                          {row.right?.newNum ?? ""}
+                        </button>
+                        <pre className="min-w-0 flex-1 overflow-x-hidden whitespace-pre-wrap break-all">
+                          {row.right?.text ?? ""}
+                        </pre>
+                      </div>
                     </div>
+
+                    {rowComments.map((c) => (
+                      <InlineReviewCommentCard
+                        key={c.id}
+                        comment={c}
+                        onEdit={() => startEditComment(c)}
+                        onDelete={() => deleteComment(c.id)}
+                      />
+                    ))}
+
+                    {(isDraftOnLeft || isDraftOnRight) && draftTarget && (
+                      <InlineReviewComposer
+                        target={draftTarget}
+                        note={draftNote}
+                        onChange={setDraftNote}
+                        onSave={saveDraftComment}
+                        onCancel={() => {
+                          setDraftTarget(null);
+                          setDraftNote("");
+                        }}
+                      />
+                    )}
                   </div>
-                )
-              )}
+                );
+              })}
             </div>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+function InlineReviewCommentCard({
+  comment,
+  onEdit,
+  onDelete,
+}: {
+  comment: DiffReviewComment;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="my-1 mx-3 rounded-lg border border-cyan-500/35 bg-cyan-950/25 px-3 py-2 font-sans text-xs text-zinc-100">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[11px] text-cyan-300">
+          <MessageSquarePlus className="h-3 w-3" />
+          <span className="font-mono font-medium">
+            {comment.file}:{comment.line}
+          </span>
+          <span className="rounded bg-cyan-500/15 px-1.5 py-0.2 text-[9.5px] uppercase tracking-wide text-cyan-200">
+            {comment.side}
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onEdit}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            title="Edit comment"
+          >
+            <Pencil className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={onDelete}
+            className="rounded p-1 text-zinc-400 hover:bg-rose-950/60 hover:text-rose-300"
+            title="Remove comment"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+      <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
+        {comment.note}
+      </p>
+    </div>
+  );
+}
+
+function InlineReviewComposer({
+  target,
+  note,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  target: CommentDraftTarget;
+  note: string;
+  onChange: (next: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="my-1.5 mx-3 rounded-lg border border-cyan-500/50 bg-zinc-900/95 p-2.5 font-sans shadow-lg">
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-cyan-300">
+        <span className="font-mono">
+          {target.editId ? "Edit comment" : "New comment"} · {target.file}:{target.line} (
+          {target.side})
+        </span>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          title="Cancel (Esc)"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <textarea
+        autoFocus
+        rows={2}
+        value={note}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            onSave();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+        placeholder="Describe the change or fix you want the agent to make here… (Cmd/Ctrl+Enter to add)"
+        className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-cyan-500/70 focus:outline-none"
+      />
+      <div className="mt-2 flex items-center justify-between gap-2">
+        <span className="text-[10.5px] text-zinc-500">
+          Queued comments are bundled into a structured Markdown review prompt
+        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-md border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!note.trim()}
+            onClick={onSave}
+            className="rounded-md bg-cyan-500 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-40"
+          >
+            {target.editId ? "Update Comment" : "Add Comment"}
+          </button>
         </div>
       </div>
     </div>

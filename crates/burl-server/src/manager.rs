@@ -8,6 +8,7 @@ use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
 use crate::repos;
 use crate::settings::{ResolvedRuntimePlugin, SettingsService};
+use crate::workspace;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
 use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::ServerToWorker;
@@ -16,12 +17,14 @@ use burl_core::{
     AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, CreateJobRequest,
     DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus, LaunchSpec, NewCommandRun,
     NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine, RecoveredJobState,
-    RemoteTerminal, Result, ResumeJobRequest, RunSpec, RunningProcess, RuntimePluginProtocol,
-    SteerJobRequest, WorkspaceHandle,
+    RemoteTerminal, Result, ResumeJobRequest, RewindJobRequest, RunSpec, RunningProcess,
+    RuntimePluginProtocol, SteerJobRequest, TurnCheckpointInfo, WorkspaceHandle,
 };
 use burl_runner_k8s::workspace_subpath_for_job;
 use burl_runner_local::LocalWorktreeRunner;
-use burl_store::{ControlCommand, DashboardNotifyKind, JobStore, StoreNotification};
+use burl_store::{
+    ControlCommand, DashboardNotifyKind, JobStore, NewTurnCheckpoint, StoreNotification,
+};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1121,6 +1124,138 @@ impl JobManager {
         Ok(updated)
     }
 
+    pub async fn list_turn_checkpoints(&self, job_id: Uuid) -> Result<Vec<TurnCheckpointInfo>> {
+        let _ = self
+            .store
+            .get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))?;
+        self.store.list_turn_checkpoints(job_id).await
+    }
+
+    pub async fn rewind_job(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        req: RewindJobRequest,
+        actor: &ActorContext,
+    ) -> Result<Job> {
+        let existing = self
+            .store
+            .get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))?;
+
+        if existing.status.is_active() {
+            return Err(BurlError::InvalidState(
+                "cannot rewind an active job; cancel or wait for it to finish first".to_string(),
+            ));
+        }
+
+        if existing.agent != AgentKind::Native {
+            return Err(BurlError::InvalidRequest(
+                "turn checkpoint rewind is currently supported for native Rust agent jobs"
+                    .to_string(),
+            ));
+        }
+
+        let (cp_info, cp_json) = self
+            .store
+            .get_turn_checkpoint(job_id, req.turn)
+            .await?
+            .ok_or_else(|| {
+                BurlError::InvalidState(format!(
+                    "no saved checkpoint found for turn {}",
+                    req.turn
+                ))
+            })?;
+
+        let workspace_note = if req.restore_workspace {
+            if let Some(tree_sha) = cp_info.git_tree_sha.as_deref() {
+                match self.resolve_job_workspace_target(job_id).await? {
+                    WorkspaceTarget::Local(ws_dir) => workspace::restore_git_snapshot_local(
+                        &ws_dir,
+                        cp_info.git_head_sha.as_deref(),
+                        tree_sha,
+                    )
+                    .await?,
+                    WorkspaceTarget::RemoteExec(remote_job_id) => {
+                        workspace::restore_git_snapshot_remote(
+                            self.runner.as_ref(),
+                            remote_job_id,
+                            cp_info.git_head_sha.as_deref(),
+                            tree_sha,
+                        )
+                        .await?
+                    }
+                }
+            } else {
+                "No git snapshot was captured for this turn; restored conversation state only"
+                    .to_string()
+            }
+        } else {
+            "Kept current workspace files unchanged".to_string()
+        };
+
+        self.store.save_checkpoint(job_id, &cp_json).await?;
+        let pruned = self
+            .store
+            .truncate_turn_checkpoints_after(job_id, req.turn)
+            .await?;
+
+        let updated = self
+            .store
+            .update_job_telemetry(
+                job_id,
+                cp_info.turn,
+                cp_info.input_tokens,
+                cp_info.output_tokens,
+                cp_info.estimated_cost_usd,
+            )
+            .await?;
+
+        let actor_label = actor.display_name.as_str();
+        let next_prompt = req
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let pruned_suffix = if pruned > 0 {
+            format!(" (discarded {pruned} later turn snapshot(s))")
+        } else {
+            String::new()
+        };
+        let resume_suffix = if next_prompt.is_some() {
+            " — resuming with new instruction"
+        } else {
+            ""
+        };
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "{actor_label} rewound job to Turn {}. {workspace_note}{pruned_suffix}{resume_suffix}",
+                        req.turn
+                    ),
+                },
+            )
+            .await;
+
+        let _ = self.dashboard_tx.send(DashboardEvent::JobUpdated {
+            job: updated.clone(),
+        });
+
+        if let Some(prompt) = next_prompt {
+            self.resume_job(job_id, ResumeJobRequest { prompt: Some(prompt) })
+                .await
+        } else {
+            Ok(updated)
+        }
+    }
+
     pub async fn pause_job(&self, job_id: Uuid) -> Result<Job> {
         let job = self
             .store
@@ -2143,6 +2278,54 @@ impl JobManager {
                             if let Err(e) = self.store.save_checkpoint(job_id, &safe_cp).await {
                                 warn!(job_id = %job_id, error = %e, "failed to save turn checkpoint");
                             }
+                            if let Some(meta) = parse_turn_checkpoint_metadata(&safe_cp) {
+                                if meta.turn > 0 {
+                                    let snapshot = match self.resolve_job_workspace_target(job_id).await {
+                                        Ok(WorkspaceTarget::Local(ws_dir)) => {
+                                            workspace::capture_git_snapshot_local(
+                                                &ws_dir,
+                                                job_id,
+                                                meta.turn,
+                                            )
+                                            .await
+                                        }
+                                        Ok(WorkspaceTarget::RemoteExec(remote_job_id)) => {
+                                            workspace::capture_git_snapshot_remote(
+                                                self.runner.as_ref(),
+                                                remote_job_id,
+                                                meta.turn,
+                                            )
+                                            .await
+                                        }
+                                        Err(_) => None,
+                                    };
+                                    let cp_record = NewTurnCheckpoint {
+                                        job_id,
+                                        turn: meta.turn,
+                                        checkpoint_json: &safe_cp,
+                                        git_head_sha: snapshot
+                                            .as_ref()
+                                            .and_then(|s| s.head_sha.as_deref()),
+                                        git_tree_sha: snapshot
+                                            .as_ref()
+                                            .map(|s| s.tree_sha.as_str()),
+                                        input_tokens: meta.input_tokens,
+                                        output_tokens: meta.output_tokens,
+                                        estimated_cost_usd: meta.estimated_cost_usd,
+                                        summary: meta.summary.as_deref(),
+                                    };
+                                    if let Err(e) =
+                                        self.store.save_turn_checkpoint(&cp_record).await
+                                    {
+                                        warn!(
+                                            job_id = %job_id,
+                                            turn = meta.turn,
+                                            error = %e,
+                                            "failed to persist turn snapshot checkpoint"
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Some(NativeRuntimeUpdate::AuditCommand(cap)) => {
                             let event_seq = tool_seq_by_call_id.get(&cap.tool_call_id).copied();
@@ -3098,6 +3281,68 @@ impl DeltaCoalescer {
     }
 }
 
+struct ParsedTurnCheckpointMeta {
+    turn: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+    summary: Option<String>,
+}
+
+fn parse_turn_checkpoint_metadata(cp_json: &str) -> Option<ParsedTurnCheckpointMeta> {
+    let val = serde_json::from_str::<serde_json::Value>(cp_json).ok()?;
+    let turn = val.get("turn").and_then(|v| v.as_u64())? as u32;
+    let input_tokens = val
+        .get("total_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = val
+        .get("total_output_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let estimated_cost_usd = val.get("estimated_cost_usd").and_then(|v| v.as_f64());
+
+    let summary = val
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|msgs| {
+            msgs.iter().rev().find_map(|m| {
+                if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                    return None;
+                }
+                if let Some(text) = m.get("text").and_then(|t| t.as_str()) {
+                    if let Some(first_line) = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                    {
+                        let clipped: String = first_line.chars().take(160).collect();
+                        return Some(clipped);
+                    }
+                }
+                if let Some(tools) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                    let names: Vec<&str> = tools
+                        .iter()
+                        .filter_map(|tc| tc.get("name").and_then(|n| n.as_str()))
+                        .take(4)
+                        .collect();
+                    if !names.is_empty() {
+                        return Some(format!("Tools: {}", names.join(", ")));
+                    }
+                }
+                None
+            })
+        });
+
+    Some(ParsedTurnCheckpointMeta {
+        turn,
+        input_tokens,
+        output_tokens,
+        estimated_cost_usd,
+        summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3132,5 +3377,46 @@ mod tests {
                 if message_id.as_deref() == Some("step-2") && delta == "Next"
         ));
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn parses_turn_checkpoint_metadata_with_text_and_tool_fallback() {
+        let with_text = serde_json::json!({
+            "turn": 3,
+            "total_input_tokens": 1200,
+            "total_output_tokens": 450,
+            "estimated_cost_usd": 0.0125,
+            "messages": [
+                { "role": "user", "text": "Fix the tests" },
+                { "role": "assistant", "text": "\nRefactored auth middleware\nMore details..." }
+            ]
+        })
+        .to_string();
+        let meta = parse_turn_checkpoint_metadata(&with_text).expect("meta");
+        assert_eq!(meta.turn, 3);
+        assert_eq!(meta.input_tokens, 1200);
+        assert_eq!(meta.output_tokens, 450);
+        assert_eq!(meta.estimated_cost_usd, Some(0.0125));
+        assert_eq!(meta.summary.as_deref(), Some("Refactored auth middleware"));
+
+        let with_tools = serde_json::json!({
+            "turn": 4,
+            "total_input_tokens": 2000,
+            "total_output_tokens": 600,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "text": null,
+                    "tool_calls": [
+                        { "id": "1", "name": "read_file", "input": {} },
+                        { "id": "2", "name": "edit_file", "input": {} }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let meta2 = parse_turn_checkpoint_metadata(&with_tools).expect("meta2");
+        assert_eq!(meta2.turn, 4);
+        assert_eq!(meta2.summary.as_deref(), Some("Tools: read_file, edit_file"));
     }
 }

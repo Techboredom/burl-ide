@@ -36,7 +36,8 @@ use axum::{Json, Router};
 use burl_core::{
     constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
     AuthMethod, BurlError, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
-    NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, Role, SessionRecord,
+    NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, RewindJobRequest, Role,
+    SessionRecord,
     starter_pipeline_templates, starter_runtime_plugins, PipelineTriggerKind, SteerJobRequest,
     User, UserJobTemplate,
 };
@@ -136,6 +137,8 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/resume", post(resume_job))
+        .route("/jobs/{id}/checkpoints", get(list_job_checkpoints))
+        .route("/jobs/{id}/rewind", post(rewind_job))
         .route("/jobs/{id}/pause", post(pause_job))
         .route("/jobs/{id}/unpause", post(unpause_job))
         .route("/jobs/{id}/steer", post(steer_job))
@@ -1916,6 +1919,52 @@ async fn resume_job(
         .map(|Json(r)| r)
         .unwrap_or(ResumeJobRequest { prompt: None });
     let job = state.manager.resume_job(id, body).await?;
+    Ok(Json(serde_json::json!({ "job": job })))
+}
+
+async fn list_job_checkpoints(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    let checkpoints = state.manager.list_turn_checkpoints(id).await?;
+    Ok(Json(serde_json::json!({ "checkpoints": checkpoints })))
+}
+
+async fn rewind_job(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RewindJobRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_write(&state, &actor, id).await?;
+    let turn = req.turn;
+    let restore_workspace = req.restore_workspace;
+    let has_prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let job = state.manager.rewind_job(id, req, &actor).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "job.rewound",
+        Some("job"),
+        Some(&id.to_string()),
+        format!("Rewound '{}' to Turn {turn}", job.title),
+        serde_json::json!({
+            "turn": turn,
+            "restore_workspace": restore_workspace,
+            "resumed_with_prompt": has_prompt,
+        }),
+        ip,
+    )
+    .await;
     Ok(Json(serde_json::json!({ "job": job })))
 }
 

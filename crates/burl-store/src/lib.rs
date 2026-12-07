@@ -12,7 +12,7 @@ use burl_core::{
     ControlPlaneAuditEvent, EventPayload, Job, JobAuditSummary, JobCommandRun, JobEvent,
     JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
     NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
-    PipelineStepRun, Result, Role, SessionRecord, User, UserJobTemplate,
+    PipelineStepRun, Result, Role, SessionRecord, User, TurnCheckpointInfo, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -111,6 +111,19 @@ pub(crate) fn build_metrics_snapshot(
 
 /// Unified persistence facade supporting embedded SQLite WAL (single-binary default)
 /// and PostgreSQL (stateless / HA Kubernetes control plane).
+#[derive(Debug, Clone)]
+pub struct NewTurnCheckpoint<'a> {
+    pub job_id: Uuid,
+    pub turn: u32,
+    pub checkpoint_json: &'a str,
+    pub git_head_sha: Option<&'a str>,
+    pub git_tree_sha: Option<&'a str>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub summary: Option<&'a str>,
+}
+
 #[derive(Clone)]
 pub enum JobStore {
     Sqlite(SqliteStore),
@@ -284,6 +297,38 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => s.get_checkpoint(job_id).await,
             Self::Postgres(p) => p.get_checkpoint(job_id).await,
+        }
+    }
+
+    pub async fn save_turn_checkpoint(&self, cp: &NewTurnCheckpoint<'_>) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => s.save_turn_checkpoint(cp).await,
+            Self::Postgres(p) => p.save_turn_checkpoint(cp).await,
+        }
+    }
+
+    pub async fn list_turn_checkpoints(&self, job_id: Uuid) -> Result<Vec<TurnCheckpointInfo>> {
+        match self {
+            Self::Sqlite(s) => s.list_turn_checkpoints(job_id).await,
+            Self::Postgres(p) => p.list_turn_checkpoints(job_id).await,
+        }
+    }
+
+    pub async fn get_turn_checkpoint(
+        &self,
+        job_id: Uuid,
+        turn: u32,
+    ) -> Result<Option<(TurnCheckpointInfo, String)>> {
+        match self {
+            Self::Sqlite(s) => s.get_turn_checkpoint(job_id, turn).await,
+            Self::Postgres(p) => p.get_turn_checkpoint(job_id, turn).await,
+        }
+    }
+
+    pub async fn truncate_turn_checkpoints_after(&self, job_id: Uuid, turn: u32) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.truncate_turn_checkpoints_after(job_id, turn).await,
+            Self::Postgres(p) => p.truncate_turn_checkpoints_after(job_id, turn).await,
         }
     }
 
@@ -1161,6 +1206,101 @@ impl SqliteStore {
         Ok(row.and_then(|r| r.get::<Option<String>, _>("checkpoint_json")))
     }
 
+    pub async fn save_turn_checkpoint(&self, cp: &NewTurnCheckpoint<'_>) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO job_turn_checkpoints (
+                job_id, turn, checkpoint_json, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(job_id, turn) DO UPDATE SET
+                checkpoint_json = excluded.checkpoint_json,
+                git_head_sha = COALESCE(excluded.git_head_sha, job_turn_checkpoints.git_head_sha),
+                git_tree_sha = COALESCE(excluded.git_tree_sha, job_turn_checkpoints.git_tree_sha),
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                estimated_cost_usd = excluded.estimated_cost_usd,
+                summary = excluded.summary,
+                created_at = excluded.created_at
+            "#,
+        )
+        .bind(cp.job_id.to_string())
+        .bind(cp.turn as i64)
+        .bind(cp.checkpoint_json)
+        .bind(cp.git_head_sha)
+        .bind(cp.git_tree_sha)
+        .bind(cp.input_tokens as i64)
+        .bind(cp.output_tokens as i64)
+        .bind(cp.estimated_cost_usd)
+        .bind(cp.summary)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("save_turn_checkpoint failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn list_turn_checkpoints(&self, job_id: Uuid) -> Result<Vec<TurnCheckpointInfo>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                job_id, turn, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            FROM job_turn_checkpoints
+            WHERE job_id = ?1
+            ORDER BY turn ASC
+            "#,
+        )
+        .bind(job_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("list_turn_checkpoints failed: {e}")))?;
+
+        rows.into_iter().map(row_to_turn_checkpoint).collect()
+    }
+
+    pub async fn get_turn_checkpoint(
+        &self,
+        job_id: Uuid,
+        turn: u32,
+    ) -> Result<Option<(TurnCheckpointInfo, String)>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                job_id, turn, checkpoint_json, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            FROM job_turn_checkpoints
+            WHERE job_id = ?1 AND turn = ?2
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(turn as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("get_turn_checkpoint failed: {e}")))?;
+
+        match row {
+            Some(r) => {
+                let cp_json: String = r.get("checkpoint_json");
+                let info = row_to_turn_checkpoint(r)?;
+                Ok(Some((info, cp_json)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn truncate_turn_checkpoints_after(&self, job_id: Uuid, turn: u32) -> Result<u64> {
+        let res = sqlx::query(
+            "DELETE FROM job_turn_checkpoints WHERE job_id = ?1 AND turn > ?2",
+        )
+        .bind(job_id.to_string())
+        .bind(turn as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("truncate_turn_checkpoints_after failed: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn delete_job(&self, job_id: Uuid) -> Result<bool> {
         let res = sqlx::query("DELETE FROM jobs WHERE id = ?1")
             .bind(job_id.to_string())
@@ -1406,6 +1546,25 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .ok()
             .and_then(|s| JobVisibility::from_str(&s).ok())
             .unwrap_or_default(),
+    })
+}
+
+fn row_to_turn_checkpoint(row: sqlx::sqlite::SqliteRow) -> Result<TurnCheckpointInfo> {
+    let job_id_str: String = row.get("job_id");
+    let turn: i64 = row.get("turn");
+    let input_tokens: i64 = row.get("input_tokens");
+    let output_tokens: i64 = row.get("output_tokens");
+    let created_str: String = row.get("created_at");
+    Ok(TurnCheckpointInfo {
+        job_id: parse_uuid(&job_id_str, "turn_checkpoint.job_id")?,
+        turn: turn.max(0) as u32,
+        git_head_sha: row.get("git_head_sha"),
+        git_tree_sha: row.get("git_tree_sha"),
+        input_tokens: input_tokens.max(0) as u64,
+        output_tokens: output_tokens.max(0) as u64,
+        estimated_cost_usd: row.get("estimated_cost_usd"),
+        summary: row.get("summary"),
+        created_at: parse_dt(&created_str)?,
     })
 }
 
@@ -2003,6 +2162,46 @@ steps:
         assert_eq!(arts.len(), 1);
         assert_eq!(arts[0].name, "eval.json");
         assert!(store.delete_pipeline(pipeline.id).await.unwrap());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_turn_checkpoints_persist_list_and_truncate() {
+        let path = test_db_path("turn-checkpoints");
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
+        let job = make_job(JobStatus::Running, Utc::now(), None);
+        store.create_job(&job).await.unwrap();
+
+        for turn in 1..=3_u32 {
+            store
+                .save_turn_checkpoint(&NewTurnCheckpoint {
+                    job_id: job.id,
+                    turn,
+                    checkpoint_json: &format!("{{\"turn\":{turn}}}"),
+                    git_head_sha: Some("1111111111111111111111111111111111111111"),
+                    git_tree_sha: Some(&format!("{turn:040x}")),
+                    input_tokens: u64::from(turn) * 100,
+                    output_tokens: u64::from(turn) * 40,
+                    estimated_cost_usd: Some(f64::from(turn) * 0.01),
+                    summary: Some(&format!("Turn {turn} summary")),
+                })
+                .await
+                .unwrap();
+        }
+
+        let listed = store.list_turn_checkpoints(job.id).await.unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[1].turn, 2);
+        assert_eq!(listed[1].summary.as_deref(), Some("Turn 2 summary"));
+
+        let (meta, raw) = store.get_turn_checkpoint(job.id, 2).await.unwrap().unwrap();
+        assert_eq!(meta.turn, 2);
+        assert_eq!(raw, "{\"turn\":2}");
+
+        let removed = store.truncate_turn_checkpoints_after(job.id, 2).await.unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store.list_turn_checkpoints(job.id).await.unwrap().len(), 2);
 
         let _ = std::fs::remove_file(&path);
     }

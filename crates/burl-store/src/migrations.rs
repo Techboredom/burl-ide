@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -620,6 +620,43 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 8, name = "0008_runtime_plugins", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&9) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 9 failed: {e}")))?;
+
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS job_turn_checkpoints (
+                job_id TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                checkpoint_json TEXT NOT NULL,
+                git_head_sha TEXT,
+                git_tree_sha TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, turn),
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_job_turn_checkpoints_job ON job_turn_checkpoints(job_id, turn ASC);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 9 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 9, "0009_turn_checkpoints").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 9 failed: {e}")))?;
+        info!(version = 9, name = "0009_turn_checkpoints", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1083,6 +1120,33 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
             .map_err(|e| BurlError::Store(format!("postgres migration 8 failed: {e}")))?;
         record_pg_migration(&mut tx, 8, "0008_runtime_plugins").await?;
         info!(version = 8, name = "0008_runtime_plugins", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&9) {
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS job_turn_checkpoints (
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                turn INTEGER NOT NULL,
+                checkpoint_json TEXT NOT NULL,
+                git_head_sha TEXT,
+                git_tree_sha TEXT,
+                input_tokens BIGINT NOT NULL DEFAULT 0,
+                output_tokens BIGINT NOT NULL DEFAULT 0,
+                estimated_cost_usd DOUBLE PRECISION,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, turn)
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_job_turn_checkpoints_job ON job_turn_checkpoints(job_id, turn ASC)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 9 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 9, "0009_turn_checkpoints").await?;
+        info!(version = 9, name = "0009_turn_checkpoints", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

@@ -64,7 +64,9 @@ import {
   type Job,
   type JobStatus,
   type MeResponse,
+  type RewindJobRequest,
   type ServerInfo,
+  type TurnCheckpointInfo,
   type UserJobTemplate,
 } from "./types";
 import {
@@ -247,6 +249,8 @@ export function App() {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [steerInput, setSteerInput] = useState("");
   const [steerError, setSteerError] = useState<string | null>(null);
+  const [turnCheckpoints, setTurnCheckpoints] = useState<TurnCheckpointInfo[]>([]);
+  const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Persist layout state
@@ -730,6 +734,71 @@ export function App() {
     }
   };
 
+  const selectedJobIdForCp = selectedJob?.id ?? null;
+  const selectedJobAgent = selectedJob?.agent ?? null;
+  const selectedJobTurns = selectedJob?.turns ?? 0;
+  const selectedJobStatus = selectedJob?.status ?? null;
+  const selectedJobHasCp = selectedJob?.has_checkpoint ?? false;
+
+  useEffect(() => {
+    if (!selectedJobIdForCp || selectedJobAgent !== "native") {
+      setTurnCheckpoints([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listJobCheckpoints(selectedJobIdForCp)
+      .then((list) => {
+        if (!cancelled) setTurnCheckpoints(list);
+      })
+      .catch(() => {
+        if (!cancelled) setTurnCheckpoints([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedJobIdForCp,
+    selectedJobAgent,
+    selectedJobTurns,
+    selectedJobStatus,
+    selectedJobHasCp,
+  ]);
+
+  const handleRewindTurn = async (req: RewindJobRequest) => {
+    if (!selectedJob) return;
+    await api.rewindJob(selectedJob.id, req);
+    const updatedList = await api.listJobCheckpoints(selectedJob.id).catch(() => []);
+    setTurnCheckpoints(updatedList);
+    setDiffRefreshNonce((n) => n + 1);
+  };
+
+  const handleSendDiffReview = async (markdownPrompt: string) => {
+    if (!selectedJob) return;
+    const pluginIsAcp =
+      selectedJob.agent === "plugin" &&
+      agents.some(
+        (a) => a.plugin_id === selectedJob.runtime_plugin_id && a.protocol === "acp"
+      );
+    const canSteerNow =
+      isActiveStatus(selectedJob.status) &&
+      (selectedJob.agent === "native" || selectedJob.agent === "acp" || pluginIsAcp);
+    const canResumeNow =
+      !isActiveStatus(selectedJob.status) &&
+      selectedJob.agent === "native" &&
+      selectedJob.has_checkpoint;
+
+    if (canSteerNow) {
+      await api.steerJob(selectedJob.id, markdownPrompt);
+    } else if (canResumeNow) {
+      await api.resumeJob(selectedJob.id, markdownPrompt);
+    } else {
+      throw new Error(
+        "Direct review steering requires an active Native/ACP job or a checkpointed Native job"
+      );
+    }
+  };
+
   const handleDelete = async (job: Job) => {
     setActionBusy(true);
     try {
@@ -966,10 +1035,16 @@ export function App() {
     ? selectedJob.input_tokens + selectedJob.output_tokens
     : 0;
   const selectedCost = selectedJob ? formatCost(selectedJob.estimated_cost_usd) : null;
+  const selectedPluginIsAcp =
+    selectedJob !== null &&
+    selectedJob.agent === "plugin" &&
+    agents.some(
+      (a) => a.plugin_id === selectedJob.runtime_plugin_id && a.protocol === "acp"
+    );
   const canControlActive =
     selectedJob !== null &&
     isActiveStatus(selectedJob.status) &&
-    (selectedJob.agent === "native" || selectedJob.agent === "acp");
+    (selectedJob.agent === "native" || selectedJob.agent === "acp" || selectedPluginIsAcp);
   const canResumeCheckpoint =
     selectedJob !== null &&
     !isActiveStatus(selectedJob.status) &&
@@ -987,7 +1062,11 @@ export function App() {
           lastSeq={lastSeq || selectedJob.last_seq}
           isActive={isActiveStatus(selectedJob.status)}
           focusSeq={focusSeq}
+          checkpoints={turnCheckpoints}
           onResolveApproval={canApproveOrHaltSelectedJob ? handleResolveApproval : undefined}
+          onRewindTurn={
+            canWriteSelectedJob && selectedJob.agent === "native" ? handleRewindTurn : undefined
+          }
         />
 
         {/* Live Steering Composer for active Native/ACP jobs */}
@@ -1068,6 +1147,10 @@ export function App() {
           key={`diff-${selectedJob.id}`}
           jobId={selectedJob.id}
           jobTitle={selectedJob.title}
+          canSendReview={canWriteSelectedJob && (canControlActive || canResumeCheckpoint)}
+          reviewSendMode={canControlActive ? "steer" : canResumeCheckpoint ? "resume" : null}
+          onSendReview={handleSendDiffReview}
+          refreshNonce={diffRefreshNonce}
         />
       );
     }

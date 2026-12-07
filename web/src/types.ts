@@ -63,6 +63,33 @@ export interface Job {
   visibility?: JobVisibility;
 }
 
+export interface TurnCheckpointInfo {
+  job_id: string;
+  turn: number;
+  git_head_sha?: string | null;
+  git_tree_sha?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd?: number | null;
+  summary?: string | null;
+  created_at: string;
+}
+
+export interface RewindJobRequest {
+  turn: number;
+  restore_workspace?: boolean;
+  prompt?: string | null;
+}
+
+export interface DiffReviewComment {
+  id: string;
+  file: string;
+  line: number;
+  side: "new" | "old";
+  codeLine: string;
+  note: string;
+}
+
 export interface CreateJobRequest {
   title?: string;
   prompt: string;

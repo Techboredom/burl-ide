@@ -1719,6 +1719,338 @@ pub fn default_search_limit() -> usize {
     MAX_SEARCH_MATCHES_DEFAULT
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 14B: Lightweight Turn Git Snapshots & Workspace Rewind
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceGitSnapshot {
+    pub head_sha: Option<String>,
+    pub tree_sha: String,
+}
+
+fn validate_git_sha(sha: &str, label: &str) -> Result<String> {
+    let trimmed = sha.trim();
+    if trimmed.len() < 7
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid {label} git SHA '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Captures a lightweight, non-invasive git tree snapshot of the current workspace
+/// (including tracked modifications and non-ignored untracked files) without touching
+/// the user's real git index, HEAD, or branch history.
+pub async fn capture_git_snapshot_local(
+    root: &Path,
+    job_id: Uuid,
+    turn: u32,
+) -> Option<WorkspaceGitSnapshot> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+
+    let head_sha = sanitized_cmd("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let idx_path = std::env::temp_dir().join(format!(
+        "burl-snap-{job_id}-t{turn}-{}.idx",
+        Uuid::new_v4()
+    ));
+    let _guard = TempFileGuard(idx_path.clone());
+
+    if head_sha.is_some() {
+        let _ = sanitized_cmd("git")
+            .args(["read-tree", "HEAD"])
+            .env("GIT_INDEX_FILE", &idx_path)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
+    let add_ok = sanitized_cmd("git")
+        .args(["add", "-A"])
+        .env("GIT_INDEX_FILE", &idx_path)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .ok()
+        .is_some_and(|st| st.success());
+    if !add_ok {
+        return None;
+    }
+
+    let tree_out = sanitized_cmd("git")
+        .args(["write-tree"])
+        .env("GIT_INDEX_FILE", &idx_path)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !tree_out.status.success() {
+        return None;
+    }
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if validate_git_sha(&tree_sha, "tree").is_err() {
+        return None;
+    }
+
+    // Pin the tree object via an internal snapshot ref so git gc cannot prune it.
+    if let Ok(commit_out) = sanitized_cmd("git")
+        .args(["commit-tree", &tree_sha, "-m", &format!("burl turn {turn} snapshot")])
+        .env("GIT_AUTHOR_NAME", "Burl Snapshot")
+        .env("GIT_AUTHOR_EMAIL", "snapshot@burl.local")
+        .env("GIT_COMMITTER_NAME", "Burl Snapshot")
+        .env("GIT_COMMITTER_EMAIL", "snapshot@burl.local")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    {
+        if commit_out.status.success() {
+            let snap_commit = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+            if validate_git_sha(&snap_commit, "snapshot commit").is_ok() {
+                let ref_name = format!("refs/burl/snapshots/{job_id}/turn-{turn}");
+                let _ = sanitized_cmd("git")
+                    .args(["update-ref", &ref_name, &snap_commit])
+                    .current_dir(root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
+    }
+
+    Some(WorkspaceGitSnapshot { head_sha, tree_sha })
+}
+
+/// Captures a lightweight git tree snapshot inside a remote runner workspace (e.g. Kubernetes Pod).
+pub async fn capture_git_snapshot_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    turn: u32,
+) -> Option<WorkspaceGitSnapshot> {
+    let script = format!(
+        r#"set -e
+cd /workspace
+[ -e .git ] || exit 0
+head_sha=$(git rev-parse --verify HEAD 2>/dev/null || true)
+tmp_idx="/tmp/burl-snap-{job_id}-t{turn}-$$.idx"
+trap 'rm -f "$tmp_idx"' EXIT
+if [ -n "$head_sha" ]; then
+  GIT_INDEX_FILE="$tmp_idx" git read-tree HEAD 2>/dev/null || true
+fi
+GIT_INDEX_FILE="$tmp_idx" git add -A
+tree_sha=$(GIT_INDEX_FILE="$tmp_idx" git write-tree)
+snap_commit=$(GIT_AUTHOR_NAME="Burl Snapshot" GIT_AUTHOR_EMAIL="snapshot@burl.local" GIT_COMMITTER_NAME="Burl Snapshot" GIT_COMMITTER_EMAIL="snapshot@burl.local" git commit-tree "$tree_sha" -m "burl turn {turn} snapshot" 2>/dev/null || true)
+if [ -n "$snap_commit" ]; then
+  git update-ref "refs/burl/snapshots/{job_id}/turn-{turn}" "$snap_commit" 2>/dev/null || true
+fi
+printf 'HEAD=%s
+TREE=%s
+' "$head_sha" "$tree_sha"
+"#
+    );
+    let out = runner
+        .exec_command(job_id, vec!["sh".to_string(), "-lc".to_string(), script], None)
+        .await
+        .ok()??;
+    if out.exit_code != 0 {
+        return None;
+    }
+    let mut head_sha = None;
+    let mut tree_sha = None;
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    for line in stdout_str.lines() {
+        if let Some(v) = line.strip_prefix("HEAD=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                head_sha = Some(trimmed.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("TREE=") {
+            let trimmed = v.trim();
+            if validate_git_sha(trimmed, "tree").is_ok() {
+                tree_sha = Some(trimmed.to_string());
+            }
+        }
+    }
+    Some(WorkspaceGitSnapshot {
+        head_sha,
+        tree_sha: tree_sha?,
+    })
+}
+
+/// Restores a local workspace back to a previously captured turn git snapshot.
+pub async fn restore_git_snapshot_local(
+    root: &Path,
+    head_sha: Option<&str>,
+    tree_sha: &str,
+) -> Result<String> {
+    if !root.join(".git").exists() {
+        return Err(BurlError::InvalidState(
+            "workspace is not a git repository; cannot restore snapshot".to_string(),
+        ));
+    }
+    let clean_tree = validate_git_sha(tree_sha, "tree")?;
+    let clean_head = head_sha
+        .map(|h| validate_git_sha(h, "head"))
+        .transpose()?;
+
+    let verify = sanitized_cmd("git")
+        .args(["cat-file", "-t", &clean_tree])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| BurlError::Runner(format!("git cat-file failed: {e}")))?;
+    if !verify.status.success() || String::from_utf8_lossy(&verify.stdout).trim() != "tree" {
+        return Err(BurlError::InvalidState(format!(
+            "git snapshot tree '{clean_tree}' is no longer available in this workspace"
+        )));
+    }
+
+    if let Some(ref h) = clean_head {
+        let reset = sanitized_cmd("git")
+            .args(["reset", "--hard", h])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| BurlError::Runner(format!("git reset --hard failed: {e}")))?;
+        if !reset.status.success() {
+            return Err(BurlError::Runner(format!(
+                "git reset --hard failed: {}",
+                String::from_utf8_lossy(&reset.stderr).trim()
+            )));
+        }
+    }
+
+    let _ = sanitized_cmd("git")
+        .args(["clean", "-fd"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+
+    let read_tree = sanitized_cmd("git")
+        .args(["read-tree", "--reset", "-u", &clean_tree])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| BurlError::Runner(format!("git read-tree failed: {e}")))?;
+    if !read_tree.status.success() {
+        return Err(BurlError::Runner(format!(
+            "git read-tree --reset -u failed: {}",
+            String::from_utf8_lossy(&read_tree.stderr).trim()
+        )));
+    }
+
+    if clean_head.is_some() {
+        let _ = sanitized_cmd("git")
+            .args(["reset", "--mixed", "HEAD"])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
+    let short = &clean_tree[..clean_tree.len().min(8)];
+    Ok(format!("Restored workspace files to snapshot {short}"))
+}
+
+/// Restores a remote runner workspace (e.g. Kubernetes Pod) back to a previously captured snapshot.
+pub async fn restore_git_snapshot_remote(
+    runner: &dyn JobRunner,
+    job_id: Uuid,
+    head_sha: Option<&str>,
+    tree_sha: &str,
+) -> Result<String> {
+    let clean_tree = validate_git_sha(tree_sha, "tree")?;
+    let clean_head = head_sha
+        .map(|h| validate_git_sha(h, "head"))
+        .transpose()?;
+    let head_cmd = match clean_head {
+        Some(ref h) => format!("git reset --hard {h}
+"),
+        None => String::new(),
+    };
+    let post_reset = if clean_head.is_some() {
+        "git reset --mixed HEAD >/dev/null 2>&1 || true
+"
+    } else {
+        ""
+    };
+    let script = format!(
+        r#"set -e
+cd /workspace
+[ "$(git cat-file -t {clean_tree})" = "tree" ]
+{head_cmd}git clean -fd >/dev/null 2>&1 || true
+git read-tree --reset -u {clean_tree}
+{post_reset}"#
+    );
+    let out = run_remote_exec(
+        runner,
+        job_id,
+        vec!["sh".to_string(), "-lc".to_string(), script],
+        None,
+    )
+    .await?;
+    if out.exit_code != 0 {
+        return Err(BurlError::Runner(format!(
+            "remote git snapshot restore failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let short = &clean_tree[..clean_tree.len().min(8)];
+    Ok(format!("Restored remote workspace files to snapshot {short}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1789,6 +2121,81 @@ mod tests {
 
         delete_path(&dir, "src/nested/renamed.rs").unwrap();
         assert!(!dir.join("src/nested/renamed.rs").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn git_snapshot_and_rewind_restores_modified_created_and_deleted_files() {
+        let dir = std::env::temp_dir().join(format!("burl-snap-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "test@burl.local")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "test@burl.local")
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init"]);
+        std::fs::write(dir.join("a.txt"), "v0
+").unwrap();
+        std::fs::write(dir.join("keep.txt"), "base
+").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Turn 1 changes: modify a.txt, add turn1.txt
+        std::fs::write(dir.join("a.txt"), "v1
+").unwrap();
+        std::fs::write(dir.join("turn1.txt"), "created in turn 1
+").unwrap();
+        let job_id = Uuid::new_v4();
+        let snap1 = capture_git_snapshot_local(&dir, job_id, 1)
+            .await
+            .expect("turn 1 snapshot should succeed");
+
+        // Turn 2 changes: overwrite a.txt, delete turn1.txt, create bad.txt, even make a commit
+        std::fs::write(dir.join("a.txt"), "v2-bad
+").unwrap();
+        std::fs::remove_file(dir.join("turn1.txt")).unwrap();
+        std::fs::write(dir.join("bad.txt"), "should vanish
+").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "turn 2 commit"]);
+
+        // Rewind to Turn 1
+        restore_git_snapshot_local(&dir, snap1.head_sha.as_deref(), &snap1.tree_sha)
+            .await
+            .expect("rewind should succeed");
+
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1
+");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("turn1.txt")).unwrap(),
+            "created in turn 1
+"
+        );
+        assert!(!dir.join("bad.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "base
+");
+
+        // Verify HEAD was restored back to initial commit too
+        let cur_head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            Some(String::from_utf8_lossy(&cur_head.stdout).trim().to_string()),
+            snap1.head_sha
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

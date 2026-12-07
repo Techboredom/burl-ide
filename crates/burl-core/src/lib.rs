@@ -25,7 +25,7 @@ pub use identity::{
 };
 pub use job::{
     AgentKind, AgentPresetInfo, ApprovalDecisionRequest, CreateJobRequest, Job, JobStatus,
-    JobVisibility, ResumeJobRequest, SteerJobRequest,
+    JobVisibility, ResumeJobRequest, RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
 };
 pub use pipeline::{
     render_step_prompt, starter_pipeline_templates, topological_layers,

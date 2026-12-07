@@ -331,15 +331,16 @@ pub trait JobRunner: Send + Sync {
   - Added `SettingsService` plugin management (`NS_RUNTIME_PLUGINS` with AES-256-GCM encrypted secret env vars registered in `SecretRedactor`), drop-in YAML/JSON discovery from `<data-dir>/plugins/runtimes/` and repo-local `.burl/runtimes/`, plus `/api/v1/settings/runtime-plugins` CRUD, `/test` binary probe, and live `/api/v1/agents` inclusion.
   - Added **Settings → Plugins** (`RuntimePluginsTab.tsx`) with one-click starter catalog installs, form & raw YAML/JSON manifest editor, encrypted secret env var management, live binary test probe, and seamless integration into `NewJobModal.tsx` and job badges.
 
-### Phase 14 — Interactive Diff Review & Turn Checkpoint Time-Travel (Planned)
+### Phase 14 — Interactive Diff Review & Turn Checkpoint Time-Travel (Completed)
 
 *Goal: Make human-in-the-loop code review and iterative steering feel as fluid as reviewing a Pull Request with instant rollback.*
 
-- **14A — Inline Diff Review Comments → Structured Agent Steering:**
-  - Allow clicking any hunk line in `GitDiffPane` to attach line-level review comments (`file`, `line`, `side`, `note`), queue multiple comments across files, and click **Send Review to Agent** to inject structured Markdown review feedback into an active (steer) or paused/completed (resume) job.
-- **14B — Turn Git Snapshots & Checkpoint Rewind:**
-  - Capture lightweight git tree/commit snapshot SHAs alongside each durable turn checkpoint in `burl-agent` / `burl-store`.
-  - Expose `POST /api/v1/jobs/{id}/rewind` and a **Rewind to Turn N** action on `JobEventStream` turns to cleanly restore both the conversation checkpoint and workspace working tree so users can branch off an earlier turn instead of restarting long jobs.
+- **14A — Inline Diff Review Comments → Structured Agent Steering (Completed):**
+  - Enhanced `GitDiffPane.tsx` with per-file diff tracking and line-level inline comment composers in both **Unified** and **Split** diff views (`file`, `line`, `side`, `codeLine`, `note`), inline edit/delete cards, per-file comment count badges in the changed-files sidebar, and a **Review Queue** bar with optional summary, **Copy MD**, and one-click **Steer Agent** / **Resume With Review** actions wired to `api.steerJob` (active Native/ACP/ACP-plugin jobs) and `api.resumeJob` (checkpointed Native jobs).
+- **14B — Turn Git Snapshots & Checkpoint Rewind (Completed):**
+  - Added schema migration **v9** (`0009_turn_checkpoints` creating `job_turn_checkpoints` across SQLite & PostgreSQL), `TurnCheckpointInfo` / `RewindJobRequest` in `burl-core`, and store CRUD (`save_turn_checkpoint`, `list_turn_checkpoints`, `get_turn_checkpoint`, `truncate_turn_checkpoints_after`).
+  - Added non-invasive temporary-index git tree snapshotting & restoration (`capture_git_snapshot_local` / `_remote`, `restore_git_snapshot_local` / `_remote` in `crates/burl-server/src/workspace.rs`, pinned under `refs/burl/snapshots/<job_id>/turn-<turn>` so `git gc` never prunes them without touching user index/HEAD/branches), wired automatically into `JobManager` on every Native turn checkpoint across local worktrees, shared K8s RWX PVCs, and remote Pod exec.
+  - Added `GET /api/v1/jobs/{id}/checkpoints` and `POST /api/v1/jobs/{id}/rewind` (with `job.rewound` control-plane audit logging, telemetry rewind, optional workspace file restoration, and optional immediate branch-with-prompt resume) plus the **Checkpoints** time-travel bar and per-turn **Rewind to TN** controls in `JobEventStream.tsx` with automatic `GitDiffPane` refresh.
 
 ### Phase 15 — Live App Preview Proxy (Per-Job Port Forwarding) (Planned)
 

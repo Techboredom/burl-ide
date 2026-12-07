@@ -1,6 +1,7 @@
 use crate::migrations::{self, AppliedMigration};
-use crate::{build_metrics_snapshot, parse_dt, StoreMetricsSnapshot};
+use crate::{parse_uuid, NewTurnCheckpoint, build_metrics_snapshot, parse_dt, StoreMetricsSnapshot};
 use burl_core::{
+    TurnCheckpointInfo,
     AgentKind, BurlError, EventPayload, Job, JobEvent, JobStatus, JobVisibility, Result,
 };
 use chrono::{DateTime, Utc};
@@ -561,6 +562,103 @@ impl PostgresStore {
         Ok(row.and_then(|r| r.get::<Option<String>, _>("checkpoint_json")))
     }
 
+    pub async fn save_turn_checkpoint(&self, cp: &NewTurnCheckpoint<'_>) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO job_turn_checkpoints (
+                job_id, turn, checkpoint_json, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (job_id, turn) DO UPDATE SET
+                checkpoint_json = EXCLUDED.checkpoint_json,
+                git_head_sha = COALESCE(EXCLUDED.git_head_sha, job_turn_checkpoints.git_head_sha),
+                git_tree_sha = COALESCE(EXCLUDED.git_tree_sha, job_turn_checkpoints.git_tree_sha),
+                input_tokens = EXCLUDED.input_tokens,
+                output_tokens = EXCLUDED.output_tokens,
+                estimated_cost_usd = EXCLUDED.estimated_cost_usd,
+                summary = EXCLUDED.summary,
+                created_at = EXCLUDED.created_at
+            "#,
+        )
+        .bind(cp.job_id.to_string())
+        .bind(cp.turn as i32)
+        .bind(cp.checkpoint_json)
+        .bind(cp.git_head_sha)
+        .bind(cp.git_tree_sha)
+        .bind(cp.input_tokens as i64)
+        .bind(cp.output_tokens as i64)
+        .bind(cp.estimated_cost_usd)
+        .bind(cp.summary)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres save_turn_checkpoint failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn list_turn_checkpoints(&self, job_id: Uuid) -> Result<Vec<TurnCheckpointInfo>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                job_id, turn, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            FROM job_turn_checkpoints
+            WHERE job_id = $1
+            ORDER BY turn ASC
+            "#,
+        )
+        .bind(job_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres list_turn_checkpoints failed: {e}")))?;
+
+        rows.into_iter().map(pg_row_to_turn_checkpoint).collect()
+    }
+
+    pub async fn get_turn_checkpoint(
+        &self,
+        job_id: Uuid,
+        turn: u32,
+    ) -> Result<Option<(TurnCheckpointInfo, String)>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                job_id, turn, checkpoint_json, git_head_sha, git_tree_sha,
+                input_tokens, output_tokens, estimated_cost_usd, summary, created_at
+            FROM job_turn_checkpoints
+            WHERE job_id = $1 AND turn = $2
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(turn as i32)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres get_turn_checkpoint failed: {e}")))?;
+
+        match row {
+            Some(r) => {
+                let cp_json: String = r.get("checkpoint_json");
+                let info = pg_row_to_turn_checkpoint(r)?;
+                Ok(Some((info, cp_json)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn truncate_turn_checkpoints_after(&self, job_id: Uuid, turn: u32) -> Result<u64> {
+        let res = sqlx::query(
+            "DELETE FROM job_turn_checkpoints WHERE job_id = $1 AND turn > $2",
+        )
+        .bind(job_id.to_string())
+        .bind(turn as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            BurlError::Store(format!("postgres truncate_turn_checkpoints_after failed: {e}"))
+        })?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn delete_job(&self, job_id: Uuid) -> Result<bool> {
         let res = sqlx::query("DELETE FROM jobs WHERE id = $1")
             .bind(job_id.to_string())
@@ -809,6 +907,25 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
             .ok()
             .and_then(|s| JobVisibility::from_str(&s).ok())
             .unwrap_or_default(),
+    })
+}
+
+fn pg_row_to_turn_checkpoint(row: PgRow) -> Result<TurnCheckpointInfo> {
+    let job_id_str: String = row.get("job_id");
+    let turn: i32 = row.get("turn");
+    let input_tokens: i64 = row.get("input_tokens");
+    let output_tokens: i64 = row.get("output_tokens");
+    let created_str: String = row.get("created_at");
+    Ok(TurnCheckpointInfo {
+        job_id: parse_uuid(&job_id_str, "turn_checkpoint.job_id")?,
+        turn: turn.max(0) as u32,
+        git_head_sha: row.get("git_head_sha"),
+        git_tree_sha: row.get("git_tree_sha"),
+        input_tokens: input_tokens.max(0) as u64,
+        output_tokens: output_tokens.max(0) as u64,
+        estimated_cost_usd: row.get("estimated_cost_usd"),
+        summary: row.get("summary"),
+        created_at: parse_dt(&created_str)?,
     })
 }
 

@@ -43,7 +43,9 @@ import type {
   RuntimePluginTestResult,
   RuntimeTestResult,
   UpsertRuntimePluginRequest,
+  RewindJobRequest,
   ServerInfo,
+  TurnCheckpointInfo,
   UpsertGitCredentialRequest,
   UpsertModelProviderRequest,
   UpsertPolicyRuleRequest,
@@ -209,6 +211,23 @@ export const api = {
     const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/resume`, {
       method: "POST",
       body: JSON.stringify({ prompt: prompt?.trim() || null }),
+    });
+    return res.job;
+  },
+  listJobCheckpoints: async (id: string): Promise<TurnCheckpointInfo[]> => {
+    const res = await apiFetch<{ checkpoints: TurnCheckpointInfo[] }>(
+      `/api/v1/jobs/${id}/checkpoints`
+    );
+    return res.checkpoints;
+  },
+  rewindJob: async (id: string, req: RewindJobRequest): Promise<Job> => {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/rewind`, {
+      method: "POST",
+      body: JSON.stringify({
+        turn: req.turn,
+        restore_workspace: req.restore_workspace ?? true,
+        prompt: req.prompt?.trim() || null,
+      }),
     });
     return res.job;
   },
