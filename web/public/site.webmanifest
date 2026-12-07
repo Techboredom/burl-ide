@@ -1,11 +1,66 @@
 {
-  "name": "Burl",
+  "id": "/",
+  "name": "Burl — Agentic Coding Control Plane",
   "short_name": "Burl",
-  "icons": [
-    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
-    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}
-  ],
+  "description": "Long-running agentic coding control plane with live event streaming, Web IDE, Model Arena, and human-in-the-loop approval gates.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "orientation": "any",
   "theme_color": "#14130F",
-  "background_color": "#14130F",
-  "display": "standalone"
+  "background_color": "#09090b",
+  "categories": ["developer tools", "productivity"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Jobs Workspace",
+      "short_name": "Jobs",
+      "url": "/?view=jobs",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Model Arena",
+      "short_name": "Arena",
+      "url": "/?view=arena",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Pipelines",
+      "short_name": "Pipelines",
+      "url": "/?view=pipelines",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Usage Analytics",
+      "short_name": "Analytics",
+      "url": "/?view=analytics",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
 }

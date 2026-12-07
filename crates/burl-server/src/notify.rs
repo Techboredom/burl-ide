@@ -1,4 +1,5 @@
 use crate::redact::SecretRedactor;
+use crate::webpush::{PushEventKind, WebPushNotificationPayload, WebPushService};
 use burl_core::{Job, JobStatus};
 use chrono::Utc;
 use serde::Serialize;
@@ -26,6 +27,7 @@ pub struct Notifier {
     config: NotificationConfig,
     redactor: Arc<SecretRedactor>,
     client: reqwest::Client,
+    webpush: Option<Arc<WebPushService>>,
 }
 
 #[derive(Serialize)]
@@ -49,7 +51,13 @@ impl Notifier {
             config,
             redactor,
             client,
+            webpush: None,
         }
+    }
+
+    pub fn with_webpush(mut self, webpush: Arc<WebPushService>) -> Self {
+        self.webpush = Some(webpush);
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -74,7 +82,9 @@ impl Notifier {
     }
 
     pub fn notify_terminal(&self, job: &Job) {
-        if !self.is_enabled() {
+        let has_webhooks = self.is_enabled();
+        let has_push = self.webpush.is_some();
+        if !has_webhooks && !has_push {
             return;
         }
         let event_name = match job.status {
@@ -117,16 +127,46 @@ impl Notifier {
 
         let this = self.clone();
         tokio::spawn(async move {
-            this.dispatch(event_name, &safe_job, None, summary).await;
+            if has_webhooks {
+                this.dispatch(event_name, &safe_job, None, summary).await;
+            }
+            if let Some(wp) = &this.webpush {
+                let (push_kind, title_prefix) = match safe_job.status {
+                    JobStatus::Succeeded => (PushEventKind::Completed, "Job Succeeded"),
+                    JobStatus::Failed => (PushEventKind::Failed, "Job Failed"),
+                    _ => (PushEventKind::Completed, "Job Cancelled"),
+                };
+                let mut body = format!("{} ({})", safe_job.title, safe_job.agent.as_str());
+                if let Some(err) = &safe_job.error_message {
+                    body.push_str(&format!(" — {}", err.chars().take(120).collect::<String>()));
+                } else if let Some(cost) = safe_job.estimated_cost_usd {
+                    body.push_str(&format!(" · ${cost:.4}"));
+                }
+                let payload = WebPushNotificationPayload {
+                    event: event_name.to_string(),
+                    title: format!("Burl · {title_prefix}"),
+                    body,
+                    tag: format!("burl-job-{}", safe_job.id),
+                    url: format!("/?job={}", safe_job.id),
+                    job_id: Some(safe_job.id),
+                    request_id: None,
+                    require_interaction: matches!(safe_job.status, JobStatus::Failed),
+                };
+                wp.dispatch_for_job(&safe_job, push_kind, payload).await;
+            }
         });
     }
 
     pub fn notify_approval_requested(&self, job: &Job, request_id: &str, tool: &str, title: &str) {
-        if !self.is_enabled() {
+        let has_webhooks = self.is_enabled();
+        let has_push = self.webpush.is_some();
+        if !has_webhooks && !has_push {
             return;
         }
         let safe_job = self.redact_job(job);
         let safe_title = self.redactor.redact_str(title);
+        let req_id_owned = request_id.to_string();
+        let tool_owned = tool.to_string();
 
         let mut summary = format!(
             ":shield: *Burl approval required* for *{job_title}*\n• Action: {safe_title} (`{tool}`)",
@@ -143,8 +183,24 @@ impl Notifier {
         })));
         let this = self.clone();
         tokio::spawn(async move {
-            this.dispatch("job.approval_requested", &safe_job, detail, summary)
-                .await;
+            if has_webhooks {
+                this.dispatch("job.approval_requested", &safe_job, detail, summary)
+                    .await;
+            }
+            if let Some(wp) = &this.webpush {
+                let payload = WebPushNotificationPayload {
+                    event: "job.approval_requested".to_string(),
+                    title: format!("Approval Needed · {}", safe_job.title),
+                    body: format!("{safe_title} ({tool_owned}) — tap to approve or deny"),
+                    tag: format!("burl-approval-{}-{}", safe_job.id, req_id_owned),
+                    url: format!("/?job={}&approval={}", safe_job.id, req_id_owned),
+                    job_id: Some(safe_job.id),
+                    request_id: Some(req_id_owned),
+                    require_interaction: true,
+                };
+                wp.dispatch_for_job(&safe_job, PushEventKind::Approval, payload)
+                    .await;
+            }
         });
     }
 

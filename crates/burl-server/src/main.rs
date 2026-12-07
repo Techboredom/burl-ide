@@ -17,6 +17,7 @@ mod ratelimit;
 mod redact;
 mod repos;
 mod settings;
+mod webpush;
 mod worker;
 mod workspace;
 
@@ -35,6 +36,7 @@ use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
 use crate::settings::{SecretBox, SettingsService};
+use crate::webpush::WebPushService;
 use anyhow::{bail, Result};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method};
@@ -872,6 +874,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     );
     let repos_dir = args.data_dir.join("repos");
 
+    let webpush = WebPushService::new(store.clone(), Arc::clone(&settings), public_url.clone());
+
     let notifier = Notifier::new(
         NotificationConfig {
             webhook_url,
@@ -880,7 +884,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             public_url: public_url.clone(),
         },
         Arc::clone(&redactor),
-    );
+    )
+    .with_webpush(Arc::clone(&webpush));
 
     let audit = Arc::new(AuditService::new(
         store.clone(),
@@ -1061,6 +1066,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         forge,
         preview_policy,
         preview_client,
+        webpush,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

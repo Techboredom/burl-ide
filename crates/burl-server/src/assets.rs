@@ -16,10 +16,24 @@ pub async fn static_handler(uri: Uri) -> Response {
     };
 
     if let Some(content) = WebAssets::get(path) {
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        return Response::builder()
+        let mime = if path == "site.webmanifest" {
+            "application/manifest+json".to_string()
+        } else {
+            mime_guess::from_path(path).first_or_octet_stream().to_string()
+        };
+        let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime.as_ref())
+            .header(header::CONTENT_TYPE, mime);
+        if path == "sw.js" {
+            builder = builder
+                .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
+                .header("Service-Worker-Allowed", "/");
+        } else if path == "index.html" || path == "site.webmanifest" {
+            builder = builder.header(header::CACHE_CONTROL, "no-cache");
+        } else if path.starts_with("assets/") {
+            builder = builder.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+        }
+        return builder
             .body(Body::from(content.data.into_owned()))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }

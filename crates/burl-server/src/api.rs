@@ -22,6 +22,7 @@ use crate::settings::{
     UpsertKnowledgeSourceRequest, UpsertMcpServerRequest, UpsertPolicyRuleRequest,
     UpsertRuntimeConfigRequest, UpsertRuntimePluginRequest, WriteCliConfigRequest,
 };
+use crate::webpush::WebPushService;
 use crate::workspace::{
     self, GitAuthor, GitCheckoutRequest, GitCommitRequest, GitCreatePrRequest, GitDiscardRequest,
     GitPathRequest, MkdirRequest, RenamePathRequest, WriteFileRequest,
@@ -39,7 +40,8 @@ use burl_core::{
     constant_time_eq, starter_pipeline_templates, starter_runtime_plugins, ActorContext, AgentKind,
     ApprovalDecisionRequest, AuditQueryFilter, AuthMethod, BurlError, ComparisonDetail,
     CreateComparisonRequest, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
-    NoticeLevel, PipelineTriggerKind, PresenceParticipant, PromoteWinnerRequest, RemoteTerminal,
+    CreatePushSubscriptionRequest, NoticeLevel, PipelineTriggerKind, PresenceParticipant,
+    PromoteWinnerRequest, PushSubscriptionsResponse, RemoteTerminal,
     ResumeJobRequest, RewindJobRequest, Role, SessionRecord, SpendLimitsConfig, SteerJobRequest,
     UsageAnalyticsResponse, User,
     UserJobTemplate,
@@ -82,6 +84,7 @@ pub struct AppState {
     pub forge: Arc<ForgeService>,
     pub preview_policy: PreviewPolicy,
     pub preview_client: reqwest::Client,
+    pub webpush: Arc<WebPushService>,
 }
 
 impl AppState {
@@ -131,6 +134,18 @@ pub fn router(state: AppState) -> Router {
             get(list_my_templates).post(upsert_my_template),
         )
         .route("/me/templates/{id}", delete(delete_my_template))
+        .route(
+            "/me/push-subscriptions",
+            get(list_my_push_subscriptions).post(upsert_my_push_subscription),
+        )
+        .route(
+            "/me/push-subscriptions/test",
+            post(test_my_push_subscriptions),
+        )
+        .route(
+            "/me/push-subscriptions/{id}",
+            delete(delete_my_push_subscription),
+        )
         .route("/users", get(list_users).post(create_user))
         .route("/users/{id}/role", patch(update_user_role))
         .route("/audit/events", get(list_control_plane_audit_events))
@@ -5170,6 +5185,49 @@ async fn update_spend_limits(
         "limits": saved,
         "status": status,
     })))
+}
+
+// --- Phase 20: PWA & Mobile Web Push Subscriptions (VAPID) ---
+
+async fn list_my_push_subscriptions(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<PushSubscriptionsResponse>, ApiError> {
+    let vapid_public_key = state.webpush.vapid_public_key().await?;
+    let subscriptions = state.webpush.list_for_actor(&actor).await?;
+    Ok(Json(PushSubscriptionsResponse {
+        vapid_public_key,
+        subscriptions,
+    }))
+}
+
+async fn upsert_my_push_subscription(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<CreatePushSubscriptionRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let subscription = state.webpush.upsert_for_actor(&actor, req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "subscription": subscription })),
+    ))
+}
+
+async fn delete_my_push_subscription(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state.webpush.delete_for_actor(&actor, &id).await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn test_my_push_subscriptions(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<burl_core::TestWebPushResponse>, ApiError> {
+    let res = state.webpush.send_test_for_actor(&actor).await?;
+    Ok(Json(res))
 }
 
 #[cfg(test)]

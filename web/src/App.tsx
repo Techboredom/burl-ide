@@ -265,6 +265,31 @@ export function App() {
   const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // Phase 20: Handle PWA Service Worker push notification deep-links (including ?approval=<id>)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const approvalParam = params.get("approval");
+    const jobParam = params.get("job");
+    if (jobParam && approvalParam) {
+      setWorkspaceMode("jobs");
+      setSelectedJobId(jobParam);
+      setActiveTab("timeline");
+    }
+
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object" || msg.type !== "burl:navigate") return;
+      if (typeof msg.job_id === "string" && msg.job_id) {
+        setWorkspaceMode("jobs");
+        setSelectedJobId(msg.job_id);
+        setActiveTab("timeline");
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+  }, []);
+
   // Persist layout state
   useEffect(() => {
     try {

@@ -11,6 +11,7 @@ import type {
   CreateApiTokenRequest,
   CreateApiTokenResponse,
   CreateJobRequest,
+  CreatePushSubscriptionRequest,
   CreateUserRequest,
   CreateUserResponse,
   DiscoveredModel,
@@ -39,6 +40,8 @@ import type {
   PolicyRule,
   PromoteWinnerRequest,
   ProviderTestResult,
+  PushSubscriptionPublic,
+  PushSubscriptionsResponse,
   RepoSummary,
   Role,
   RuntimeConfigPublic,
@@ -51,6 +54,7 @@ import type {
   ServerInfo,
   SpendLimitsConfig,
   SpendLimitsResponse,
+  TestWebPushResponse,
   TurnCheckpointInfo,
   UsageAnalyticsQuery,
   UsageAnalyticsResponse,
@@ -908,5 +912,30 @@ export const api = {
     apiFetch<SpendLimitsResponse>("/api/v1/settings/spend-limits", {
       method: "PUT",
       body: JSON.stringify(cfg),
+    }),
+
+  // --- Phase 20: PWA & Mobile Web Push Subscriptions (VAPID) ---
+  listMyPushSubscriptions: (): Promise<PushSubscriptionsResponse> =>
+    apiFetch<PushSubscriptionsResponse>("/api/v1/me/push-subscriptions"),
+  upsertMyPushSubscription: async (
+    req: CreatePushSubscriptionRequest
+  ): Promise<PushSubscriptionPublic> => {
+    const res = await apiFetch<{ subscription: PushSubscriptionPublic }>(
+      "/api/v1/me/push-subscriptions",
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.subscription;
+  },
+  deleteMyPushSubscription: (id: string): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(
+      `/api/v1/me/push-subscriptions/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  testMyPushSubscriptions: (): Promise<TestWebPushResponse> =>
+    apiFetch<TestWebPushResponse>("/api/v1/me/push-subscriptions/test", {
+      method: "POST",
     }),
 };

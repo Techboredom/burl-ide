@@ -1231,3 +1231,44 @@ export interface SpendLimitsResponse {
   limits: SpendLimitsConfig;
   status: MonthlySpendStatus;
 }
+
+// --- Phase 20: PWA & Mobile Web Push Notifications (VAPID) ---
+
+export interface PushSubscriptionKeys {
+  p256dh: string;
+  auth: string;
+}
+
+export interface CreatePushSubscriptionRequest {
+  endpoint: string;
+  keys: PushSubscriptionKeys;
+  device_label?: string;
+  notify_completed?: boolean;
+  notify_failed?: boolean;
+  notify_approval?: boolean;
+}
+
+export interface PushSubscriptionPublic {
+  id: string;
+  user_id?: string | null;
+  endpoint: string;
+  endpoint_host: string;
+  device_label?: string | null;
+  notify_completed: boolean;
+  notify_failed: boolean;
+  notify_approval: boolean;
+  created_at: string;
+  last_sent_at?: string | null;
+}
+
+export interface PushSubscriptionsResponse {
+  vapid_public_key: string;
+  subscriptions: PushSubscriptionPublic[];
+}
+
+export interface TestWebPushResponse {
+  sent: number;
+  failed: number;
+  pruned: number;
+  errors?: string[];
+}

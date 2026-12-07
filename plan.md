@@ -399,11 +399,13 @@ pub trait JobRunner: Send + Sync {
 - **19B — Analytics Dashboard UI (Completed):**
   - Added `web/src/components/AnalyticsPane.tsx` and wired the top-level **Analytics** workspace mode (`?view=analytics`, header nav pill, and Command Palette entry) into `web/src/App.tsx`, featuring `7d`/`30d`/`90d`/`180d` time-range selectors, KPI summary cards, interactive daily Spend/Jobs/Tokens trend bar chart with hover inspection, clickable drill-down breakdown tables (Model, Agent/Plugin, Repository, User), live monthly USD budget progress bars with admin Spend Caps configuration, and one-click CSV export.
 
-### Phase 20 — PWA & Mobile Web Push Notifications (Planned)
+### Phase 20 — PWA & Mobile Web Push Notifications (Completed)
 
 *Goal: Make monitoring long-running jobs and resolving HITL Approval Gates effortless from a locked phone or tablet.*
 
-- **20A — Installable Progressive Web App (PWA):**
-  - Add Web App Manifest, brand icons, and a Service Worker for instant mobile/desktop installation and resilient reconnect UX.
-- **20B — VAPID Web Push Subscriptions & Approval Deep-Links:**
-  - Auto-generate and encrypt VAPID keys in `burl-store`, add per-user push subscription endpoints (`/api/v1/me/push-subscriptions`), and dispatch native Web Push alerts from `notify.rs` when jobs complete, fail, or pause on an **Approval Gate**—deep-linking directly to the job's approval card.
+- **20A — Installable Progressive Web App (PWA) (Completed):**
+  - Upgraded `web/public/site.webmanifest` (standalone + window-controls-overlay display, `any` & `maskable` icons, and Jobs/Arena/Pipelines/Analytics shortcuts) and `web/index.html` (mobile `viewport-fit=cover` and iOS/Android standalone web-app meta tags).
+  - Added `web/public/sw.js` (network-first app-shell caching with offline fallback, cache-first hashed `/assets/*`, strict `/api/*` bypass, `push` notification renderer, and `notificationclick` window-focus/deep-link routing), updated `crates/burl-server/src/assets.rs` with `Service-Worker-Allowed: /`, `application/manifest+json`, and `no-cache` headers for `sw.js`/`site.webmanifest`, and added `web/src/pwa.ts` (SW registration, `beforeinstallprompt` capture, and PushManager helpers).
+- **20B — VAPID Web Push Subscriptions & Approval Deep-Links (Completed):**
+  - Added Web Push DTOs in `crates/burl-core/src/webpush.rs` and implemented a pure-`ring` RFC 8292 (VAPID ES256 JWT) & RFC 8291 / RFC 8188 (`aes128gcm` P-256 ECDH + HKDF-SHA256 + AES-128-GCM) push engine in `crates/burl-server/src/webpush.rs` with auto-generated AES-256-GCM-encrypted VAPID P-256 keys and encrypted per-user push subscriptions in `settings_records` (shared across SQLite & PostgreSQL HA clusters), SSRF endpoint validation, automatic `404`/`410` stale subscription pruning, and unit tests proving ES256 JWT verification & `aes128gcm` round-trip decryption.
+  - Wired `WebPushService` into `Notifier` (`crates/burl-server/src/notify.rs`) to dispatch native Web Push notifications on job completion, failure, and high-urgency **Approval Gates** (`/?job=<id>&approval=<request_id>`), mounted `GET/POST /api/v1/me/push-subscriptions`, `DELETE /api/v1/me/push-subscriptions/{id}`, and `POST /api/v1/me/push-subscriptions/test` in `crates/burl-server/src/api.rs`, added `WebPushAndPwaSection.tsx` inside `SettingsDrawer.tsx`, and wired Service Worker `burl:navigate` deep-link handling in `App.tsx`.

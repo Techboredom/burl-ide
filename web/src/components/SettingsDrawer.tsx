@@ -51,6 +51,7 @@ import { ForgeIntegrationsTab } from "./ForgeIntegrationsTab";
 import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
 import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
+import { WebPushAndPwaSection } from "./WebPushAndPwaSection";
 
 export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
 
@@ -939,6 +940,9 @@ export function SettingsDrawer({
                   )}
                 </div>
               </section>
+
+              {/* Phase 20: Installable PWA & Mobile Web Push (VAPID) */}
+              <WebPushAndPwaSection />
 
               {/* Outbound Notifications Test */}
               <section className="space-y-2.5">

@@ -8,6 +8,7 @@ pub mod pipeline;
 pub mod plugin;
 pub mod runner;
 pub mod security;
+pub mod webpush;
 
 pub use analytics::{
     utc_month_start, DailyUsagePoint, MonthlySpendStatus, SpendLimitsConfig,
@@ -52,4 +53,8 @@ pub use runner::{
 };
 pub use security::{
     constant_time_eq, validate_git_ref_name, validate_model_name, CONTROL_PLANE_SECRET_ENVS,
+};
+pub use webpush::{
+    CreatePushSubscriptionRequest, PushSubscriptionKeys, PushSubscriptionPublic,
+    PushSubscriptionsResponse, TestWebPushResponse,
 };
