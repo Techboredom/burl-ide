@@ -755,6 +755,19 @@ export const api = {
   downloadPipelineArtifact: (artifactId: string, fallbackName: string): Promise<void> =>
     apiDownload(`/api/v1/artifacts/${artifactId}/download`, fallbackName),
 
+  // --- Phase 17B: Per-Workspace LSP Status ---
+  getLspStatus: (
+    jobId: string
+  ): Promise<{
+    supported: boolean;
+    servers: Array<{
+      language: "rust" | "typescript" | "python" | "go";
+      available: boolean;
+      server_name: string;
+      binary?: string;
+    }>;
+  }> => apiFetch(`/api/v1/jobs/${jobId}/lsp/status`),
+
   // --- Phase 10C: MCP Servers & Knowledge Sources ---
   listMcpServers: async (): Promise<McpServerPublic[]> => {
     const res = await apiFetch<{ servers: McpServerPublic[] }>("/api/v1/settings/mcp-servers");

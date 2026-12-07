@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use burl_agent::control::{AgentControl, ApprovalDecision};
-use burl_agent::native::{run_native_job_with_routing, NativeRuntimeUpdate};
+use burl_agent::native::{run_native_job_with_mcp, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::{ServerToWorker, WorkerToServer};
 use burl_core::{PolicyEngine, CONTROL_PLANE_SECRET_ENVS};
 use clap::Parser;
@@ -84,6 +84,7 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                     policy_rules,
                     require_approval,
                     extra_env,
+                    mcp_servers,
                 }) => {
                     break (
                         *job,
@@ -93,6 +94,7 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                         policy_rules,
                         require_approval,
                         extra_env,
+                        mcp_servers,
                     );
                 }
                 Ok(ServerToWorker::Ping) => {
@@ -131,6 +133,7 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         policy_rules,
         require_approval,
         extra_env,
+        mcp_servers,
     ) = init_payload;
 
     // Expose non-secret pipeline/MCP/knowledge env vars to workspace tools
@@ -162,12 +165,13 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     let job_clone = job.clone();
 
     let mut native_task = tokio::spawn(async move {
-        run_native_job_with_routing(
+        run_native_job_with_mcp(
             &job_clone,
             workspace_dir,
             existing_checkpoint,
             followup_prompt,
             Some(routing),
+            mcp_servers,
             update_tx,
             control,
         )

@@ -1,5 +1,7 @@
 pub mod acp;
 pub mod control;
+pub mod diagnostics;
+pub mod mcp;
 pub mod native;
 pub mod plugin;
 pub mod tools;

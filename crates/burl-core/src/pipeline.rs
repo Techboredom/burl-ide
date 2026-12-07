@@ -878,6 +878,25 @@ pub enum McpTransport {
     StreamableHttp,
 }
 
+/// Runtime connection config for an enabled MCP server (with decrypted credentials).
+/// Passed to the Native Rust Agent and headless `burl worker` for live JSON-RPC tool discovery & execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerRuntimeConfig {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerPublic {
     pub id: String,

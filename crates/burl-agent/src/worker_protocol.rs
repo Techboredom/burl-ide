@@ -1,5 +1,5 @@
 use crate::native::{NativeRoutingConfig, NativeRuntimeUpdate};
-use burl_core::{Job, PolicyRule};
+use burl_core::{Job, McpServerRuntimeConfig, PolicyRule};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -24,6 +24,9 @@ pub enum ServerToWorker {
         /// Non-secret workspace/pipeline/MCP runtime env vars to expose inside the worker process.
         #[serde(default)]
         extra_env: HashMap<String, String>,
+        /// Enabled MCP servers for live JSON-RPC tool discovery & execution inside the worker.
+        #[serde(default)]
+        mcp_servers: Vec<McpServerRuntimeConfig>,
     },
     /// Pause execution between turns / before next tool call.
     Pause,

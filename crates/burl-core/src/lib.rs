@@ -30,7 +30,7 @@ pub use job::{
 pub use pipeline::{
     render_step_prompt, starter_pipeline_templates, topological_layers,
     validate_pipeline_definition, ArtifactStorageKind, CronSchedule, EdgeCondition,
-    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpTransport, Pipeline,
+    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpServerRuntimeConfig, McpTransport, Pipeline,
     PipelineArtifact, PipelineDefinition, PipelineRun, PipelineRunDetail, PipelineRunStatus,
     PipelineStarterTemplate, PipelineStepDef, PipelineStepKind, PipelineStepRun,
     PipelineStepStatus, PipelineTriggerKind, StepDependency, StepResources,

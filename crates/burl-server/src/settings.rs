@@ -7,6 +7,7 @@ use burl_agent::resolve_binary;
 use burl_core::{
     default_policy_rules, validate_runtime_plugin, validate_runtime_plugin_id, ActorContext,
     AgentKind, BurlError, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
+    McpServerRuntimeConfig,
     McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
     RuntimePluginPublic, CONTROL_PLANE_SECRET_ENVS,
 };
@@ -2366,6 +2367,45 @@ impl SettingsService {
         self.store.delete_setting(NS_MCP_SERVERS, id).await
     }
 
+    fn mcp_stored_to_runtime(&self, rec: &McpServerStored) -> McpServerRuntimeConfig {
+        let mut env = rec.env.clone();
+        for (k, enc) in &rec.secret_env_enc {
+            if let Ok(plain) = self.decrypt_secret(enc) {
+                env.insert(k.clone(), plain);
+            }
+        }
+        let auth_header = rec
+            .auth_header_enc
+            .as_deref()
+            .and_then(|enc| self.decrypt_secret(enc).ok());
+        McpServerRuntimeConfig {
+            id: rec.id.clone(),
+            name: rec.name.clone(),
+            transport: rec.transport,
+            command: rec.command.clone(),
+            args: rec.args.clone(),
+            url: rec.url.clone(),
+            env,
+            auth_header,
+        }
+    }
+
+    /// Resolves all enabled MCP servers into decrypted `McpServerRuntimeConfig` values
+    /// for live tool discovery and execution in the Native Rust Agent (and `burl worker`).
+    pub async fn resolve_enabled_mcp_servers(&self) -> Result<Vec<McpServerRuntimeConfig>> {
+        let rows = self.store.list_settings(NS_MCP_SERVERS).await?;
+        let mut out = Vec::new();
+        for (_, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<McpServerStored>(&raw) {
+                if rec.enabled {
+                    out.push(self.mcp_stored_to_runtime(&rec));
+                }
+            }
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        Ok(out)
+    }
+
     pub async fn test_mcp_server(&self, id: &str) -> Result<IntegrationTestResult> {
         let raw = self
             .store
@@ -2376,52 +2416,42 @@ impl SettingsService {
             .map_err(|e| BurlError::Store(format!("corrupt mcp server record: {e}")))?;
 
         let started = Instant::now();
-        match rec.transport {
-            McpTransport::Stdio => {
-                let cmd = rec.command.as_deref().unwrap_or("");
-                let resolved = if cmd.trim().is_empty() { None } else { resolve_binary(AgentKind::CustomShell, Some(cmd)) };
-                let ok = resolved.is_some() || Path::new(cmd).is_file();
-                Ok(IntegrationTestResult {
-                    ok,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    message: if ok {
+        let runtime_cfg = self.mcp_stored_to_runtime(&rec);
+        let ws = std::env::temp_dir();
+        match burl_agent::mcp::McpClientManager::probe_server(&runtime_cfg, &ws).await {
+            Ok(probe) => {
+                let preview = if probe.tool_names.is_empty() {
+                    "0 tools".to_string()
+                } else {
+                    let sample: Vec<&str> = probe
+                        .tool_names
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = probe.tool_names.len().saturating_sub(sample.len());
+                    if extra > 0 {
                         format!(
-                            "Resolved stdio command '{}' ({})",
-                            cmd,
-                            resolved
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| cmd.to_string())
+                            "{} tools ({}, +{} more)",
+                            probe.tool_names.len(),
+                            sample.join(", "),
+                            extra
                         )
                     } else {
-                        format!("Command '{}' not found on PATH", cmd)
-                    },
+                        format!("{} tool(s): {}", probe.tool_names.len(), sample.join(", "))
+                    }
+                };
+                Ok(IntegrationTestResult {
+                    ok: true,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: format!("MCP handshake OK ({}) — {}", probe.server_info, preview),
                 })
             }
-            McpTransport::Sse | McpTransport::StreamableHttp => {
-                let url = rec.url.as_deref().unwrap_or("");
-                let mut req = self.http.get(url);
-                if let Some(enc) = rec.auth_header_enc.as_deref() {
-                    if let Ok(plain) = self.decrypt_secret(enc) {
-                        req = req.header("Authorization", plain);
-                    }
-                }
-                match req.timeout(Duration::from_secs(8)).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let ok = status.is_success() || status.as_u16() == 405;
-                        Ok(IntegrationTestResult {
-                            ok,
-                            latency_ms: started.elapsed().as_millis() as u64,
-                            message: format!("MCP endpoint responded with HTTP {}", status.as_u16()),
-                        })
-                    }
-                    Err(e) => Ok(IntegrationTestResult {
-                        ok: false,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        message: format!("Connection failed: {e}"),
-                    }),
-                }
-            }
+            Err(e) => Ok(IntegrationTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("MCP handshake failed: {e}"),
+            }),
         }
     }
 

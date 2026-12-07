@@ -6,6 +6,7 @@ use crate::auth::{
     SESSION_COOKIE_NAME,
 };
 use crate::forge::{self, ForgeRemoteInfo, ForgeService, UpsertForgeIntegrationRequest};
+use crate::lsp;
 use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
 use crate::oidc::OidcService;
@@ -273,6 +274,8 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/ports", get(list_job_ports))
         .route("/jobs/{id}/preview/{port}", any(preview_proxy_root))
         .route("/jobs/{id}/preview/{port}/{*path}", any(preview_proxy_path))
+        .route("/jobs/{id}/lsp/status", get(get_job_lsp_status))
+        .route("/jobs/{id}/lsp/{language}", get(job_lsp_ws))
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -3299,6 +3302,49 @@ enum TerminalClientFrame {
 // ---------------------------------------------------------------------------
 // Phase 15: Live App Preview Proxy & Listening Port Detection
 // ---------------------------------------------------------------------------
+
+async fn get_job_lsp_status(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(path) => {
+            let servers = lsp::list_available_servers(&path);
+            Ok(Json(serde_json::json!({
+                "supported": true,
+                "servers": servers,
+            })))
+        }
+        WorkspaceTarget::RemoteExec(_) => Ok(Json(serde_json::json!({
+            "supported": false,
+            "servers": [],
+        }))),
+    }
+}
+
+async fn job_lsp_ws(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path((id, language)): Path<(Uuid, String)>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let _ = load_job_for_view(&state, &actor, id).await?;
+    let ws_path = match state.manager.resolve_job_workspace_target(id).await? {
+        WorkspaceTarget::Local(path) => path,
+        WorkspaceTarget::RemoteExec(_) => {
+            return Err(ApiError::from(BurlError::InvalidRequest(
+                "LSP proxy requires a local worktree or mounted shared workspace PVC".to_string(),
+            )));
+        }
+    };
+    let (lang, cmd_spec) = lsp::prepare_lsp_session(&language, &ws_path)?;
+    let shutdown = state.shutdown_token.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown)
+    }))
+}
 
 async fn list_job_ports(
     State(state): State<AppState>,

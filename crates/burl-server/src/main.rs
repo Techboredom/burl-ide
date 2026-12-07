@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod cli;
 mod forge;
+mod lsp;
 mod manager;
 mod metrics;
 mod notify;

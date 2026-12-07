@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import CodeMirror from "@uiw/react-codemirror";
+import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { oneDark } from "@codemirror/theme-one-dark";
+import { lintGutter, setDiagnostics, type Diagnostic } from "@codemirror/lint";
+import { EditorView, hoverTooltip, keymap } from "@codemirror/view";
 import { rust } from "@codemirror/lang-rust";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
@@ -9,9 +11,12 @@ import { python } from "@codemirror/lang-python";
 import { css } from "@codemirror/lang-css";
 import { html } from "@codemirror/lang-html";
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
+  Cpu,
   FileCode2,
   FilePlus,
   Folder,
@@ -25,6 +30,13 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  LspClient,
+  lspLanguageForPath,
+  type LspDiagnostic,
+  type LspLanguage,
+  type LspServerStatus,
+} from "../lsp";
 import type { FileEntry, WorkspaceSearchMatch } from "../types";
 
 interface Props {
@@ -87,6 +99,19 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   const [searchTruncated, setSearchTruncated] = useState(false);
   const [searching, setSearching] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Phase 17B: Per-Workspace LSP Code Intelligence state
+  const cmRef = useRef<ReactCodeMirrorRef | null>(null);
+  const lspClientsRef = useRef<Map<LspLanguage, LspClient>>(new Map());
+  const lspChangeTimerRef = useRef<number | null>(null);
+  const pendingJumpRef = useRef<{ path: string; line: number; character: number } | null>(null);
+  const [lspSupported, setLspSupported] = useState(false);
+  const [lspServers, setLspServers] = useState<LspServerStatus[]>([]);
+  const [lspConnState, setLspConnState] = useState<
+    "idle" | "connecting" | "ready" | "unavailable" | "error"
+  >("idle");
+  const [activeDiags, setActiveDiags] = useState<LspDiagnostic[]>([]);
+  const [showProblems, setShowProblems] = useState(false);
 
   const isDirty = selectedPath !== null && !isBinary && content !== savedContent;
 
@@ -163,8 +188,32 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     };
   }, [jobId, sidebarMode, searchQuery]);
 
+  const jumpToPosition = useCallback((lineZeroBased: number, characterZeroBased: number) => {
+    const view = cmRef.current?.view;
+    if (!view) return false;
+    const totalLines = view.state.doc.lines;
+    const clampedLine = Math.max(1, Math.min(totalLines, lineZeroBased + 1));
+    const lineInfo = view.state.doc.line(clampedLine);
+    const pos = Math.min(lineInfo.to, lineInfo.from + Math.max(0, characterZeroBased));
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    view.focus();
+    return true;
+  }, []);
+
   const openFile = useCallback(
-    async (filePath: string) => {
+    async (filePath: string, jump?: { line: number; character: number }) => {
+      if (jump) {
+        pendingJumpRef.current = { path: filePath, line: jump.line, character: jump.character };
+      }
+      if (filePath === selectedPath && jump && !loadingFile) {
+        if (jumpToPosition(jump.line, jump.character)) {
+          pendingJumpRef.current = null;
+        }
+        return;
+      }
       setSelectedPath(filePath);
       setLoadingFile(true);
       setError(null);
@@ -180,8 +229,147 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
         setLoadingFile(false);
       }
     },
-    [jobId]
+    [jobId, selectedPath, loadingFile, jumpToPosition]
   );
+
+  // Apply deferred go-to-definition / search jump once the target file finishes rendering
+  useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || loadingFile || isBinary || selectedPath !== pending.path) return;
+    const timer = window.setTimeout(() => {
+      if (jumpToPosition(pending.line, pending.character)) {
+        pendingJumpRef.current = null;
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [selectedPath, loadingFile, isBinary, content, jumpToPosition]);
+
+  // Discover available LSP servers for this job & dispose sessions on job switch/unmount
+  useEffect(() => {
+    let cancelled = false;
+    const clients = lspClientsRef.current;
+    for (const c of clients.values()) c.dispose();
+    clients.clear();
+    setActiveDiags([]);
+    setLspConnState("idle");
+
+    api
+      .getLspStatus(jobId)
+      .then((res) => {
+        if (cancelled) return;
+        setLspSupported(res.supported);
+        setLspServers(res.servers);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLspSupported(false);
+          setLspServers([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (lspChangeTimerRef.current !== null) {
+        window.clearTimeout(lspChangeTimerRef.current);
+      }
+      for (const c of clients.values()) c.dispose();
+      clients.clear();
+    };
+  }, [jobId]);
+
+  const applyDiagnosticsToEditor = useCallback((diags: LspDiagnostic[]) => {
+    const view = cmRef.current?.view;
+    if (!view) return;
+    const doc = view.state.doc;
+    const cmDiags: Diagnostic[] = [];
+    for (const d of diags) {
+      if (doc.lines === 0) break;
+      const startLineNum = Math.max(1, Math.min(doc.lines, (d.range?.start?.line ?? 0) + 1));
+      const endLineNum = Math.max(1, Math.min(doc.lines, (d.range?.end?.line ?? startLineNum - 1) + 1));
+      const sLine = doc.line(startLineNum);
+      const eLine = doc.line(endLineNum);
+      const from = Math.min(sLine.to, sLine.from + Math.max(0, d.range?.start?.character ?? 0));
+      let to = Math.min(eLine.to, eLine.from + Math.max(0, d.range?.end?.character ?? 0));
+      if (to <= from) {
+        to = Math.min(doc.length, from + 1);
+      }
+      const severity: Diagnostic["severity"] =
+        d.severity === 1 ? "error" : d.severity === 2 ? "warning" : "info";
+      cmDiags.push({
+        from,
+        to,
+        severity,
+        source: d.source,
+        message: d.code != null ? `[${d.code}] ${d.message}` : d.message,
+      });
+    }
+    view.dispatch(setDiagnostics(view.state, cmDiags));
+  }, []);
+
+  // Connect LSP and sync document lifecycle when active file changes
+  useEffect(() => {
+    if (!selectedPath || loadingFile || isBinary) {
+      setActiveDiags([]);
+      setLspConnState("idle");
+      return;
+    }
+    const langInfo = lspLanguageForPath(selectedPath);
+    if (!langInfo || !lspSupported) {
+      setActiveDiags([]);
+      setLspConnState("idle");
+      return;
+    }
+    const srv = lspServers.find((s) => s.language === langInfo.language);
+    if (!srv?.available) {
+      setActiveDiags([]);
+      setLspConnState("unavailable");
+      return;
+    }
+
+    let client = lspClientsRef.current.get(langInfo.language);
+    if (!client) {
+      client = new LspClient(jobId, langInfo.language);
+      lspClientsRef.current.set(langInfo.language, client);
+    }
+
+    const activeClient = client;
+    setLspConnState(activeClient.getStatus() === "ready" ? "ready" : "connecting");
+
+    const unsubStatus = activeClient.onStatus((st) => {
+      if (st === "ready") setLspConnState("ready");
+      else if (st === "connecting") setLspConnState("connecting");
+      else setLspConnState("error");
+    });
+
+    const unsubDiag = activeClient.onDiagnostics((relPath, diags) => {
+      if (relPath === selectedPath) {
+        setActiveDiags(diags);
+        applyDiagnosticsToEditor(diags);
+      }
+    });
+
+    const existing = activeClient.getDiagnostics(selectedPath);
+    setActiveDiags(existing);
+    window.setTimeout(() => applyDiagnosticsToEditor(existing), 40);
+
+    void activeClient
+      .didOpen(selectedPath, langInfo.languageId, savedContent)
+      .catch(() => setLspConnState("error"));
+
+    return () => {
+      unsubStatus();
+      unsubDiag();
+    };
+  }, [
+    jobId,
+    selectedPath,
+    loadingFile,
+    isBinary,
+    lspSupported,
+    lspServers,
+    savedContent,
+    applyDiagnosticsToEditor,
+  ]);
 
   // Support external Quick File Finder (Cmd+P) jump requests
   useEffect(() => {
@@ -212,6 +400,10 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     try {
       await api.writeFile(jobId, selectedPath, content);
       setSavedContent(content);
+      const langInfo = lspLanguageForPath(selectedPath);
+      if (langInfo) {
+        lspClientsRef.current.get(langInfo.language)?.didSave(selectedPath, content);
+      }
       setStatusMsg("Saved");
       window.setTimeout(() => setStatusMsg(null), 1800);
     } catch (err) {
@@ -308,10 +500,76 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isDirty, handleSave]);
 
-  const extensions = useMemo(
-    () => (selectedPath ? languageExtensionFor(selectedPath) : []),
-    [selectedPath]
+  const triggerGotoDefinition = useCallback(
+    async (view: EditorView, pos: number) => {
+      if (!selectedPath) return;
+      const langInfo = lspLanguageForPath(selectedPath);
+      if (!langInfo) return;
+      const client = lspClientsRef.current.get(langInfo.language);
+      if (!client || client.getStatus() !== "ready") return;
+      const line = view.state.doc.lineAt(pos);
+      const target = await client.definition(selectedPath, line.number - 1, pos - line.from);
+      if (!target) {
+        setStatusMsg("No definition found");
+        window.setTimeout(() => setStatusMsg(null), 1500);
+        return;
+      }
+      await openFile(target.path, { line: target.line, character: target.character });
+    },
+    [selectedPath, openFile]
   );
+
+  const extensions = useMemo(() => {
+    if (!selectedPath) return [];
+    const base = languageExtensionFor(selectedPath);
+    const langInfo = lspLanguageForPath(selectedPath);
+    if (!langInfo) return base;
+
+    const lspHover = hoverTooltip(
+      async (view, pos) => {
+        const client = lspClientsRef.current.get(langInfo.language);
+        if (!client || client.getStatus() !== "ready") return null;
+        const line = view.state.doc.lineAt(pos);
+        const text = await client.hover(selectedPath, line.number - 1, pos - line.from);
+        if (!text) return null;
+        return {
+          pos,
+          above: true,
+          create() {
+            const dom = document.createElement("div");
+            dom.className =
+              "max-w-lg max-h-64 overflow-auto rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-zinc-200 shadow-xl whitespace-pre-wrap";
+            dom.textContent = text;
+            return { dom };
+          },
+        };
+      },
+      { hoverTime: 350 }
+    );
+
+    const lspGotoKeymap = keymap.of([
+      {
+        key: "F12",
+        run: (view) => {
+          void triggerGotoDefinition(view, view.state.selection.main.head);
+          return true;
+        },
+      },
+    ]);
+
+    const lspCmdClick = EditorView.domEventHandlers({
+      click: (event, view) => {
+        if (!(event.metaKey || event.ctrlKey)) return false;
+        const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+        if (pos == null) return false;
+        event.preventDefault();
+        void triggerGotoDefinition(view, pos);
+        return true;
+      },
+    });
+
+    return [...base, lintGutter(), lspHover, lspGotoKeymap, lspCmdClick];
+  }, [selectedPath, triggerGotoDefinition]);
 
   const groupedSearchMatches = useMemo(() => {
     const map = new Map<string, WorkspaceSearchMatch[]>();
@@ -645,7 +903,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
                     <button
                       key={`${filePath}-${m.line}-${idx}`}
                       type="button"
-                      onClick={() => void openFile(filePath)}
+                      onClick={() => void openFile(filePath, { line: Math.max(0, m.line - 1), character: 0 })}
                       className={`flex w-full items-baseline gap-1.5 rounded px-1.5 py-0.5 text-left font-mono text-[11px] transition ${
                         selectedPath === filePath
                           ? "bg-amber-500/10 text-zinc-200"
@@ -683,17 +941,75 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
             )}
           </div>
 
-          {selectedPath && !isBinary && (
-            <button
-              type="button"
-              disabled={!isDirty || saving}
-              onClick={() => void handleSave()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {saving ? "Saving…" : "Save"}
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {selectedPath && !isBinary && lspConnState !== "idle" && (() => {
+              const langInfo = lspLanguageForPath(selectedPath);
+              const srv = langInfo
+                ? lspServers.find((s) => s.language === langInfo.language)
+                : undefined;
+              const errCount = activeDiags.filter((d) => d.severity === 1).length;
+              const warnCount = activeDiags.filter((d) => d.severity === 2).length;
+              return (
+                <>
+                  {lspConnState === "ready" && (
+                    <button
+                      type="button"
+                      onClick={() => setShowProblems((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-mono transition ${
+                        errCount > 0
+                          ? "border-rose-800/70 bg-rose-950/50 text-rose-300 hover:bg-rose-950/80"
+                          : warnCount > 0
+                            ? "border-amber-800/70 bg-amber-950/50 text-amber-300 hover:bg-amber-950/80"
+                            : "border-emerald-800/60 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-950/70"
+                      }`}
+                      title="Toggle LSP diagnostics panel · Hover for docs · F12 / ⌘-Click for Go to Definition"
+                    >
+                      <Cpu className="h-3 w-3" />
+                      <span>{srv?.server_name ?? langInfo?.language}</span>
+                      {errCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 text-rose-300">
+                          <AlertCircle className="h-3 w-3" />
+                          {errCount}
+                        </span>
+                      )}
+                      {warnCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 text-amber-300">
+                          <AlertTriangle className="h-3 w-3" />
+                          {warnCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  {lspConnState === "connecting" && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-sky-800/60 bg-sky-950/40 px-2 py-0.5 font-mono text-[10.5px] text-sky-300">
+                      <Cpu className="h-3 w-3 animate-pulse" />
+                      LSP…
+                    </span>
+                  )}
+                  {lspConnState === "unavailable" && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900/70 px-2 py-0.5 font-mono text-[10.5px] text-zinc-500"
+                      title={`Install ${srv?.server_name ?? "language server"} on host for live diagnostics, hover docs, and Go to Definition`}
+                    >
+                      <Cpu className="h-3 w-3" />
+                      {srv?.server_name ?? "LSP"} not installed
+                    </span>
+                  )}
+                </>
+              );
+            })()}
+            {selectedPath && !isBinary && (
+              <button
+                type="button"
+                disabled={!isDirty || saving}
+                onClick={() => void handleSave()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saving ? "Saving…" : "Save"}
+              </button>
+            )}
+          </div>
         </div>
 
         {error && (
@@ -720,11 +1036,28 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
             </div>
           ) : (
             <CodeMirror
+              ref={cmRef}
               value={content}
               height="100%"
               theme={oneDark}
               extensions={extensions}
-              onChange={(val) => setContent(val)}
+              onChange={(val) => {
+                setContent(val);
+                if (selectedPath) {
+                  const langInfo = lspLanguageForPath(selectedPath);
+                  if (langInfo) {
+                    if (lspChangeTimerRef.current !== null) {
+                      window.clearTimeout(lspChangeTimerRef.current);
+                    }
+                    const pathSnapshot = selectedPath;
+                    lspChangeTimerRef.current = window.setTimeout(() => {
+                      void lspClientsRef.current
+                        .get(langInfo.language)
+                        ?.didChange(pathSnapshot, val);
+                    }, 250);
+                  }
+                }
+              }}
               className="h-full text-[13px]"
               basicSetup={{
                 lineNumbers: true,
@@ -734,6 +1067,60 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
             />
           )}
         </div>
+
+        {showProblems && selectedPath && !isBinary && (
+          <div className="max-h-44 shrink-0 overflow-y-auto border-t border-zinc-800 bg-zinc-950/95">
+            <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+              <span>
+                Problems · {selectedPath} ({activeDiags.length})
+              </span>
+              <span className="font-normal normal-case text-zinc-500">
+                Hover for docs · F12 / ⌘-Click for definition
+              </span>
+            </div>
+            {activeDiags.length === 0 ? (
+              <div className="px-3 py-2 text-xs text-emerald-400/90">
+                No diagnostics reported for this file.
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-800/60">
+                {activeDiags.map((d, i) => {
+                  const isErr = d.severity === 1;
+                  const isWarn = d.severity === 2;
+                  const ln = (d.range?.start?.line ?? 0) + 1;
+                  const col = (d.range?.start?.character ?? 0) + 1;
+                  return (
+                    <button
+                      key={`${ln}-${col}-${i}`}
+                      type="button"
+                      onClick={() =>
+                        jumpToPosition(d.range?.start?.line ?? 0, d.range?.start?.character ?? 0)
+                      }
+                      className="flex w-full items-start gap-2 px-3 py-1.5 text-left text-xs hover:bg-zinc-900"
+                    >
+                      {isErr ? (
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                      ) : isWarn ? (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      ) : (
+                        <Cpu className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                      )}
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-500">
+                        {ln}:{col}
+                      </span>
+                      <span className="min-w-0 flex-1 text-zinc-200">{d.message}</span>
+                      {d.code != null && (
+                        <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                          {String(d.code)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

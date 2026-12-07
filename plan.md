@@ -365,14 +365,17 @@ pub trait JobRunner: Send + Sync {
   - Implemented interactive `open_terminal` (`portable-pty` wrapping `<cli> exec -it` with automatic host worktree PTY fallback when containers have exited), non-TTY `exec_command` (`<cli> exec -i`), and `preview_endpoint` (container bridge IP inspection with loopback fallback) so `Code`, `Diff & Git`, `Terminal`, `Preview`, and Turn Git Snapshots work seamlessly across Docker and Podman.
   - Updated `JobManager` (`is_containerized_runner()`) so Native Rust Agent jobs run headless `burl worker` inside Docker/Podman containers over the authenticated WS bridge with full HITL pause/steer/approval/checkpoint parity, updated `TerminalPane.tsx` and `PreviewPane.tsx` runner labels, and added unit tests covering hardened Docker args, rootless Podman flags, loopback bridge rewriting, and container reconciliation/IP parsing.
 
-### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Planned)
+### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Completed)
 
 *Goal: Turn configured MCP servers into live callable tools for the Native Rust Agent and bring compiler-grade code intelligence to both CodeMirror 6 and the agent.*
 
-- **17A — Native Rust MCP Client in `burl-agent`:**
-  - Implement a real MCP JSON-RPC 2.0 client (stdio + Streamable HTTP / SSE) inside `crates/burl-agent` that connects to enabled `McpServerConfig` servers, discovers tools (`tools/list`), dynamically registers them into the Native Rust Agent tool loop, routes calls (`tools/call`) through the existing Phase 8 policy & HITL approval engine, and records calls in the audit trail.
-- **17B — WebSocket LSP Bridge & Agent Diagnostics Tool:**
-  - Add a lightweight per-workspace LSP proxy (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) over WebSocket feeding inline diagnostics, hover docs, and go-to-definition into CodeMirror 6, and expose a `get_diagnostics` tool to the Native Rust Agent so it catches compile/type errors immediately.
+- **17A — Native Rust MCP Client in `burl-agent` (Completed):**
+  - Added `McpServerRuntimeConfig` to `burl-core` and implemented a full MCP JSON-RPC 2.0 client in `crates/burl-agent/src/mcp.rs` (`McpClientManager`, `StdioTransport`, `StreamableHttpTransport`, `LegacySseTransport`) supporting `initialize`, `notifications/initialized`, cursor-paginated `tools/list`, and `tools/call` with `Mcp-Session-Id` tracking, SSE/JSON response parsing, secret env stripping, and sanitized unique tool names (`mcp__<server>__<tool>`).
+  - Wired `SettingsService::resolve_enabled_mcp_servers` into `JobManager` and `ServerToWorker::Init` (`burl worker`) so enabled MCP servers connect automatically at the start of every Native Rust Agent run (local, Docker/Podman, or K8s), upgraded `test_mcp_server` to run a real live MCP handshake + tool discovery probe, and routed all MCP tool calls through the Phase 8 policy guardrail (`mcp:<server>:<tool>`), HITL approval gates, and `AuditCommandCapture` audit trail.
+- **17B — WebSocket LSP Bridge & Agent Diagnostics Tool (Completed):**
+  - Added `crates/burl-agent/src/diagnostics.rs` and exposed read-only `get_diagnostics` to the Native Rust Agent (and sub-agents), auto-detecting and running `cargo check --message-format=json`, `tsc --noEmit`, `pyright` / `ruff` / `py_compile`, and `go vet` with structured error/warning reporting.
+  - Added per-workspace WebSocket LSP proxy in `crates/burl-server/src/lsp.rs` (`GET /api/v1/jobs/{id}/lsp/status` and `GET /api/v1/jobs/{id}/lsp/{language}`) bridging `rust-analyzer`, `typescript-language-server`, `pyright-langserver`/`basedpyright`/`pylsp`, and `gopls` with exact `Content-Length` framing, control-plane secret scrubbing, and bidirectional `file:///workspace` virtual URI rewriting (with traversal guards).
+  - Added `web/src/lsp.ts` and wired CodeMirror 6 (`CodeExplorerPane.tsx`) with live `@codemirror/lint` inline diagnostics & gutter markers, a clickable bottom Problems drawer, hover tooltips (`textDocument/hover`), and `F12` / `⌘-Click` Go to Definition (`textDocument/definition`).
 
 ### Phase 18 — Parallel "Best-of-N" / Model Arena Runs (Planned)
 

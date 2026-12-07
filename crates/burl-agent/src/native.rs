@@ -1,11 +1,12 @@
 use crate::control::AgentControl;
+use crate::mcp::McpClientManager;
 use crate::tools::{
     execute_tool, is_file_mutating_tool, is_parallel_read_only_tool, is_read_only_tool,
     read_only_tool_definitions, resolve_jailed_path, tool_definitions, truncate_utf8,
 };
 use burl_core::{
-    sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job, NoticeLevel,
-    PolicyAction, PolicyDecision, Result,
+    sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job,
+    McpServerRuntimeConfig, NoticeLevel, PolicyAction, PolicyDecision, Result,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -365,6 +366,32 @@ pub async fn run_native_job_with_routing(
     followup_prompt: Option<String>,
     routing_override: Option<NativeRoutingConfig>,
     update_tx: mpsc::Sender<NativeRuntimeUpdate>,
+    control: AgentControl,
+) -> Result<()> {
+    run_native_job_with_mcp(
+        job,
+        workspace_dir,
+        existing_checkpoint,
+        followup_prompt,
+        routing_override,
+        Vec::new(),
+        update_tx,
+        control,
+    )
+    .await
+}
+
+/// Runs (or resumes) the built-in Rust coding agent loop with live MCP server connections,
+/// Phase 11 routing/streaming/sub-agents, and Phase 17 diagnostics & MCP tool execution.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_native_job_with_mcp(
+    job: &Job,
+    workspace_dir: PathBuf,
+    existing_checkpoint: Option<String>,
+    followup_prompt: Option<String>,
+    routing_override: Option<NativeRoutingConfig>,
+    mcp_servers: Vec<McpServerRuntimeConfig>,
+    update_tx: mpsc::Sender<NativeRuntimeUpdate>,
     mut control: AgentControl,
 ) -> Result<()> {
     let routing = match routing_override {
@@ -447,9 +474,36 @@ pub async fn run_native_job_with_routing(
             .await;
     }
 
-    let system_prompt =
+    let (mcp_manager, mcp_notices) =
+        McpClientManager::connect_all(&mcp_servers, &workspace_dir).await;
+    for notice in &mcp_notices {
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                level: if notice.ok {
+                    NoticeLevel::Info
+                } else {
+                    NoticeLevel::Warn
+                },
+                message: notice.message.clone(),
+            }))
+            .await;
+    }
+
+    let mut system_prompt =
         build_system_prompt(&workspace_dir, &routing, project_instructions.as_ref());
-    let tools = tool_definitions();
+    if mcp_manager.has_tools() {
+        let mcp_list: Vec<String> = mcp_manager
+            .tools()
+            .iter()
+            .map(|t| format!("- `{}` (server: {})", t.qualified_name, t.server_name))
+            .collect();
+        system_prompt.push_str(&format!(
+            "\n\nConnected MCP Tools (subject to workspace policy & approvals):\n{}",
+            mcp_list.join("\n")
+        ));
+    }
+    let mut tools = tool_definitions();
+    tools.extend(mcp_manager.tool_definitions());
     let compact_threshold = routing
         .compact_threshold_tokens
         .unwrap_or(DEFAULT_COMPACT_THRESHOLD_TOKENS);
@@ -760,8 +814,10 @@ pub async fn run_native_job_with_routing(
             let is_cmd_tool = call.name == "run_command";
             let is_fetch_tool = call.name == "web_fetch";
             let is_file_tool = is_file_mutating_tool(&call.name);
+            let mcp_tool_def = mcp_manager.lookup(&call.name).cloned();
+            let is_mcp_tool = mcp_tool_def.is_some();
 
-            // Evaluate Phase 8C pre-execution command & path policy guardrails
+            // Evaluate Phase 8C pre-execution command, path & MCP policy guardrails
             let policy_decision: Option<PolicyDecision> = if is_cmd_tool {
                 let cmd_str = call
                     .input
@@ -776,6 +832,13 @@ pub async fn run_native_job_with_routing(
                         .policy
                         .evaluate_command(&format!("web_fetch {url_str}")),
                 )
+            } else if let Some(ref mdef) = mcp_tool_def {
+                let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
+                let args_preview: String = compact_args.chars().take(180).collect();
+                Some(control.policy.evaluate_command(&format!(
+                    "mcp:{}:{} {}",
+                    mdef.server_name, mdef.tool_name, args_preview
+                )))
             } else if is_file_tool {
                 let path_str = call.input.get("path").and_then(Value::as_str).unwrap_or("");
                 Some(control.policy.evaluate_path(path_str))
@@ -826,7 +889,7 @@ pub async fn run_native_job_with_routing(
                 (msg, true, ApprovalOutcome::PolicyDenied)
             } else {
                 let needs_approval = (control.require_approval
-                    && (is_file_tool || is_cmd_tool || is_fetch_tool))
+                    && (is_file_tool || is_cmd_tool || is_fetch_tool || is_mcp_tool))
                     || policy_action == Some(PolicyAction::RequireApproval);
 
                 if needs_approval {
@@ -873,7 +936,13 @@ pub async fn run_native_job_with_routing(
                                 save_checkpoint(&update_tx, &checkpoint).await;
                                 return Err(BurlError::Agent("Native agent cancelled".to_string()));
                             }
-                            res = execute_tool(&workspace_dir, &call.name, &call.input) => res,
+                            res = async {
+                                if is_mcp_tool {
+                                    mcp_manager.call_tool(&call.name, &call.input).await
+                                } else {
+                                    execute_tool(&workspace_dir, &call.name, &call.input).await
+                                }
+                            } => res,
                         };
                         (out, err, ApprovalOutcome::Approved)
                     }
@@ -890,7 +959,13 @@ pub async fn run_native_job_with_routing(
                             save_checkpoint(&update_tx, &checkpoint).await;
                             return Err(BurlError::Agent("Native agent cancelled".to_string()));
                         }
-                        res = execute_tool(&workspace_dir, &call.name, &call.input) => res,
+                        res = async {
+                            if is_mcp_tool {
+                                mcp_manager.call_tool(&call.name, &call.input).await
+                            } else {
+                                execute_tool(&workspace_dir, &call.name, &call.input).await
+                            }
+                        } => res,
                     };
                     (out, err, ApprovalOutcome::Auto)
                 }
@@ -909,18 +984,28 @@ pub async fn run_native_job_with_routing(
                 .await;
 
             // Emit structured audit trail captures
-            if is_cmd_tool || is_fetch_tool {
+            if is_cmd_tool || is_fetch_tool || is_mcp_tool {
                 let cmd_str = if is_cmd_tool {
                     call.input
                         .get("command")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string()
-                } else {
+                } else if is_fetch_tool {
                     format!(
                         "web_fetch {}",
                         call.input.get("url").and_then(Value::as_str).unwrap_or("")
                     )
+                } else if let Some(ref mdef) = mcp_tool_def {
+                    let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
+                    format!(
+                        "mcp:{}:{} {}",
+                        mdef.server_name,
+                        mdef.tool_name,
+                        truncate_excerpt(&compact_args, 512)
+                    )
+                } else {
+                    call.name.clone()
                 };
                 let exit_code = if matches!(
                     approval_outcome,

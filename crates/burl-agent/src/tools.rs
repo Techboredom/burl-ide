@@ -123,6 +123,7 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "grep_search"
             | "git_status"
             | "git_diff"
+            | "get_diagnostics"
             | "web_fetch"
     )
 }
@@ -211,6 +212,17 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
                     "path": { "type": "string", "description": "Optional relative file or directory path to filter diff" },
                     "staged": { "type": "boolean", "description": "Show staged (--cached) diff instead of working tree diff" },
                     "stat": { "type": "boolean", "description": "Show diffstat summary instead of full patch" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_diagnostics",
+            "description": "Run compiler and type-checker diagnostics (Rust cargo check, TypeScript tsc, Python pyright/ruff, Go vet) across the workspace or for a specific file/directory. Use after editing code to catch compile or type errors immediately.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional relative file or directory path to focus diagnostics on" },
+                    "language": { "type": "string", "description": "Optional language override: rust, typescript, python, go, or auto (default)" }
                 }
             }
         }),
@@ -336,6 +348,10 @@ pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value)
         "grep_search" => tool_grep_search(workspace_root, input),
         "git_status" => tool_git_status(workspace_root, input).await,
         "git_diff" => tool_git_diff(workspace_root, input).await,
+        "get_diagnostics" => {
+            let (out, is_err) = crate::diagnostics::run_get_diagnostics(workspace_root, input).await;
+            return (truncate_utf8(&out, MAX_OUTPUT_BYTES, "\n… [truncated]"), is_err);
+        }
         "web_fetch" => tool_web_fetch(input).await,
         "run_command" => tool_run_command(workspace_root, input).await,
         other => Err(BurlError::Agent(format!("unknown tool: {other}"))),

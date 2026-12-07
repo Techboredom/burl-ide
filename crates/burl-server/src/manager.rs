@@ -2021,6 +2021,11 @@ impl JobManager {
             .settings
             .resolve_native_routing(job.model.as_deref())
             .await;
+        let mcp_servers = self
+            .settings
+            .resolve_enabled_mcp_servers()
+            .await
+            .unwrap_or_default();
 
         let use_worker_bridge = self.is_containerized_runner()
             || std::env::var("BURL_NATIVE_WORKER_MODE")
@@ -2061,6 +2066,7 @@ impl JobManager {
                 policy_rules: policy.rules().to_vec(),
                 require_approval: job.require_approval,
                 extra_env: job_extra_env.clone(),
+                mcp_servers: mcp_servers.clone(),
             };
 
             // Forward local/cluster HITL control channels (pause, steer, cancel) over WS bridge
@@ -2256,12 +2262,13 @@ impl JobManager {
             let job_clone = job.clone();
             let ws_path = handle.path.clone();
             tokio::spawn(async move {
-                burl_agent::native::run_native_job_with_routing(
+                burl_agent::native::run_native_job_with_mcp(
                     &job_clone,
                     ws_path,
                     resume_checkpoint,
                     followup_prompt,
                     routing_override,
+                    mcp_servers,
                     tx,
                     control,
                 )
