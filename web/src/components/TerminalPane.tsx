@@ -17,6 +17,30 @@ export function TerminalPane({ jobId, runner }: Props) {
   );
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const isK8s = runner === "k8s-pod";
+  const isDocker = runner === "docker";
+  const isPodman = runner === "podman";
+
+  const shellLabel = isK8s
+    ? "Kubernetes Pod Exec Shell"
+    : isDocker
+      ? "Docker Container Exec Shell"
+      : isPodman
+        ? "Podman Container Exec Shell"
+        : "Workspace PTY Shell";
+
+  const shellSubtitle = isK8s
+    ? "(interactive pods/exec in container 'agent')"
+    : isDocker
+      ? "(interactive docker exec; falls back to host worktree PTY when stopped)"
+      : isPodman
+        ? "(interactive podman exec; falls back to host worktree PTY when stopped)"
+        : "(persistent & multi-client attachable)";
+
+  const reconnectTitle = isK8s
+    ? "Reconnect Pod exec session"
+    : isDocker || isPodman
+      ? "Reconnect container exec / PTY session"
+      : "Reconnect PTY session";
 
   useEffect(() => {
     const container = containerRef.current;
@@ -107,14 +131,8 @@ export function TerminalPane({ jobId, runner }: Props) {
       <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-2 text-zinc-300">
           <TerminalIcon className="h-3.5 w-3.5 text-amber-400" />
-          <span className="font-medium">
-            {isK8s ? "Kubernetes Pod Exec Shell" : "Workspace PTY Shell"}
-          </span>
-          <span className="text-[11px] text-zinc-500">
-            {isK8s
-              ? "(interactive pods/exec in container 'agent')"
-              : "(persistent & multi-client attachable)"}
-          </span>
+          <span className="font-medium">{shellLabel}</span>
+          <span className="text-[11px] text-zinc-500">{shellSubtitle}</span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -147,7 +165,7 @@ export function TerminalPane({ jobId, runner }: Props) {
             type="button"
             onClick={() => setReconnectNonce((n) => n + 1)}
             className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title={isK8s ? "Reconnect Pod exec session" : "Reconnect PTY session"}
+            title={reconnectTitle}
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>

@@ -341,7 +341,14 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
             <h3 className="text-sm font-semibold text-zinc-100">Live App Preview</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
               Inspect web apps, APIs, and dev servers running inside this job&apos;s{" "}
-              {runnerName === "k8s" ? "Kubernetes Pod" : "local worktree or Terminal"} over an
+              {runnerName === "k8s-pod"
+                ? "Kubernetes Pod"
+                : runnerName === "docker"
+                  ? "Docker container"
+                  : runnerName === "podman"
+                    ? "Podman container"
+                    : "local worktree or Terminal"}{" "}
+              over an
               authenticated HTTP &amp; WebSocket (HMR) proxy.
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">

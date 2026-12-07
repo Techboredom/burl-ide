@@ -4,6 +4,7 @@ members = [
     "crates/burl-core",
     "crates/burl-store",
     "crates/burl-runner-local",
+    "crates/burl-runner-container",
     "crates/burl-runner-k8s",
     "crates/burl-agent",
     "crates/burl-server",

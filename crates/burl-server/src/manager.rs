@@ -20,6 +20,7 @@ use burl_core::{
     RemoteTerminal, Result, ResumeJobRequest, RewindJobRequest, RunSpec, RunningProcess,
     RuntimePluginProtocol, SteerJobRequest, TurnCheckpointInfo, WorkspaceHandle,
 };
+use burl_runner_container::ContainerRunner;
 use burl_runner_k8s::workspace_subpath_for_job;
 use burl_runner_local::LocalWorktreeRunner;
 use burl_store::{
@@ -50,6 +51,7 @@ pub enum WorkspaceTarget {
 pub struct JobManagerConfig {
     pub runner_name: &'static str,
     pub local_runner: Option<Arc<LocalWorktreeRunner>>,
+    pub container_runner: Option<Arc<ContainerRunner>>,
     pub k8s_pvc_mount_path: Option<PathBuf>,
     pub default_repo_path: PathBuf,
     pub repos_dir: PathBuf,
@@ -100,6 +102,7 @@ pub struct JobManager {
     store: JobStore,
     runner: Arc<dyn JobRunner>,
     local_runner: Option<Arc<LocalWorktreeRunner>>,
+    container_runner: Option<Arc<ContainerRunner>>,
     runner_name: &'static str,
     k8s_pvc_mount_path: Option<PathBuf>,
     pty: Arc<PtyManager>,
@@ -152,6 +155,7 @@ impl JobManager {
             store,
             runner,
             local_runner: config.local_runner,
+            container_runner: config.container_runner,
             runner_name: config.runner_name,
             k8s_pvc_mount_path: config.k8s_pvc_mount_path,
             pty,
@@ -270,7 +274,7 @@ impl JobManager {
             );
         }
 
-        let min_age_secs = if self.store.is_cluster_backed() || self.runner_name == "k8s-pod" {
+        let min_age_secs = if self.store.is_cluster_backed() || self.is_containerized_runner() {
             Some(60)
         } else {
             None
@@ -456,19 +460,28 @@ impl JobManager {
         }
 
         let mut worktrees_pruned = 0usize;
-        if let Some(local_runner) = &self.local_runner {
+        if self.local_runner.is_some() || self.container_runner.is_some() {
             match self.store.list_jobs().await {
                 Ok(jobs) => {
                     let known: HashSet<Uuid> = jobs.into_iter().map(|j| j.id).collect();
-                    worktrees_pruned = local_runner.gc_orphaned_worktrees(&known).await;
-                    if worktrees_pruned > 0 {
-                        self.metrics
-                            .add_gc_worktrees_pruned(worktrees_pruned as u64);
-                        info!(worktrees_pruned, "GC pruned orphaned local worktrees");
+                    if let Some(container_runner) = &self.container_runner {
+                        let containers_pruned =
+                            container_runner.gc_orphaned_containers(&known).await;
+                        if containers_pruned > 0 {
+                            info!(containers_pruned, "GC pruned orphaned containers");
+                        }
+                    }
+                    if let Some(local_runner) = &self.local_runner {
+                        worktrees_pruned = local_runner.gc_orphaned_worktrees(&known).await;
+                        if worktrees_pruned > 0 {
+                            self.metrics
+                                .add_gc_worktrees_pruned(worktrees_pruned as u64);
+                            info!(worktrees_pruned, "GC pruned orphaned local worktrees");
+                        }
                     }
                 }
                 Err(e) => {
-                    warn!(error = %e, "orphan worktree GC failed to list known jobs");
+                    warn!(error = %e, "orphan worktree/container GC failed to list known jobs");
                 }
             }
         }
@@ -515,8 +528,11 @@ impl JobManager {
             tok.cancel();
         }
 
-        if self.runner_name == "k8s-pod" {
-            info!("k8s-pod mode: leaving active agent Pods running for startup reconciliation");
+        if self.is_containerized_runner() {
+            info!(
+                runner = self.runner_name,
+                "containerized runner mode: leaving active agent containers/Pods running for startup reconciliation"
+            );
             return;
         }
 
@@ -576,6 +592,10 @@ impl JobManager {
 
     pub fn runner_name(&self) -> &'static str {
         self.runner_name
+    }
+
+    pub fn is_containerized_runner(&self) -> bool {
+        matches!(self.runner_name, "k8s-pod" | "docker" | "podman")
     }
 
     pub fn notifier(&self) -> &Notifier {
@@ -902,10 +922,10 @@ impl JobManager {
             req.agent
         };
 
-        if self.runner_name == "k8s-pod" && effective_agent == AgentKind::Acp {
+        if self.is_containerized_runner() && effective_agent == AgentKind::Acp {
             return Err(BurlError::InvalidRequest(format!(
-                "agent '{}' executes on the control-plane host and is disabled in k8s-pod mode; select Native Rust Agent or a containerized CLI agent",
-                effective_agent
+                "agent '{}' executes on the control-plane host and is disabled in {} mode; select Native Rust Agent or a containerized CLI agent",
+                effective_agent, self.runner_name
             )));
         }
 
@@ -984,9 +1004,10 @@ impl JobManager {
                     "runtime plugin '{pid}' is disabled"
                 )));
             }
-            if self.runner_name == "k8s-pod" && plugin.def.protocol == RuntimePluginProtocol::Acp {
+            if self.is_containerized_runner() && plugin.def.protocol == RuntimePluginProtocol::Acp {
                 return Err(BurlError::InvalidRequest(format!(
-                    "ACP runtime plugin '{pid}' executes on the control-plane host and is disabled in k8s-pod mode"
+                    "ACP runtime plugin '{pid}' executes on the control-plane host and is disabled in {} mode",
+                    self.runner_name
                 )));
             }
         }
@@ -2001,7 +2022,7 @@ impl JobManager {
             .resolve_native_routing(job.model.as_deref())
             .await;
 
-        let use_worker_bridge = self.runner_name == "k8s-pod"
+        let use_worker_bridge = self.is_containerized_runner()
             || std::env::var("BURL_NATIVE_WORKER_MODE")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "subprocess" | "remote"));
@@ -2096,10 +2117,11 @@ impl JobManager {
                 );
             }
 
-            let status_note = if self.runner_name == "k8s-pod" {
-                "Native Rust agent worker Pod running".to_string()
-            } else {
-                "Native Rust agent headless worker running".to_string()
+            let status_note = match self.runner_name {
+                "k8s-pod" => "Native Rust agent worker Pod running".to_string(),
+                "docker" => "Native Rust agent Docker worker running".to_string(),
+                "podman" => "Native Rust agent Podman worker running".to_string(),
+                _ => "Native Rust agent headless worker running".to_string(),
             };
             let _ = self
                 .transition_status(
@@ -2117,7 +2139,7 @@ impl JobManager {
             let extra_env_clone = job_extra_env.clone();
             let control_url = self.control_plane_url.clone();
             tokio::spawn(async move {
-                let res = if mgr.runner_name == "k8s-pod" {
+                let res = if mgr.is_containerized_runner() {
                     let mut env_vars = HashMap::new();
                     for (k, v) in &extra_env_clone {
                         if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
@@ -2162,12 +2184,12 @@ impl JobManager {
                                     match exit {
                                         Ok(Ok(Some(0))) => Ok(()),
                                         Ok(Ok(code)) => Err(BurlError::Agent(format!(
-                                            "burl worker Pod exited with code {:?}{}",
+                                            "burl worker container/Pod exited with code {:?}{}",
                                             code,
                                             if diag.trim().is_empty() { String::new() } else { format!(": {}", diag.trim()) }
                                         ))),
                                         Ok(Err(e)) => Err(e),
-                                        Err(_) => Err(BurlError::Agent("worker Pod exit monitor dropped".to_string())),
+                                        Err(_) => Err(BurlError::Agent("worker container/Pod exit monitor dropped".to_string())),
                                     }
                                 }
                             };
@@ -2514,7 +2536,7 @@ impl JobManager {
         plugin: Option<ResolvedRuntimePlugin>,
     ) {
         let job_id = job.id;
-        let resolve_locally = self.runner_name != "k8s-pod";
+        let resolve_locally = !self.is_containerized_runner();
         let runtime_cfg = if plugin.is_none() {
             self.settings.resolve_runtime_config(job.agent).await
         } else {

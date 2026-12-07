@@ -353,16 +353,17 @@ pub trait JobRunner: Send + Sync {
 - **15B — Embedded Browser IDE Preview Tab (Completed):**
   - Added `PreviewPane.tsx` and wired the **Preview** tab into `App.tsx` (full view, split view alongside Timeline, and Command Palette) with automatic & on-demand port scanning, detected port chips (`job`/`pty`/`pod`/`local`), manual port entry, URL path bar, reload, open-in-new-tab, and Desktop / Tablet (`768×1024`) / Mobile (`390×844`) responsive viewport toggles.
 
-### Phase 16 — Docker & Podman Container Runner (`burl-runner-container`) (Planned)
+### Phase 16 — Docker & Podman Container Runner (`burl-runner-container`) (Completed)
 
 *Goal: Provide lightweight, hardened OCI container isolation (including rootless, daemonless Podman) for single-server, workstation, and homelab deployments without requiring a full Kubernetes cluster.*
 
-- **16A — `burl-runner-container` Crate (Docker & Podman Engines) & Hardened Lifecycle:**
-  - Implement `ContainerRunner` behind the `JobRunner` trait supporting both `--runner docker` and `--runner podman` (with optional `--container-cli` binary override for compatible OCI CLIs like `nerdctl`), sharing a unified OCI container lifecycle while handling engine-specific ergonomics:
-    - **Hardened defaults:** per-job / per-plugin container images, `--cap-drop=ALL`, `--security-opt no-new-privileges`, configurable `--memory`, `--cpus`, `--pids-limit`, optional `--network=none` sandboxing, isolated git worktree bind mounts, and startup container reconciliation/GC (`burl.job_id` labels).
-    - **Podman first-class support:** rootless/daemonless execution (no root daemon socket required), automatic `--userns=keep-id` UID/GID mapping so workspace files retain host ownership, configurable SELinux bind-mount relabeling (`:Z` / `:z`), and `host.containers.internal` control-plane bridge routing.
-- **16B — Interactive Container PTY (`exec`) & Containerized `burl worker` Support:**
-  - Wire interactive `open_terminal` and non-TTY `exec_command` via `<engine> exec` for full `Code`, `Diff & Git`, and `Terminal` parity across both Docker and Podman, and support running headless `burl worker` inside containers over the authenticated WS bridge.
+- **16A — `burl-runner-container` Crate (Docker & Podman Engines) & Hardened Lifecycle (Completed):**
+  - Added workspace crate `crates/burl-runner-container` implementing `ContainerRunner` (`ContainerEngine::Docker` & `ContainerEngine::Podman`, `ContainerRunnerConfig`) behind `JobRunner`, wired into `burl serve` via `--runner docker` and `--runner podman` plus `--container-image`, `--container-cli` (e.g. `nerdctl`), `--container-network`, `--container-memory`, `--container-cpus`, `--container-pids-limit`, `--container-selinux-relabel` (`Z`/`z`), and `--podman-no-userns-keep-id`.
+  - **Hardened OCI defaults:** `--init`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, configurable `--memory`/`--cpus`/`--pids-limit`/`--network`, `CONTROL_PLANE_SECRET_ENVS` stripping, secret-safe `-e KEY` env passing (keeping secret values out of host `ps` argv), host git worktree provisioning via embedded `LocalWorktreeRunner` mounted at `/workspace` (with matching parent `.git` mount for worktree git operations and optional `/artifacts` mount), `burl.managed-by`/`burl.job_id`/`burl.engine` container labels, startup CLI verification (`verify_cli`), container reconciliation/re-attachment (`reconcile` + `attach_running`), and periodic orphan container GC (`gc_orphaned_containers`).
+  - **First-class rootless Podman support:** daemonless execution without a root daemon socket, automatic `--userns=keep-id` host UID/GID preservation, optional SELinux `:Z`/`:z` bind-mount relabeling, and automatic loopback control-plane URL rewriting to `host.containers.internal` (Podman) / `host.docker.internal` (Docker with `--add-host=host.docker.internal:host-gateway`).
+- **16B — Interactive Container PTY (`exec`), Preview Routing & Containerized `burl worker` Support (Completed):**
+  - Implemented interactive `open_terminal` (`portable-pty` wrapping `<cli> exec -it` with automatic host worktree PTY fallback when containers have exited), non-TTY `exec_command` (`<cli> exec -i`), and `preview_endpoint` (container bridge IP inspection with loopback fallback) so `Code`, `Diff & Git`, `Terminal`, `Preview`, and Turn Git Snapshots work seamlessly across Docker and Podman.
+  - Updated `JobManager` (`is_containerized_runner()`) so Native Rust Agent jobs run headless `burl worker` inside Docker/Podman containers over the authenticated WS bridge with full HITL pause/steer/approval/checkpoint parity, updated `TerminalPane.tsx` and `PreviewPane.tsx` runner labels, and added unit tests covering hardened Docker args, rootless Podman flags, loopback bridge rewriting, and container reconciliation/IP parsing.
 
 ### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Planned)
 

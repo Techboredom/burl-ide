@@ -41,6 +41,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
 use burl_core::{JobRunner, Role};
+use burl_runner_container::{ContainerEngine, ContainerRunner, ContainerRunnerConfig};
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
 use burl_runner_local::LocalWorktreeRunner;
 use burl_store::JobStore;
@@ -80,15 +81,17 @@ enum Commands {
     Logs(cli::LogsArgs),
     /// Cancel a queued or running job
     Cancel(cli::CancelArgs),
-    /// Attach an interactive terminal to a job's PTY or Kubernetes Pod shell
+    /// Attach an interactive terminal to a job's PTY, Docker/Podman container, or Kubernetes Pod shell
     Attach(cli::AttachArgs),
-    /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods)
+    /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods and Docker/Podman containers)
     Worker(worker::WorkerArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunnerMode {
     Local,
+    Docker,
+    Podman,
     K8s,
 }
 
@@ -111,7 +114,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Execution runner backend: `local` (git worktrees) or `k8s` (Kubernetes Pods)
+    /// Execution runner backend: `local` (git worktrees), `docker` (Docker containers), `podman` (Podman containers), or `k8s` (Kubernetes Pods)
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
 
@@ -210,6 +213,43 @@ struct ServeArgs {
     /// minus Burl's own port and sensitive database/infrastructure ports.
     #[arg(long, env = "BURL_PREVIEW_ALLOW_PORTS")]
     preview_allow_ports: Option<String>,
+
+    // --- Docker & Podman Container Runner options (Phase 16) ---
+    /// Default OCI container image for `--runner docker` / `--runner podman` jobs
+    #[arg(
+        long,
+        env = "BURL_CONTAINER_IMAGE",
+        default_value = "ghcr.io/burl-dev/burl-agent:latest"
+    )]
+    container_image: String,
+
+    /// Optional explicit container CLI binary override (e.g. `nerdctl`, `/opt/podman/bin/podman`)
+    #[arg(long, env = "BURL_CONTAINER_CLI")]
+    container_cli: Option<String>,
+
+    /// Optional container network mode (e.g. `none`, `bridge`, `slirp4netns`, or custom network)
+    #[arg(long, env = "BURL_CONTAINER_NETWORK")]
+    container_network: Option<String>,
+
+    /// Optional container memory limit passed to `--memory` (e.g. `4g`)
+    #[arg(long, env = "BURL_CONTAINER_MEMORY")]
+    container_memory: Option<String>,
+
+    /// Optional container CPU limit passed to `--cpus` (e.g. `2`)
+    #[arg(long, env = "BURL_CONTAINER_CPUS")]
+    container_cpus: Option<String>,
+
+    /// Maximum PIDs inside each agent container (`--pids-limit`)
+    #[arg(long, env = "BURL_CONTAINER_PIDS_LIMIT", default_value_t = 512)]
+    container_pids_limit: u32,
+
+    /// Optional SELinux bind-mount relabel suffix (`Z` for private or `z` for shared)
+    #[arg(long, env = "BURL_CONTAINER_SELINUX_RELABEL")]
+    container_selinux_relabel: Option<String>,
+
+    /// Disable automatic `--userns=keep-id` when using `--runner podman`
+    #[arg(long, env = "BURL_PODMAN_NO_USERNS_KEEP_ID", default_value_t = false)]
+    podman_no_userns_keep_id: bool,
 
     // --- Kubernetes Runner options ---
     /// Kubernetes namespace for spawned agent Pods
@@ -626,20 +666,118 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     };
 
-    let (runner, local_runner, runner_name): (
-        Arc<dyn JobRunner>,
-        Option<Arc<LocalWorktreeRunner>>,
-        &'static str,
-    ) = match args.runner {
+    let k8s_pvc_mount_path = args
+        .k8s_pvc_mount_path
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let artifacts_base_dir = args
+        .artifacts_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| k8s_pvc_mount_path.as_ref().map(|p| p.join("artifacts")))
+        .unwrap_or_else(|| args.data_dir.join("artifacts"));
+
+    struct InitializedRunner {
+        runner: Arc<dyn JobRunner>,
+        local_runner: Option<Arc<LocalWorktreeRunner>>,
+        container_runner: Option<Arc<ContainerRunner>>,
+        runner_name: &'static str,
+    }
+
+    let InitializedRunner {
+        runner,
+        local_runner,
+        container_runner,
+        runner_name,
+    } = match args.runner {
         RunnerMode::Local => {
             std::fs::create_dir_all(&args.data_dir)?;
             let worktrees_dir = args.data_dir.join("worktrees");
             let lr = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
-            (
-                Arc::clone(&lr) as Arc<dyn JobRunner>,
-                Some(lr),
-                "local-worktree",
-            )
+            InitializedRunner {
+                runner: Arc::clone(&lr) as Arc<dyn JobRunner>,
+                local_runner: Some(lr),
+                container_runner: None,
+                runner_name: "local-worktree",
+            }
+        }
+        RunnerMode::Docker | RunnerMode::Podman => {
+            let engine = if args.runner == RunnerMode::Podman {
+                ContainerEngine::Podman
+            } else {
+                ContainerEngine::Docker
+            };
+            std::fs::create_dir_all(&args.data_dir)?;
+            std::fs::create_dir_all(&artifacts_base_dir)?;
+            let worktrees_dir = args.data_dir.join("worktrees");
+            let cfg = ContainerRunnerConfig {
+                engine,
+                cli_binary: args
+                    .container_cli
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                image: args.container_image.clone(),
+                worktree_root: worktrees_dir,
+                network: args
+                    .container_network
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                memory_limit: args
+                    .container_memory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                cpu_limit: args
+                    .container_cpus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                pids_limit: (args.container_pids_limit > 0).then_some(args.container_pids_limit),
+                selinux_relabel: args
+                    .container_selinux_relabel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                podman_userns_keep_id: !args.podman_no_userns_keep_id,
+                add_host_gateway: true,
+                artifacts_dir: Some(artifacts_base_dir.clone()),
+            };
+            let cr = Arc::new(ContainerRunner::new(cfg)?);
+            let cli_version = cr.verify_cli().await?;
+            info!(
+                engine = engine.as_str(),
+                cli = cr.cli_bin(),
+                version = %cli_version,
+                image = %args.container_image,
+                "initialized OCI container runner"
+            );
+            if args.host.is_loopback()
+                && args
+                    .control_plane_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+            {
+                warn!(
+                    host = %args.host,
+                    gateway = engine.host_gateway_hostname(),
+                    "container runner bound to loopback; on Linux, containerized 'burl worker' may require --host 0.0.0.0 (with --token or OIDC) or an explicit --control-plane-url"
+                );
+            }
+            let lr = cr.local_worktrees();
+            InitializedRunner {
+                runner: Arc::clone(&cr) as Arc<dyn JobRunner>,
+                local_runner: Some(lr),
+                container_runner: Some(cr),
+                runner_name: engine.as_str(),
+            }
         }
         RunnerMode::K8s => {
             let cfg = K8sRunnerConfig {
@@ -659,11 +797,12 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 image = %cfg.image,
                 "initializing Kubernetes Pod runner"
             );
-            (
-                Arc::new(K8sPodRunner::try_default(cfg).await?),
-                None,
-                "k8s-pod",
-            )
+            InitializedRunner {
+                runner: Arc::new(K8sPodRunner::try_default(cfg).await?),
+                local_runner: None,
+                container_runner: None,
+                runner_name: "k8s-pod",
+            }
         }
     };
 
@@ -671,10 +810,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
-
-    let k8s_pvc_mount_path = args
-        .k8s_pvc_mount_path
-        .filter(|p| !p.as_os_str().is_empty());
 
     let webhook_url = args
         .webhook_url
@@ -786,11 +921,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let pty = PtyManager::new();
     let store_backend = store.backend_name();
     let notifications_enabled = notifier.is_enabled();
-    let artifacts_base_dir = args
-        .artifacts_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| k8s_pvc_mount_path.as_ref().map(|p| p.join("artifacts")))
-        .unwrap_or_else(|| args.data_dir.join("artifacts"));
     let s3_cfg = match (
         args.s3_bucket.as_deref().map(str::trim).filter(|v| !v.is_empty()),
         args.s3_access_key.as_deref().map(str::trim).filter(|v| !v.is_empty()),
@@ -826,6 +956,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         JobManagerConfig {
             runner_name,
             local_runner,
+            container_runner,
             k8s_pvc_mount_path: k8s_pvc_mount_path.clone(),
             default_repo_path: default_repo.clone(),
             repos_dir: repos_dir.clone(),
