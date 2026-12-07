@@ -302,11 +302,18 @@ jobs:
     needs: [prepare, binaries, containers, helm]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download All Release Artifacts
+      - name: Download Binary Archives
         uses: actions/download-artifact@v4
         with:
+          pattern: binary-*
           path: dist
           merge-multiple: true
+
+      - name: Download Helm Chart Archive
+        uses: actions/download-artifact@v4
+        with:
+          name: helm-chart
+          path: dist
 
       - name: Generate SHA256 Checksums
         working-directory: dist
