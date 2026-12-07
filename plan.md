@@ -304,3 +304,93 @@ pub trait JobRunner: Send + Sync {
 - **11C — Resilient Model Routing & Native Sub-Agents (Completed):**
   - Added exponential-backoff retries honoring `Retry-After` on `408`/`429`/`5xx`/transient network errors, automatic **provider/model fallback** (`BURL_LLM_FALLBACK_MODELS` + secondary Settings UI Model Providers), and role-based **fast-model routing** (`BURL_LLM_FAST_MODEL` for compaction & sub-agents), exposed in **Settings → CLI Runtimes → Native Rust**.
   - Added native **sub-agent delegation** (`spawn_subagent` tool) running isolated depth-1 read-only research/verification loops routed to the fast model with parent cancellation propagation and automatic token/cost telemetry rollup into the parent job.
+
+### Phase 12 — Native Forgejo / Gitea / GitHub / GitLab Integrations (Completed)
+
+*Goal: Deliver first-class Git-forge PR creation, issue/PR bot triggers, and CI auto-remediation directly over REST APIs—removing any hard dependency on the `gh` CLI and making self-hosted Forgejo/Gitea a peer of GitHub and GitLab.*
+
+- **12A — Direct REST API PR / MR Creation & Forge Detection (Completed):**
+  - Added `crates/burl-server/src/forge.rs` with `ForgeKind` (`forgejo`, `github`, `gitlab`) and `parse_git_remote` supporting HTTPS, HTTP, `ssh://` (including non-standard SSH ports such as `:2022`), SCP `git@host:owner/repo.git`, and nested GitLab group paths.
+  - Added host-scoped HTTPS Personal Access Token resolution in `SettingsService::resolve_git_token_for_host` (preferring personal user credentials over global team credentials) and upgraded `POST /api/v1/jobs/{id}/git/pr` to create PRs/MRs directly via Forgejo/Gitea (`/api/v1/repos/{owner}/{repo}/pulls`), GitHub (`/repos/{owner}/{repo}/pulls`), and GitLab (`/api/v4/projects/{id}/merge_requests`), keeping `gh` CLI as a GitHub fallback when no token is stored.
+  - Added `GET /api/v1/jobs/{id}/git/forge` and updated `GitDiffPane.tsx` with a live Forge badge, API token readiness indicator, auto-populated default base branch, and manual Forge provider override selector.
+- **12B — Inbound Forge Webhooks, Bot Triggers & Automated Comment-Back (Completed):**
+  - Added AES-256-GCM encrypted Forge webhook integration storage & CRUD APIs (`/api/v1/forge/integrations`, secret rotation `/api/v1/forge/integrations/{id}/rotate`) and public inbound webhook endpoint `POST /api/v1/webhooks/forge/{id}` with constant-time verification of Forgejo/Gitea (`X-Forgejo-Signature` / `X-Gitea-Signature`), GitHub (`X-Hub-Signature-256`), and GitLab (`X-Gitlab-Token`) signatures.
+  - Implemented `@burl` issue/PR comment mention triggers (with `<!-- burl-bot -->` marker loop prevention), issue label triggers, and failed CI workflow/pipeline auto-remediation triggers (`workflow_run` / `Pipeline Hook`), plus automatic start and completion summary comment-back via `post_issue_comment`.
+  - Added **Settings → Forge Bots** (`ForgeIntegrationsTab.tsx`) for managing Forgejo/GitHub/GitLab webhook integrations, one-time secret reveal, and secret rotation.
+
+### Phase 13 — Pluggable Agent Runtime Architecture (Planned)
+
+*Goal: Keep Burl's core built-in runtimes (`native`, `claude-code`, `opencode`, `pi`, `antigravity`, `acp`, `custom-shell`) first-class while allowing users and teams to drop in any external CLI or ACP coding agent declaratively—without modifying or recompiling Burl.*
+
+- **13A — Declarative Runtime Plugin Schema & Unified Runtime Abstraction:**
+  - Define `RuntimePluginDef` in `burl-core` (YAML/JSON): `id`, `display_name`, `description`, `protocol` (`stream-json` | `acp` | `plain-text`), `binary`, safe argv `args_template` (`{{prompt}}`, `{{model}}`, `{{workspace}}`, `{{max_turns}}`, `{{branch}}` substituted as discrete argv tokens with zero shell interpolation), `prompt_delivery` (`arg` | `stdin` | `env`), `model_flag`, `max_turns_flag`, `version_args`, `default_model`, `k8s_image`, default/secret env vars, and configurable `StreamJsonMapping` extractors (`text_delta`, `assistant_message`, `tool_use`, `tool_result`, `usage`, `error`).
+  - Add `AgentKind::Plugin` + `runtime_plugin_id` (`jobs` schema migration v8 in SQLite & PostgreSQL) and unify launch spec + output parsing in `burl-agent` so plugin runtimes work identically across local worktrees, Kubernetes Pods, pipelines, Forge bots, and `burl run --plugin <id>`.
+- **13B — Plugin Discovery, Community Starter Catalog & Management UI:**
+  - Load runtime plugins from Settings DB (with AES-256-GCM encrypted secret env vars and `/api/v1/settings/runtime-plugins` CRUD + `/test` probe), drop-in host files (`<data-dir>/plugins/runtimes/*.yaml`), and repo-local manifests (`.burl/runtimes/*.yaml`).
+  - Ship built-in one-click starter manifests (**OpenAI Codex CLI**, **Gemini CLI**, **Aider**, **Goose**, **Generic ACP Adapter**) that users can import, customize, or export as YAML in **Settings → Runtime Plugins**, automatically appearing in the **New Job** launcher with live binary availability status.
+
+### Phase 14 — Interactive Diff Review & Turn Checkpoint Time-Travel (Planned)
+
+*Goal: Make human-in-the-loop code review and iterative steering feel as fluid as reviewing a Pull Request with instant rollback.*
+
+- **14A — Inline Diff Review Comments → Structured Agent Steering:**
+  - Allow clicking any hunk line in `GitDiffPane` to attach line-level review comments (`file`, `line`, `side`, `note`), queue multiple comments across files, and click **Send Review to Agent** to inject structured Markdown review feedback into an active (steer) or paused/completed (resume) job.
+- **14B — Turn Git Snapshots & Checkpoint Rewind:**
+  - Capture lightweight git tree/commit snapshot SHAs alongside each durable turn checkpoint in `burl-agent` / `burl-store`.
+  - Expose `POST /api/v1/jobs/{id}/rewind` and a **Rewind to Turn N** action on `JobEventStream` turns to cleanly restore both the conversation checkpoint and workspace working tree so users can branch off an earlier turn instead of restarting long jobs.
+
+### Phase 15 — Live App Preview Proxy (Per-Job Port Forwarding) (Planned)
+
+*Goal: Let developers inspect web apps, APIs, and dev servers spun up by agents inside worktrees or Kubernetes Pods directly from any desktop or mobile browser.*
+
+- **15A — Authenticated Per-Job HTTP & WebSocket Reverse Proxy:**
+  - Add `GET /api/v1/jobs/{id}/ports` to detect listening TCP ports inside a job's local process group or K8s Pod.
+  - Mount an authenticated reverse proxy (`/api/v1/jobs/{id}/preview/{port}/{*path}`) forwarding HTTP and WebSocket (HMR) traffic to loopback ports for local jobs and Pod IPs/port-forward streams for K8s jobs, guarded by RBAC, port allowlists, and strict SSRF isolation.
+- **15B — Embedded Browser IDE Preview Tab:**
+  - Add a **Preview** pane in the Web IDE split view with detected port selector, URL bar, reload/open-in-new-tab controls, and responsive mobile/tablet viewport toggles.
+
+### Phase 16 — Docker Container Runner (`burl-runner-docker`) (Planned)
+
+*Goal: Provide lightweight, hardened container isolation for single-server and homelab deployments without requiring a full Kubernetes cluster.*
+
+- **16A — `burl-runner-docker` Crate & Hardened Container Lifecycle:**
+  - Implement `DockerRunner` behind the `JobRunner` trait (`--runner docker`), supporting per-job / per-plugin container images, `--cap-drop=ALL`, `--security-opt no-new-privileges`, configurable `--memory`, `--cpus`, `--pids-limit`, optional `--network=none` sandboxing, workspace bind mounts, and startup container reconciliation/GC.
+- **16B — Interactive `docker exec` PTY & Containerized `burl worker` Support:**
+  - Wire interactive `open_terminal` and non-TTY `exec_command` via `docker exec` for full `Code`, `Diff & Git`, and `Terminal` parity, and support running headless `burl worker` inside Docker containers over the authenticated WS bridge.
+
+### Phase 17 — Live MCP Tool Execution & LSP Code Intelligence (Planned)
+
+*Goal: Turn configured MCP servers into live callable tools for the Native Rust Agent and bring compiler-grade code intelligence to both CodeMirror 6 and the agent.*
+
+- **17A — Native Rust MCP Client in `burl-agent`:**
+  - Implement a real MCP JSON-RPC 2.0 client (stdio + Streamable HTTP / SSE) inside `crates/burl-agent` that connects to enabled `McpServerConfig` servers, discovers tools (`tools/list`), dynamically registers them into the Native Rust Agent tool loop, routes calls (`tools/call`) through the existing Phase 8 policy & HITL approval engine, and records calls in the audit trail.
+- **17B — WebSocket LSP Bridge & Agent Diagnostics Tool:**
+  - Add a lightweight per-workspace LSP proxy (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) over WebSocket feeding inline diagnostics, hover docs, and go-to-definition into CodeMirror 6, and expose a `get_diagnostics` tool to the Native Rust Agent so it catches compile/type errors immediately.
+
+### Phase 18 — Parallel "Best-of-N" / Model Arena Runs (Planned)
+
+*Goal: Evaluate multiple models or runtimes head-to-head on the same task in isolated worktrees and merge the best result with one click.*
+
+- **18A — Multi-Variant Comparison Orchestrator:**
+  - Add `POST /api/v1/comparisons` launching 2–4 `(agent, plugin, model)` variants concurrently against the same repository/base branch in separate isolated worktrees/Pods, linked by a `comparison_id`.
+- **18B — Side-by-Side Comparison View & Winner Promotion:**
+  - Add a Comparison UI showing each variant's live status, diff stats, test/audit exit status, turns, duration, and USD cost side-by-side, with one-click **Keep Winner** (optionally archiving/cleaning up losing worktrees).
+
+### Phase 19 — Cost, Usage & Agent Analytics Dashboard (Planned)
+
+*Goal: Give individuals and engineering leads clear visibility and guardrails over agent spend, token consumption, and run reliability.*
+
+- **19A — Aggregated Analytics Queries & Spend Caps:**
+  - Add SQLite & PostgreSQL aggregation endpoints (`GET /api/v1/analytics/usage`) slicing spend, tokens, job counts, average duration, and success rate by day, user, repository, agent/plugin, and model.
+  - Add optional monthly per-user and global USD spend limits enforced prior to job launch.
+- **19B — Analytics Dashboard UI:**
+  - Add a dedicated **Analytics** view in the Web UI with interactive time-range filters (`7d` / `30d` / `90d`), spend/token breakdowns, top repositories/models, and CSV export.
+
+### Phase 20 — PWA & Mobile Web Push Notifications (Planned)
+
+*Goal: Make monitoring long-running jobs and resolving HITL Approval Gates effortless from a locked phone or tablet.*
+
+- **20A — Installable Progressive Web App (PWA):**
+  - Add Web App Manifest, brand icons, and a Service Worker for instant mobile/desktop installation and resilient reconnect UX.
+- **20B — VAPID Web Push Subscriptions & Approval Deep-Links:**
+  - Auto-generate and encrypt VAPID keys in `burl-store`, add per-user push subscription endpoints (`/api/v1/me/push-subscriptions`), and dispatch native Web Push alerts from `notify.rs` when jobs complete, fail, or pause on an **Approval Gate**—deep-linking directly to the job's approval card.

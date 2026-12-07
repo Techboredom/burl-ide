@@ -803,6 +803,57 @@ impl SettingsService {
         }
     }
 
+    /// Resolves an HTTPS Personal Access Token for `host` (e.g. `quasar.techboredom.com` or
+    /// `github.com`) for Forge REST API calls, preferring `user_id`'s personal token before
+    /// falling back to global team credentials.
+    pub async fn resolve_git_token_for_host(
+        &self,
+        host: &str,
+        user_id: Option<Uuid>,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let host_clean = host.trim().to_ascii_lowercase();
+        if host_clean.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.store.list_settings(NS_GIT_CREDENTIALS).await?;
+        let creds: Vec<GitCredentialStored> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<GitCredentialStored>(&raw).ok())
+            .filter(|c| {
+                c.kind == GitCredentialKind::HttpsToken
+                    && (c.owner_user_id.is_none()
+                        || (user_id.is_some() && c.owner_user_id == user_id))
+            })
+            .collect();
+        if creds.is_empty() {
+            return Ok(None);
+        }
+
+        let personal: Vec<&GitCredentialStored> = creds
+            .iter()
+            .filter(|c| user_id.is_some() && c.owner_user_id == user_id)
+            .collect();
+        let global: Vec<&GitCredentialStored> = creds
+            .iter()
+            .filter(|c| c.owner_user_id.is_none())
+            .collect();
+
+        let find_match = |list: &[&GitCredentialStored]| -> Option<GitCredentialStored> {
+            list.iter()
+                .copied()
+                .find(|c| c.host == host_clean)
+                .or_else(|| list.iter().copied().find(|c| c.host == "*"))
+                .cloned()
+        };
+
+        let Some(cred) = find_match(&personal).or_else(|| find_match(&global)) else {
+            return Ok(None);
+        };
+        let token = self.secret_box.decrypt(&cred.secret_enc)?;
+        self.redactor.register_secret(&token);
+        Ok(Some((token, cred.username.clone())))
+    }
+
     // ---- Model Providers ----
 
     pub async fn list_providers(&self) -> Result<Vec<ModelProviderPublic>> {

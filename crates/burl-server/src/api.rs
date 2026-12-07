@@ -5,6 +5,7 @@ use crate::auth::{
     is_https_request, record_control_audit, PresenceGuard, PresenceTracker, OIDC_STATE_COOKIE_NAME,
     SESSION_COOKIE_NAME,
 };
+use crate::forge::{self, ForgeRemoteInfo, ForgeService, UpsertForgeIntegrationRequest};
 use crate::manager::{JobManager, WorkspaceTarget};
 use crate::metrics::{Metrics, WsKind};
 use crate::oidc::OidcService;
@@ -73,6 +74,7 @@ pub struct AppState {
     pub session_ttl_secs: i64,
     pub default_user_role: Role,
     pub pipelines: Arc<PipelineManager>,
+    pub forge: Arc<ForgeService>,
 }
 
 impl AppState {
@@ -105,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/token-login", post(token_login))
         .route("/auth/logout", post(logout))
         .route("/webhooks/pipelines/{id}", post(trigger_pipeline_webhook))
+        .route("/webhooks/forge/{id}", post(trigger_forge_webhook))
         .route("/worker/jobs/{id}/bridge", get(worker_bridge_ws))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -165,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/git/commit", post(git_commit))
         .route("/jobs/{id}/git/push", post(git_push))
         .route("/jobs/{id}/git/pr", post(git_create_pr))
+        .route("/jobs/{id}/git/forge", get(git_forge_info))
         .route("/repos", get(list_repos))
         .route("/repos/clone", post(clone_repo))
         .route("/models", get(discover_models))
@@ -210,6 +214,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/settings/knowledge-sources/{id}/test",
             post(test_knowledge_source),
+        )
+        .route(
+            "/forge/integrations",
+            get(list_forge_integrations).post(upsert_forge_integration),
+        )
+        .route("/forge/integrations/{id}", delete(delete_forge_integration))
+        .route(
+            "/forge/integrations/{id}/rotate",
+            post(rotate_forge_integration_secret),
         )
         .route("/pipelines/templates", get(list_pipeline_templates))
         .route("/pipelines/import", post(import_repo_pipelines))
@@ -2210,6 +2223,66 @@ async fn git_push(
     Ok(Json(res))
 }
 
+async fn git_forge_info(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ForgeRemoteInfo>, ApiError> {
+    let job = load_job_for_view(&state, &actor, id).await?;
+    let target = state.manager.resolve_job_workspace_target(id).await?;
+    let exec = workspace_exec(&target, &state);
+    if !exec.is_git_repository().await? {
+        return Ok(Json(ForgeRemoteInfo {
+            is_git_repo: false,
+            remote_url: None,
+            forge_kind: None,
+            host: None,
+            api_origin: None,
+            owner: None,
+            repo: None,
+            head_branch: None,
+            default_base: None,
+            has_api_token: false,
+            gh_fallback_available: forge::gh_cli_available(),
+        }));
+    }
+
+    let remote_url = exec.remote_origin_url().await;
+    let parsed = remote_url
+        .as_deref()
+        .and_then(|u| forge::parse_git_remote(u, None));
+    let head_branch = exec.current_branch_name().await?;
+    let default_base = exec
+        .default_base_branch()
+        .await
+        .or_else(|| job.base_branch.clone());
+
+    let has_api_token = match parsed.as_ref() {
+        Some(r) => state
+            .settings
+            .resolve_git_token_for_host(&r.host, actor.user_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        None => false,
+    };
+
+    Ok(Json(ForgeRemoteInfo {
+        is_git_repo: true,
+        remote_url,
+        forge_kind: parsed.as_ref().map(|r| r.kind),
+        host: parsed.as_ref().map(|r| r.host.clone()),
+        api_origin: parsed.as_ref().map(|r| r.api_origin.clone()),
+        owner: parsed.as_ref().map(|r| r.owner.clone()),
+        repo: parsed.as_ref().map(|r| r.repo.clone()),
+        head_branch,
+        default_base,
+        has_api_token,
+        gh_fallback_available: forge::gh_cli_available(),
+    }))
+}
+
 async fn git_create_pr(
     State(state): State<AppState>,
     Extension(actor): Extension<ActorContext>,
@@ -2218,9 +2291,77 @@ async fn git_create_pr(
     Path(id): Path<Uuid>,
     Json(req): Json<GitCreatePrRequest>,
 ) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
-    let _ = load_job_for_write(&state, &actor, id).await?;
+    let job = load_job_for_write(&state, &actor, id).await?;
     let target = state.manager.resolve_job_workspace_target(id).await?;
-    let res = workspace::git_create_pr(workspace_exec(&target, &state), &req).await?;
+    let exec = workspace_exec(&target, &state);
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(BurlError::InvalidRequest("PR title cannot be empty".to_string()).into());
+    }
+
+    let remote_url = exec.remote_origin_url().await;
+    let parsed_remote = remote_url
+        .as_deref()
+        .and_then(|u| forge::parse_git_remote(u, req.forge_kind));
+
+    let res = if let Some(remote) = parsed_remote {
+        if let Some((token, _)) = state
+            .settings
+            .resolve_git_token_for_host(&remote.host, actor.user_id)
+            .await?
+        {
+            let head = exec
+                .current_branch_name()
+                .await?
+                .filter(|b| !b.is_empty() && b != "HEAD")
+                .ok_or_else(|| {
+                    BurlError::InvalidState(
+                        "cannot create PR from detached HEAD; switch to a branch and push first"
+                            .to_string(),
+                    )
+                })?;
+            let base = req
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or(exec.default_base_branch().await)
+                .or(job.base_branch.clone())
+                .unwrap_or_else(|| "main".to_string());
+            if head == base {
+                return Err(BurlError::InvalidRequest(format!(
+                    "head branch '{head}' is the same as base branch '{base}'; push a feature branch first"
+                ))
+                .into());
+            }
+            forge::create_pull_request(
+                state.forge.http(),
+                &remote,
+                &token,
+                &head,
+                &base,
+                title,
+                req.body.trim(),
+                req.draft,
+            )
+            .await?
+        } else if remote.kind == forge::ForgeKind::GitHub {
+            workspace::git_create_pr(exec, &req).await?
+        } else {
+            return Err(BurlError::InvalidRequest(format!(
+                "No HTTPS Personal Access Token configured for '{}' ({}). Add an HTTPS Token credential for '{}' in Settings → Git Credentials to create {} PRs directly.",
+                remote.host,
+                remote.kind.display_name(),
+                remote.host,
+                remote.kind.display_name()
+            ))
+            .into());
+        }
+    } else {
+        workspace::git_create_pr(exec, &req).await?
+    };
+
     state
         .manager
         .emit_notice(
@@ -2231,7 +2372,7 @@ async fn git_create_pr(
                 None => format!(
                     "Pull request created by {}: {}",
                     actor.display_name,
-                    req.title.trim()
+                    title
                 ),
             },
         )
@@ -2243,8 +2384,8 @@ async fn git_create_pr(
         "git.pr_created",
         Some("job"),
         Some(&id.to_string()),
-        format!("Created pull request: {}", req.title.trim()),
-        serde_json::json!({ "url": res.url }),
+        format!("Created pull request: {title}"),
+        serde_json::json!({ "url": res.url, "provider": res.provider }),
         ip,
     )
     .await;
@@ -3764,6 +3905,124 @@ async fn rotate_pipeline_webhook(
         "pipeline": pipeline,
         "webhook_secret": webhook_secret,
     })))
+}
+
+
+// --- Milestone 1: Native Forgejo / Gitea / GitHub / GitLab Integrations ---
+
+async fn list_forge_integrations(
+    State(state): State<AppState>,
+    Extension(_actor): Extension<ActorContext>,
+) -> Result<impl IntoResponse, ApiError> {
+    let integrations = state.forge.list_integrations().await?;
+    Ok(Json(serde_json::json!({ "integrations": integrations })))
+}
+
+async fn upsert_forge_integration(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<UpsertForgeIntegrationRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let res = state.forge.upsert_integration(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "forge.integration_upserted",
+        Some("forge_integration"),
+        Some(&res.integration.id),
+        format!(
+            "Saved {} webhook integration '{}'",
+            res.integration.forge_kind.display_name(),
+            res.integration.name
+        ),
+        serde_json::json!({
+            "forge_kind": res.integration.forge_kind,
+            "repo_path": res.integration.repo_path,
+        }),
+        ip,
+    )
+    .await;
+    Ok((StatusCode::OK, Json(res)))
+}
+
+async fn rotate_forge_integration_secret(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let (integration, webhook_secret) = state.forge.rotate_secret(&id).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "forge.integration_secret_rotated",
+        Some("forge_integration"),
+        Some(&integration.id),
+        format!("Rotated webhook secret for '{}'", integration.name),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "integration": integration,
+        "webhook_secret": webhook_secret,
+    })))
+}
+
+async fn delete_forge_integration(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_system_admin(&actor)?;
+    let deleted = state.forge.delete_integration(&id).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "forge.integration_deleted",
+        Some("forge_integration"),
+        Some(&id),
+        format!("Deleted forge webhook integration '{id}'"),
+        serde_json::json!({ "deleted": deleted }),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn trigger_forge_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let outcome = state.forge.handle_webhook(&id, &headers, &body).await?;
+    if outcome.accepted {
+        record_control_audit(
+            state.manager.store(),
+            None,
+            "forge.webhook_triggered",
+            Some("job"),
+            outcome.job_id.map(|j| j.to_string()).as_deref(),
+            format!("Forge webhook '{id}' triggered job ({})", outcome.action),
+            serde_json::json!({ "integration_id": id, "action": outcome.action }),
+            None,
+        )
+        .await;
+        Ok((StatusCode::ACCEPTED, Json(outcome)))
+    } else {
+        Ok((StatusCode::OK, Json(outcome)))
+    }
 }
 
 async fn trigger_pipeline_webhook(

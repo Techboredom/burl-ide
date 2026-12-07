@@ -259,10 +259,27 @@ export interface GitActionResponse {
   output: string;
 }
 
+export type ForgeKind = "forgejo" | "github" | "gitlab";
+
+export interface ForgeRemoteInfo {
+  is_git_repo: boolean;
+  remote_url: string | null;
+  forge_kind: ForgeKind | null;
+  host: string | null;
+  api_origin: string | null;
+  owner: string | null;
+  repo: string | null;
+  head_branch: string | null;
+  default_base: string | null;
+  has_api_token: boolean;
+  gh_fallback_available: boolean;
+}
+
 export interface GitCreatePrResponse {
   ok: boolean;
   url: string | null;
   output: string;
+  provider?: string | null;
 }
 
 export interface GitBranchesResponse {
@@ -907,4 +924,47 @@ export interface IntegrationTestResult {
   ok: boolean;
   latency_ms: number;
   message: string;
+}
+
+// --- Milestone 1: Native Forgejo / Gitea / GitHub / GitLab Integrations ---
+
+export interface ForgeIntegrationPublic {
+  id: string;
+  name: string;
+  forge_kind: ForgeKind;
+  repo_path: string;
+  api_base_url?: string | null;
+  trigger_mention: string;
+  trigger_label: string;
+  trigger_on_ci_failure: boolean;
+  post_comments: boolean;
+  agent: AgentKind;
+  model?: string | null;
+  base_branch?: string | null;
+  enabled: boolean;
+  has_secret: boolean;
+  webhook_path: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertForgeIntegrationRequest {
+  id?: string;
+  name: string;
+  forge_kind: ForgeKind;
+  repo_path: string;
+  api_base_url?: string;
+  trigger_mention?: string;
+  trigger_label?: string;
+  trigger_on_ci_failure?: boolean;
+  post_comments?: boolean;
+  agent?: AgentKind;
+  model?: string;
+  base_branch?: string;
+  enabled?: boolean;
+}
+
+export interface UpsertForgeIntegrationResponse {
+  integration: ForgeIntegrationPublic;
+  webhook_secret?: string | null;
 }

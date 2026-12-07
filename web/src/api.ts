@@ -16,7 +16,12 @@ import type {
   FileEntry,
   GitActionResponse,
   GitBranchesResponse,
+  ForgeIntegrationPublic,
+  ForgeKind,
+  ForgeRemoteInfo,
   GitCreatePrResponse,
+  UpsertForgeIntegrationRequest,
+  UpsertForgeIntegrationResponse,
   GitCredentialPublic,
   GitDiffResponse,
   GitLogResponse,
@@ -332,9 +337,17 @@ export const api = {
     apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/push`, {
       method: "POST",
     }),
+  gitForgeInfo: (id: string): Promise<ForgeRemoteInfo> =>
+    apiFetch<ForgeRemoteInfo>(`/api/v1/jobs/${id}/git/forge`),
   gitCreatePr: (
     id: string,
-    payload: { title: string; body?: string; base?: string; draft?: boolean }
+    payload: {
+      title: string;
+      body?: string;
+      base?: string;
+      draft?: boolean;
+      forge_kind?: ForgeKind;
+    }
   ): Promise<GitCreatePrResponse> =>
     apiFetch<GitCreatePrResponse>(`/api/v1/jobs/${id}/git/pr`, {
       method: "POST",
@@ -726,4 +739,30 @@ export const api = {
       `/api/v1/settings/knowledge-sources/${encodeURIComponent(id)}/test`,
       { method: "POST" }
     ),
+
+  // --- Milestone 1: Forge Webhook Integrations ---
+  listForgeIntegrations: async (): Promise<ForgeIntegrationPublic[]> => {
+    const res = await apiFetch<{ integrations: ForgeIntegrationPublic[] }>(
+      "/api/v1/forge/integrations"
+    );
+    return res.integrations;
+  },
+  upsertForgeIntegration: (
+    req: UpsertForgeIntegrationRequest
+  ): Promise<UpsertForgeIntegrationResponse> =>
+    apiFetch<UpsertForgeIntegrationResponse>("/api/v1/forge/integrations", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  rotateForgeIntegrationSecret: (
+    id: string
+  ): Promise<{ integration: ForgeIntegrationPublic; webhook_secret: string }> =>
+    apiFetch<{ integration: ForgeIntegrationPublic; webhook_secret: string }>(
+      `/api/v1/forge/integrations/${encodeURIComponent(id)}/rotate`,
+      { method: "POST" }
+    ),
+  deleteForgeIntegration: (id: string): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/forge/integrations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

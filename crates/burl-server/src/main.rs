@@ -4,6 +4,7 @@ mod assets;
 mod audit;
 mod auth;
 mod cli;
+mod forge;
 mod manager;
 mod metrics;
 mod notify;
@@ -18,6 +19,7 @@ mod worker;
 mod workspace;
 
 use crate::api::AppState;
+use crate::forge::ForgeService;
 use crate::artifacts::{ArtifactStore, S3ArtifactConfig};
 use crate::pipelines::PipelineManager;
 use crate::audit::{AuditService, AuditWebhookConfig};
@@ -861,6 +863,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         });
     }
 
+    let forge = ForgeService::new(manager.store().clone(), Arc::clone(&settings), Arc::clone(&manager))?;
     let presence = PresenceTracker::new();
     let state = AppState {
         manager: Arc::clone(&manager),
@@ -882,6 +885,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         session_ttl_secs,
         default_user_role,
         pipelines,
+        forge,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

@@ -188,6 +188,8 @@ pub struct GitCreatePrRequest {
     pub base: Option<String>,
     #[serde(default)]
     pub draft: bool,
+    #[serde(default)]
+    pub forge_kind: Option<crate::forge::ForgeKind>,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +197,8 @@ pub struct GitCreatePrResponse {
     pub ok: bool,
     pub url: Option<String>,
     pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 pub fn parse_git_status_porcelain(stdout: &str) -> Vec<GitChangedFile> {
@@ -693,6 +697,54 @@ impl WorkspaceExec<'_> {
             .filter(|s| !s.is_empty()))
     }
 
+    pub async fn is_git_repository(&self) -> Result<bool> {
+        self.is_git_repo().await
+    }
+
+    pub async fn current_branch_name(&self) -> Result<Option<String>> {
+        self.current_branch().await
+    }
+
+    pub async fn remote_origin_url(&self) -> Option<String> {
+        let out = self
+            .run_git(&["remote", "get-url", "origin"], None, &[])
+            .await
+            .ok()?;
+        out.ok
+            .then(|| out.stdout_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn default_base_branch(&self) -> Option<String> {
+        let out = self
+            .run_git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], None, &[])
+            .await
+            .ok()?;
+        if out.ok {
+            let trimmed = out.stdout_str().trim().to_string();
+            if let Some(branch) = trimmed.strip_prefix("origin/") {
+                if !branch.is_empty() {
+                    return Some(branch.to_string());
+                }
+            }
+        }
+        for candidate in ["main", "master"] {
+            if let Ok(check) = self
+                .run_git(
+                    &["rev-parse", "--verify", &format!("refs/remotes/origin/{candidate}")],
+                    None,
+                    &[],
+                )
+                .await
+            {
+                if check.ok {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        None
+    }
+
     fn validate_rel_path(&self, rel: &str) -> Result<String> {
         match *self {
             WorkspaceExec::Local(ws) => {
@@ -991,6 +1043,7 @@ pub async fn git_create_pr(
         ok: true,
         url,
         output: combined,
+        provider: Some("gh-cli".to_string()),
     })
 }
 

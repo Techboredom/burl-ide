@@ -17,7 +17,7 @@ import {
   Upload,
 } from "lucide-react";
 import { api } from "../api";
-import type { GitLogEntry, GitStatusResponse } from "../types";
+import type { ForgeKind, ForgeRemoteInfo, GitLogEntry, GitStatusResponse } from "../types";
 
 interface Props {
   jobId: string;
@@ -143,12 +143,14 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
   // Inline discard confirmation
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
 
-  // Create PR inline panel
+  // Create PR inline panel (Forgejo / Gitea / GitHub / GitLab API + gh fallback)
+  const [forgeInfo, setForgeInfo] = useState<ForgeRemoteInfo | null>(null);
   const [prOpen, setPrOpen] = useState(false);
   const [prTitle, setPrTitle] = useState(jobTitle ?? "");
   const [prBody, setPrBody] = useState("");
   const [prBase, setPrBase] = useState("");
   const [prDraft, setPrDraft] = useState(false);
+  const [prForgeOverride, setPrForgeOverride] = useState<ForgeKind | "">("");
   const selectedFileRef = useRef<string | null>(null);
   selectedFileRef.current = selectedFile;
 
@@ -157,14 +159,21 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
       setLoading(true);
       setError(null);
       try {
-        const [st, br, logRes] = await Promise.all([
+        const [st, br, logRes, fg] = await Promise.all([
           api.gitStatus(jobId),
           api.gitBranches(jobId).catch(() => null),
           api.gitLog(jobId, 30).catch(() => null),
+          api.gitForgeInfo(jobId).catch(() => null),
         ]);
         setStatus(st);
         if (br?.is_git_repo) setBranches(br.branches);
         if (logRes?.is_git_repo) setCommits(logRes.commits);
+        if (fg) {
+          setForgeInfo(fg);
+          if (fg.default_base) {
+            setPrBase((prev) => (prev.trim() ? prev : fg.default_base ?? ""));
+          }
+        }
         if (st.is_git_repo) {
           const target = fileOverride === undefined ? selectedFileRef.current : fileOverride;
           const d = await api.gitDiff(jobId, target ?? undefined);
@@ -272,6 +281,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
         body: prBody.trim(),
         base: prBase.trim() || undefined,
         draft: prDraft,
+        forge_kind: prForgeOverride || undefined,
       });
       setPrOpen(false);
       setPrUrl(isSafeHttpUrl(res.url) ? res.url : null);
@@ -372,7 +382,7 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
                   ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
                   : "border-zinc-700 bg-zinc-800/80 text-zinc-200 hover:bg-zinc-700"
               }`}
-              title="Create GitHub Pull Request via gh CLI"
+              title="Create Pull Request / Merge Request (Forgejo, GitHub, GitLab)"
             >
               <GitPullRequest className="h-3 w-3" />
               PR
@@ -437,8 +447,60 @@ export function GitDiffPane({ jobId, jobTitle }: Props) {
             onSubmit={handleCreatePr}
             className="border-b border-amber-500/30 bg-amber-950/15 p-2.5 space-y-2"
           >
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
-              Create Pull Request (`gh`)
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                Create Pull Request
+              </span>
+              {forgeInfo?.forge_kind && (
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    forgeInfo.has_api_token
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : forgeInfo.forge_kind === "github" && forgeInfo.gh_fallback_available
+                      ? "bg-sky-500/15 text-sky-300"
+                      : "bg-amber-500/15 text-amber-300"
+                  }`}
+                  title={
+                    forgeInfo.has_api_token
+                      ? `Direct ${forgeInfo.forge_kind} REST API via stored HTTPS token for ${forgeInfo.host}`
+                      : forgeInfo.forge_kind === "github" && forgeInfo.gh_fallback_available
+                      ? "Using gh CLI fallback (add HTTPS token in Settings for direct API)"
+                      : `Add an HTTPS Token for ${forgeInfo.host ?? "your forge"} in Settings → Git Auth`
+                  }
+                >
+                  {forgeInfo.forge_kind === "forgejo"
+                    ? "Forgejo"
+                    : forgeInfo.forge_kind === "gitlab"
+                    ? "GitLab"
+                    : "GitHub"}{" "}
+                  ·{" "}
+                  {forgeInfo.has_api_token
+                    ? "API Ready"
+                    : forgeInfo.forge_kind === "github" && forgeInfo.gh_fallback_available
+                    ? "gh CLI"
+                    : "Needs Token"}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={prForgeOverride}
+                onChange={(e) => setPrForgeOverride(e.target.value as ForgeKind | "")}
+                className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 focus:border-amber-500/60 focus:outline-none"
+                title="Override auto-detected forge type"
+              >
+                <option value="">
+                  Auto ({forgeInfo?.forge_kind ?? "detect"})
+                </option>
+                <option value="forgejo">Forgejo / Gitea</option>
+                <option value="github">GitHub</option>
+                <option value="gitlab">GitLab</option>
+              </select>
+              {forgeInfo?.owner && forgeInfo?.repo && (
+                <span className="truncate font-mono text-[10px] text-zinc-400">
+                  {forgeInfo.owner}/{forgeInfo.repo}
+                </span>
+              )}
             </div>
             <input
               type="text"

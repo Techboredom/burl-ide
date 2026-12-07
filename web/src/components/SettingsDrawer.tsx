@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   FileCode2,
+  GitPullRequest,
   KeyRound,
   LayoutGrid,
   Loader2,
@@ -45,10 +46,11 @@ import { formatKeyValueLines, parseExtraArgs, parseKeyValueLines } from "../util
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
+import { ForgeIntegrationsTab } from "./ForgeIntegrationsTab";
 import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 
-export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "mcp-knowledge" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -738,6 +740,7 @@ export function SettingsDrawer({
               ["providers", "Providers", Cpu, true],
               ["runtimes", "Runtimes", Terminal, true],
               ["mcp-knowledge", "MCP & RAG", Plug, true],
+              ["forge", "Forge Bots", GitPullRequest, true],
               ["git-auth", "Git Auth", KeyRound, true],
               ["policies", "Policies", ShieldCheck, true],
             ] as const
@@ -2189,6 +2192,9 @@ export function SettingsDrawer({
           {/* ================= MCP & RAG TAB ================= */}
           {activeTab === "mcp-knowledge" && (
             <KnowledgeAndMcpTab canManageSystem={canManageSystem} />
+          )}
+          {activeTab === "forge" && (
+            <ForgeIntegrationsTab canManageSystem={canManageSystem} />
           )}
         </div>
 
