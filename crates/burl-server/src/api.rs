@@ -36,12 +36,12 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use burl_core::{
-    constant_time_eq, ActorContext, AgentKind, ApprovalDecisionRequest, AuditQueryFilter,
-    AuthMethod, BurlError, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
-    NoticeLevel, PresenceParticipant, RemoteTerminal, ResumeJobRequest, RewindJobRequest, Role,
-    SessionRecord,
-    starter_pipeline_templates, starter_runtime_plugins, PipelineTriggerKind, SteerJobRequest,
-    User, UserJobTemplate,
+    constant_time_eq, starter_pipeline_templates, starter_runtime_plugins, ActorContext, AgentKind,
+    ApprovalDecisionRequest, AuditQueryFilter, AuthMethod, BurlError, ComparisonDetail,
+    CreateComparisonRequest, CreateJobRequest, DashboardEvent, Job, JobEvent, JobVisibility,
+    NoticeLevel, PipelineTriggerKind, PresenceParticipant, PromoteWinnerRequest, RemoteTerminal,
+    ResumeJobRequest, RewindJobRequest, Role, SessionRecord, SteerJobRequest, User,
+    UserJobTemplate,
 };
 use burl_store::LATEST_SCHEMA_VERSION;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -276,6 +276,15 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/preview/{port}/{*path}", any(preview_proxy_path))
         .route("/jobs/{id}/lsp/status", get(get_job_lsp_status))
         .route("/jobs/{id}/lsp/{language}", get(job_lsp_ws))
+        .route("/comparisons", get(list_comparisons).post(create_comparison))
+        .route(
+            "/comparisons/{id}",
+            get(get_comparison).delete(delete_comparison),
+        )
+        .route(
+            "/comparisons/{id}/promote",
+            post(promote_comparison_winner),
+        )
         .route("/jobs/{id}/terminal", get(terminal_ws))
         .route("/stream", get(dashboard_stream_ws))
         .route_layer(middleware::from_fn_with_state(
@@ -4838,6 +4847,117 @@ async fn handle_worker_bridge_socket(
         let _ = tx.send(Err("worker bridge disconnected before completion".to_string()));
     }
     let _ = ws_tx.send(Message::Close(None)).await;
+}
+
+// --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteComparisonQuery {
+    #[serde(default)]
+    delete_jobs: bool,
+}
+
+async fn list_comparisons(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let comparisons = state.manager.list_comparisons(&actor).await?;
+    Ok(Json(serde_json::json!({ "comparisons": comparisons })))
+}
+
+async fn create_comparison(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<CreateComparisonRequest>,
+) -> Result<(StatusCode, Json<ComparisonDetail>), ApiError> {
+    require_create_jobs(&actor)?;
+    let detail = state.manager.create_comparison(req, &actor).await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "comparison.created",
+        Some("comparison"),
+        Some(&detail.comparison.id.to_string()),
+        format!(
+            "Launched arena comparison '{}' with {} variants",
+            detail.comparison.title,
+            detail.variants.len()
+        ),
+        serde_json::json!({
+            "variants": detail.variants.len(),
+            "repo_path": detail.comparison.repo_path,
+        }),
+        None,
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+async fn get_comparison(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ComparisonDetail>, ApiError> {
+    let detail = state.manager.get_comparison(id, &actor).await?;
+    Ok(Json(detail))
+}
+
+async fn promote_comparison_winner(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PromoteWinnerRequest>,
+) -> Result<Json<ComparisonDetail>, ApiError> {
+    let cleanup = req.cleanup_losers;
+    let winner_id = req.winner_job_id;
+    let detail = state
+        .manager
+        .promote_comparison_winner(id, req, &actor)
+        .await?;
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "comparison.winner_promoted",
+        Some("comparison"),
+        Some(&id.to_string()),
+        format!(
+            "Promoted winner job {} for comparison '{}' (cleanup_losers={})",
+            winner_id, detail.comparison.title, cleanup
+        ),
+        serde_json::json!({
+            "winner_job_id": winner_id,
+            "cleanup_losers": cleanup,
+        }),
+        None,
+    )
+    .await;
+    Ok(Json(detail))
+}
+
+async fn delete_comparison(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<DeleteComparisonQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state
+        .manager
+        .delete_comparison(id, query.delete_jobs, &actor)
+        .await?;
+    if deleted {
+        record_control_audit(
+            state.manager.store(),
+            Some(&actor),
+            "comparison.deleted",
+            Some("comparison"),
+            Some(&id.to_string()),
+            format!("Deleted comparison (delete_jobs={})", query.delete_jobs),
+            serde_json::json!({ "delete_jobs": query.delete_jobs }),
+            None,
+        )
+        .await;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 #[cfg(test)]

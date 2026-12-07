@@ -14,11 +14,13 @@ use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::ServerToWorker;
 use burl_core::{
     constant_time_eq, sha256_hex, validate_git_ref_name, validate_model_name, ActorContext,
-    AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, CreateJobRequest,
-    DashboardEvent, EventPayload, Job, JobEvent, JobRunner, JobStatus, LaunchSpec, NewCommandRun,
-    NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine, RecoveredJobState,
-    RemoteTerminal, Result, ResumeJobRequest, RewindJobRequest, RunSpec, RunningProcess,
-    RuntimePluginProtocol, SteerJobRequest, TurnCheckpointInfo, WorkspaceHandle,
+    AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, ComparisonDetail,
+    ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
+    DashboardEvent, EventPayload, Job, JobComparison, JobEvent, JobRunner, JobStatus, LaunchSpec,
+    NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision, PolicyEngine,
+    PromoteWinnerRequest, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest,
+    RewindJobRequest, RunSpec, RunningProcess, RuntimePluginProtocol, SteerJobRequest,
+    TurnCheckpointInfo, WorkspaceHandle,
 };
 use burl_runner_container::ContainerRunner;
 use burl_runner_k8s::workspace_subpath_for_job;
@@ -897,6 +899,17 @@ impl JobManager {
         actor: &ActorContext,
         extra_env: HashMap<String, String>,
     ) -> Result<Job> {
+        self.create_and_start_job_internal(req, actor, extra_env, None)
+            .await
+    }
+
+    async fn create_and_start_job_internal(
+        self: &Arc<Self>,
+        req: CreateJobRequest,
+        actor: &ActorContext,
+        extra_env: HashMap<String, String>,
+        comparison_id: Option<Uuid>,
+    ) -> Result<Job> {
         if req.prompt.trim().is_empty()
             && req
                 .command_override
@@ -1056,6 +1069,7 @@ impl JobManager {
             created_by: actor.user_id,
             created_by_name: Some(actor.display_name.clone()),
             visibility: req.visibility,
+            comparison_id,
         };
 
         self.store.create_job(&job).await?;
@@ -1095,6 +1109,478 @@ impl JobManager {
         });
 
         Ok(created)
+    }
+
+    // --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+
+    pub async fn create_comparison(
+        self: &Arc<Self>,
+        req: CreateComparisonRequest,
+        actor: &ActorContext,
+    ) -> Result<ComparisonDetail> {
+        if req.variants.len() < 2 || req.variants.len() > 4 {
+            return Err(BurlError::InvalidRequest(
+                "comparison requires between 2 and 4 variants".to_string(),
+            ));
+        }
+
+        let prompt_empty = req.prompt.trim().is_empty();
+        if prompt_empty
+            && req.variants.iter().any(|v| {
+                v.command_override
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            })
+        {
+            return Err(BurlError::InvalidRequest(
+                "prompt cannot be empty unless every variant specifies command_override".to_string(),
+            ));
+        }
+
+        let base_branch = match req
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                validate_git_ref_name(b)?;
+                Some(b.to_string())
+            }
+            None => None,
+        };
+
+        let mut repo_path = req
+            .repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.default_repo_path.display().to_string());
+
+        if repo_path.starts_with('-') {
+            return Err(BurlError::InvalidRequest(
+                "repo_path cannot start with '-'".to_string(),
+            ));
+        }
+
+        if crate::repos::is_remote_git_url(&repo_path) {
+            if self.runner_name != "k8s-pod" {
+                let auth = self
+                    .settings
+                    .resolve_git_auth_for_user(Some(&repo_path), None, actor.user_id)
+                    .await?;
+                let cloned = repos::clone_or_fetch_repo(
+                    &self.repos_dir,
+                    &repo_path,
+                    None,
+                    auth.as_ref(),
+                )
+                .await?;
+                repo_path = cloned.path;
+            }
+        } else {
+            self.verify_allowed_repo_path(Path::new(&repo_path))?;
+        }
+
+        // Pre-validate every variant before persisting comparison or spawning any jobs
+        let mut normalized_variants = Vec::with_capacity(req.variants.len());
+        for (idx, variant) in req.variants.iter().enumerate() {
+            let runtime_plugin_id = variant
+                .runtime_plugin_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let effective_agent = if runtime_plugin_id.is_some() {
+                AgentKind::Plugin
+            } else {
+                variant.agent
+            };
+
+            if self.is_containerized_runner() && effective_agent == AgentKind::Acp {
+                return Err(BurlError::InvalidRequest(format!(
+                    "variant {}: agent '{}' executes on the control-plane host and is disabled in {} mode",
+                    idx + 1,
+                    effective_agent,
+                    self.runner_name
+                )));
+            }
+
+            let model = match variant
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(m) => {
+                    validate_model_name(m)?;
+                    Some(m.to_string())
+                }
+                None => None,
+            };
+
+            if effective_agent == AgentKind::Plugin {
+                let pid = runtime_plugin_id.as_deref().ok_or_else(|| {
+                    BurlError::InvalidRequest(format!(
+                        "variant {}: agent 'plugin' requires a non-empty 'runtime_plugin_id'",
+                        idx + 1
+                    ))
+                })?;
+                let plugin = self
+                    .settings
+                    .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)))
+                    .await
+                    .ok_or_else(|| {
+                        BurlError::InvalidRequest(format!(
+                            "variant {}: runtime plugin '{pid}' is not registered",
+                            idx + 1
+                        ))
+                    })?;
+                if !plugin.def.enabled {
+                    return Err(BurlError::InvalidRequest(format!(
+                        "variant {}: runtime plugin '{pid}' is disabled",
+                        idx + 1
+                    )));
+                }
+                if self.is_containerized_runner()
+                    && plugin.def.protocol == RuntimePluginProtocol::Acp
+                {
+                    return Err(BurlError::InvalidRequest(format!(
+                        "variant {}: ACP runtime plugin '{pid}' is disabled in {} mode",
+                        idx + 1,
+                        self.runner_name
+                    )));
+                }
+            }
+
+            let label = derive_variant_label(variant, idx);
+            normalized_variants.push((
+                label,
+                effective_agent,
+                runtime_plugin_id,
+                model,
+                variant
+                    .command_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            ));
+        }
+
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| derive_title(&req.prompt));
+
+        let comparison = JobComparison {
+            id: Uuid::new_v4(),
+            title: title.clone(),
+            prompt: req.prompt.clone(),
+            repo_path: repo_path.clone(),
+            base_branch: base_branch.clone(),
+            winner_job_id: None,
+            created_by: actor.user_id,
+            created_by_name: Some(actor.display_name.clone()),
+            visibility: req.visibility,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+
+        self.store.create_comparison(&comparison).await?;
+
+        for (label, agent, runtime_plugin_id, model, command_override) in normalized_variants {
+            let job_req = CreateJobRequest {
+                title: Some(format!("[Arena · {label}] {title}")),
+                prompt: req.prompt.clone(),
+                agent,
+                runtime_plugin_id,
+                repo_path: Some(repo_path.clone()),
+                base_branch: base_branch.clone(),
+                command_override,
+                model,
+                require_approval: req.require_approval,
+                max_turns: req.max_turns,
+                max_cost_usd: req.max_cost_usd,
+                visibility: req.visibility,
+            };
+            self.create_and_start_job_internal(
+                job_req,
+                actor,
+                HashMap::new(),
+                Some(comparison.id),
+            )
+            .await?;
+        }
+
+        self.build_comparison_detail(comparison).await
+    }
+
+    pub async fn list_comparisons(&self, actor: &ActorContext) -> Result<Vec<ComparisonDetail>> {
+        let all = self.store.list_comparisons().await?;
+        let mut out = Vec::new();
+        for cmp in all {
+            if !actor
+                .role
+                .can_view_job(cmp.visibility, actor.owns_job(cmp.created_by))
+            {
+                continue;
+            }
+            out.push(self.build_comparison_detail(cmp).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_comparison(
+        &self,
+        id: Uuid,
+        actor: &ActorContext,
+    ) -> Result<ComparisonDetail> {
+        let cmp = self
+            .store
+            .get_comparison(id)
+            .await?
+            .ok_or_else(|| BurlError::InvalidRequest(format!("comparison '{id}' not found")))?;
+        if !actor
+            .role
+            .can_view_job(cmp.visibility, actor.owns_job(cmp.created_by))
+        {
+            return Err(BurlError::Forbidden(
+                "you do not have permission to view this private comparison".to_string(),
+            ));
+        }
+        self.build_comparison_detail(cmp).await
+    }
+
+    pub async fn promote_comparison_winner(
+        &self,
+        id: Uuid,
+        req: PromoteWinnerRequest,
+        actor: &ActorContext,
+    ) -> Result<ComparisonDetail> {
+        let cmp = self
+            .store
+            .get_comparison(id)
+            .await?
+            .ok_or_else(|| BurlError::InvalidRequest(format!("comparison '{id}' not found")))?;
+        let is_owner = actor.owns_job(cmp.created_by);
+        if !actor.role.can_view_job(cmp.visibility, is_owner) {
+            return Err(BurlError::Forbidden(
+                "you do not have permission to view this private comparison".to_string(),
+            ));
+        }
+        if !actor.role.can_write_job(is_owner) {
+            return Err(BurlError::Forbidden(format!(
+                "role '{}' cannot promote a winner for this comparison",
+                actor.role
+            )));
+        }
+
+        let jobs = self.store.list_jobs_for_comparison(id).await?;
+        if !jobs.iter().any(|j| j.id == req.winner_job_id) {
+            return Err(BurlError::InvalidRequest(format!(
+                "job '{}' does not belong to comparison '{id}'",
+                req.winner_job_id
+            )));
+        }
+
+        let updated = self
+            .store
+            .set_comparison_winner(id, req.winner_job_id)
+            .await?
+            .ok_or_else(|| BurlError::InvalidRequest(format!("comparison '{id}' not found")))?;
+
+        let _ = self
+            .emit_event(
+                req.winner_job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "{} promoted this variant as the Arena winner for '{}'",
+                        actor.display_name, updated.title
+                    ),
+                },
+            )
+            .await;
+
+        for loser in jobs.into_iter().filter(|j| j.id != req.winner_job_id) {
+            if loser.status.is_active() {
+                let _ = self.cancel_job(loser.id).await;
+            }
+            if req.cleanup_losers {
+                // Give a freshly cancelled loser a brief window to settle before removing its worktree.
+                let mut can_delete = loser.status.is_terminal();
+                if !can_delete {
+                    for _ in 0..10 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Ok(Some(fresh)) = self.store.get_job(loser.id).await {
+                            if fresh.status.is_terminal() {
+                                can_delete = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if can_delete {
+                    if let Err(e) = self.delete_job(loser.id).await {
+                        warn!(job_id = %loser.id, error = %e, "failed to clean up losing arena variant");
+                    }
+                }
+            }
+        }
+
+        self.build_comparison_detail(updated).await
+    }
+
+    pub async fn delete_comparison(
+        &self,
+        id: Uuid,
+        delete_jobs: bool,
+        actor: &ActorContext,
+    ) -> Result<bool> {
+        let Some(cmp) = self.store.get_comparison(id).await? else {
+            return Ok(false);
+        };
+        let is_owner = actor.owns_job(cmp.created_by);
+        if !actor.role.can_view_job(cmp.visibility, is_owner) {
+            return Err(BurlError::Forbidden(
+                "you do not have permission to view this private comparison".to_string(),
+            ));
+        }
+        if !actor.role.can_write_job(is_owner) {
+            return Err(BurlError::Forbidden(format!(
+                "role '{}' cannot delete this comparison",
+                actor.role
+            )));
+        }
+
+        if delete_jobs {
+            let jobs = self.store.list_jobs_for_comparison(id).await?;
+            for job in jobs {
+                if job.status.is_active() {
+                    let _ = self.cancel_job(job.id).await;
+                    for _ in 0..8 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if let Ok(Some(fresh)) = self.store.get_job(job.id).await {
+                            if fresh.status.is_terminal() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = self.delete_job(job.id).await;
+            }
+        }
+
+        self.store.delete_comparison(id).await
+    }
+
+    async fn build_comparison_detail(
+        &self,
+        comparison: JobComparison,
+    ) -> Result<ComparisonDetail> {
+        let jobs = self.store.list_jobs_for_comparison(comparison.id).await?;
+        let mut variants = Vec::with_capacity(jobs.len());
+
+        for job in jobs {
+            let variant_label = extract_variant_label(&job);
+            let duration_secs = job.started_at.map(|started| {
+                let end = job.finished_at.unwrap_or_else(Utc::now);
+                (end - started).num_seconds().max(0)
+            });
+
+            let (
+                commands_total,
+                commands_failed,
+                last_command_exit_code,
+                audit_files,
+                audit_added,
+                audit_removed,
+            ) = match self.store.get_job_audit(job.id).await {
+                Ok(audit) => {
+                    let total = audit.commands.len();
+                    let failed = audit
+                        .commands
+                        .iter()
+                        .filter(|c| c.exit_code.map(|ec| ec != 0).unwrap_or(false))
+                        .count();
+                    let last_exit = audit.commands.last().and_then(|c| c.exit_code);
+                    let mut paths = Vec::new();
+                    let mut seen = HashSet::new();
+                    let mut added: usize = 0;
+                    let mut removed: usize = 0;
+                    for fc in &audit.file_changes {
+                        if seen.insert(fc.path.clone()) {
+                            paths.push(fc.path.clone());
+                        }
+                        added += usize::try_from(fc.added_lines.max(0)).unwrap_or(0);
+                        removed += usize::try_from(fc.removed_lines.max(0)).unwrap_or(0);
+                    }
+                    (total, failed, last_exit, paths, added, removed)
+                }
+                Err(_) => (0, 0, None, Vec::new(), 0, 0),
+            };
+
+            let live_git = match self.resolve_job_workspace_target(job.id).await {
+                Ok(WorkspaceTarget::Local(ws_dir)) => collect_local_git_diff_stats(&ws_dir).await,
+                _ => None,
+            };
+
+            let (files_changed, added_lines, removed_lines, diff_files) =
+                if let Some((git_files, git_added, git_removed)) = live_git {
+                    if !git_files.is_empty() || git_added > 0 || git_removed > 0 {
+                        (git_files.len(), git_added, git_removed, git_files)
+                    } else {
+                        (audit_files.len(), audit_added, audit_removed, audit_files)
+                    }
+                } else {
+                    (audit_files.len(), audit_added, audit_removed, audit_files)
+                };
+
+            let is_winner = comparison.winner_job_id == Some(job.id);
+            variants.push(ComparisonVariantSummary {
+                job,
+                variant_label,
+                duration_secs,
+                files_changed,
+                added_lines,
+                removed_lines,
+                diff_files,
+                commands_total,
+                commands_failed,
+                last_command_exit_code,
+                is_winner,
+            });
+        }
+
+        let overall_status = if comparison.winner_job_id.is_some() {
+            "resolved".to_string()
+        } else if variants.iter().any(|v| v.job.status.is_active()) {
+            "running".to_string()
+        } else if !variants.is_empty()
+            && variants.iter().all(|v| {
+                matches!(
+                    v.job.status,
+                    JobStatus::Failed | JobStatus::Cancelled
+                )
+            })
+        {
+            "failed".to_string()
+        } else {
+            "ready".to_string()
+        };
+
+        Ok(ComparisonDetail {
+            comparison,
+            variants,
+            overall_status,
+        })
     }
 
     pub async fn resume_job(self: &Arc<Self>, job_id: Uuid, req: ResumeJobRequest) -> Result<Job> {
@@ -3372,6 +3858,137 @@ fn parse_turn_checkpoint_metadata(cp_json: &str) -> Option<ParsedTurnCheckpointM
     })
 }
 
+fn derive_variant_label(spec: &ComparisonVariantSpec, idx: usize) -> String {
+    if let Some(label) = spec
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.chars().take(48).collect();
+    }
+    if let Some(model) = spec
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return model.chars().take(48).collect();
+    }
+    if let Some(pid) = spec
+        .runtime_plugin_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return pid.chars().take(48).collect();
+    }
+    format!("{} #{}", spec.agent.as_str(), idx + 1)
+}
+
+fn extract_variant_label(job: &Job) -> String {
+    if let Some(rest) = job.title.strip_prefix("[Arena · ") {
+        if let Some((label, _)) = rest.split_once(']') {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Some(model) = job.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        return model.to_string();
+    }
+    if let Some(pid) = job
+        .runtime_plugin_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return pid.to_string();
+    }
+    job.agent.as_str().to_string()
+}
+
+fn parse_git_numstat_and_porcelain(
+    numstat: &str,
+    porcelain: &str,
+) -> (Vec<String>, usize, usize) {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut added: usize = 0;
+    let mut removed: usize = 0;
+
+    for line in numstat.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(a) = parts.next() else { continue };
+        let Some(r) = parts.next() else { continue };
+        let Some(p) = parts.next() else { continue };
+        if let Ok(n) = a.trim().parse::<usize>() {
+            added += n;
+        }
+        if let Ok(n) = r.trim().parse::<usize>() {
+            removed += n;
+        }
+        let path = p.trim();
+        if !path.is_empty() && seen.insert(path.to_string()) {
+            files.push(path.to_string());
+        }
+    }
+
+    for line in porcelain.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let raw_path = line[3..].trim();
+        let path = raw_path
+            .rsplit_once(" -> ")
+            .map(|(_, dst)| dst.trim())
+            .unwrap_or(raw_path)
+            .trim_matches('"');
+        if !path.is_empty() && seen.insert(path.to_string()) {
+            files.push(path.to_string());
+        }
+    }
+
+    (files, added, removed)
+}
+
+async fn collect_local_git_diff_stats(ws_dir: &Path) -> Option<(Vec<String>, usize, usize)> {
+    let status_out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(ws_dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .await
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let porcelain = String::from_utf8_lossy(&status_out.stdout).into_owned();
+
+    let numstat_head = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(ws_dir)
+        .args(["diff", "--numstat", "HEAD"])
+        .output()
+        .await
+        .ok();
+    let numstat = match numstat_head {
+        Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            let fallback = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(ws_dir)
+                .args(["diff", "--numstat"])
+                .output()
+                .await
+                .ok()?;
+            String::from_utf8_lossy(&fallback.stdout).into_owned()
+        }
+    };
+
+    Some(parse_git_numstat_and_porcelain(&numstat, &porcelain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3447,5 +4064,37 @@ mod tests {
         let meta2 = parse_turn_checkpoint_metadata(&with_tools).expect("meta2");
         assert_eq!(meta2.turn, 4);
         assert_eq!(meta2.summary.as_deref(), Some("Tools: read_file, edit_file"));
+    }
+
+    #[test]
+    fn arena_variant_labels_and_git_numstat_parse_cleanly() {
+        let spec_custom = ComparisonVariantSpec {
+            label: Some("Sonnet Fast".into()),
+            agent: AgentKind::Native,
+            runtime_plugin_id: None,
+            model: Some("claude-sonnet-4".into()),
+            command_override: None,
+        };
+        assert_eq!(derive_variant_label(&spec_custom, 0), "Sonnet Fast");
+
+        let spec_model = ComparisonVariantSpec {
+            label: None,
+            agent: AgentKind::Native,
+            runtime_plugin_id: None,
+            model: Some("gpt-5".into()),
+            command_override: None,
+        };
+        assert_eq!(derive_variant_label(&spec_model, 1), "gpt-5");
+
+        let (files, added, removed) = parse_git_numstat_and_porcelain(
+            "12\t3\tsrc/main.rs\n-\t-\tassets/logo.png\n",
+            " M src/main.rs\n?? src/new_file.rs\nR  old.rs -> src/renamed.rs\n",
+        );
+        assert_eq!(added, 12);
+        assert_eq!(removed, 3);
+        assert_eq!(
+            files,
+            vec!["src/main.rs", "assets/logo.png", "src/new_file.rs", "src/renamed.rs"]
+        );
     }
 }

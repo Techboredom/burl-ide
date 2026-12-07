@@ -5,7 +5,9 @@ import type {
   ApiTokenPublic,
   AuditQueryParams,
   CliConfigFileResponse,
+  ComparisonDetail,
   ControlPlaneAuditEvent,
+  CreateComparisonRequest,
   CreateApiTokenRequest,
   CreateApiTokenResponse,
   CreateJobRequest,
@@ -35,6 +37,7 @@ import type {
   MeResponse,
   ModelProviderPublic,
   PolicyRule,
+  PromoteWinnerRequest,
   ProviderTestResult,
   RepoSummary,
   Role,
@@ -843,4 +846,30 @@ export const api = {
     apiFetch<{ deleted: boolean }>(`/api/v1/forge/integrations/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+
+  // --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+  listComparisons: async (): Promise<ComparisonDetail[]> => {
+    const res = await apiFetch<{ comparisons: ComparisonDetail[] }>("/api/v1/comparisons");
+    return res.comparisons;
+  },
+  createComparison: (req: CreateComparisonRequest): Promise<ComparisonDetail> =>
+    apiFetch<ComparisonDetail>("/api/v1/comparisons", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  getComparison: (id: string): Promise<ComparisonDetail> =>
+    apiFetch<ComparisonDetail>(`/api/v1/comparisons/${encodeURIComponent(id)}`),
+  promoteComparisonWinner: (
+    id: string,
+    req: PromoteWinnerRequest
+  ): Promise<ComparisonDetail> =>
+    apiFetch<ComparisonDetail>(`/api/v1/comparisons/${encodeURIComponent(id)}/promote`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  deleteComparison: (id: string, deleteJobs = false): Promise<{ deleted: boolean }> =>
+    apiFetch<{ deleted: boolean }>(
+      `/api/v1/comparisons/${encodeURIComponent(id)}${deleteJobs ? "?delete_jobs=true" : ""}`,
+      { method: "DELETE" }
+    ),
 };

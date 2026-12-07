@@ -377,14 +377,16 @@ pub trait JobRunner: Send + Sync {
   - Added per-workspace WebSocket LSP proxy in `crates/burl-server/src/lsp.rs` (`GET /api/v1/jobs/{id}/lsp/status` and `GET /api/v1/jobs/{id}/lsp/{language}`) bridging `rust-analyzer`, `typescript-language-server`, `pyright-langserver`/`basedpyright`/`pylsp`, and `gopls` with exact `Content-Length` framing, control-plane secret scrubbing, and bidirectional `file:///workspace` virtual URI rewriting (with traversal guards).
   - Added `web/src/lsp.ts` and wired CodeMirror 6 (`CodeExplorerPane.tsx`) with live `@codemirror/lint` inline diagnostics & gutter markers, a clickable bottom Problems drawer, hover tooltips (`textDocument/hover`), and `F12` / `⌘-Click` Go to Definition (`textDocument/definition`).
 
-### Phase 18 — Parallel "Best-of-N" / Model Arena Runs (Planned)
+### Phase 18 — Parallel "Best-of-N" / Model Arena Runs (Completed)
 
 *Goal: Evaluate multiple models or runtimes head-to-head on the same task in isolated worktrees and merge the best result with one click.*
 
-- **18A — Multi-Variant Comparison Orchestrator:**
-  - Add `POST /api/v1/comparisons` launching 2–4 `(agent, plugin, model)` variants concurrently against the same repository/base branch in separate isolated worktrees/Pods, linked by a `comparison_id`.
-- **18B — Side-by-Side Comparison View & Winner Promotion:**
-  - Add a Comparison UI showing each variant's live status, diff stats, test/audit exit status, turns, duration, and USD cost side-by-side, with one-click **Keep Winner** (optionally archiving/cleaning up losing worktrees).
+- **18A — Multi-Variant Comparison Orchestrator (Completed):**
+  - Added `comparison_id` on `Job` plus `ComparisonVariantSpec`, `CreateComparisonRequest`, `JobComparison`, `ComparisonVariantSummary`, `ComparisonDetail`, and `PromoteWinnerRequest` in `burl-core`.
+  - Added schema migration **v10** (`0010_job_comparisons` creating `job_comparisons`, `jobs.comparison_id`, and indexes across SQLite & PostgreSQL) and full CRUD in `crates/burl-store/src/comparisons.rs` + `list_jobs_for_comparison`.
+  - Implemented `JobManager::create_comparison`, `list_comparisons`, `get_comparison`, `promote_comparison_winner`, and `delete_comparison` in `crates/burl-server/src/manager.rs` (pre-validating 2–4 variants across built-in agents & runtime plugins, launching concurrent isolated worktrees/containers/Pods, aggregating live local `git status`/`git diff --numstat` & audit command exit stats, cancelling active losers and optionally deleting losing worktrees/jobs on promotion) and mounted `GET/POST /api/v1/comparisons`, `GET/DELETE /api/v1/comparisons/{id}`, and `POST /api/v1/comparisons/{id}/promote` in `crates/burl-server/src/api.rs` with RBAC enforcement and control-plane audit logging.
+- **18B — Side-by-Side Comparison View & Winner Promotion (Completed):**
+  - Added `web/src/components/ArenaPane.tsx` and wired the top-level **Arena** workspace mode (`?view=arena`, header nav pill, and Command Palette entry) into `web/src/App.tsx`, featuring a 2–4 variant composer with quick presets & discovered model autocomplete, live side-by-side variant cards (status, diff `+N/-M` & changed files, command pass/fail & exit code, turns, duration, tokens & USD cost, expandable inline unified diff preview, jump to IDE/Diff), auto-polling while active, and one-click **Keep Winner** with optional losing worktree cleanup.
 
 ### Phase 19 — Cost, Usage & Agent Analytics Dashboard (Planned)
 

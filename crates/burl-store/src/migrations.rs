@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -657,6 +657,53 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 9, name = "0009_turn_checkpoints", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&10) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 10 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("comparison_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN comparison_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 10 (jobs.comparison_id) failed: {e}"))
+                })?;
+        }
+
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_jobs_comparison_id ON jobs(comparison_id);",
+            r#"
+            CREATE TABLE IF NOT EXISTS job_comparisons (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT,
+                winner_job_id TEXT,
+                created_by TEXT,
+                created_by_name TEXT,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_job_comparisons_created ON job_comparisons(created_at DESC);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 10 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 10, "0010_job_comparisons").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 10 failed: {e}")))?;
+        info!(version = 10, name = "0010_job_comparisons", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1147,6 +1194,35 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 9, "0009_turn_checkpoints").await?;
         info!(version = 9, name = "0009_turn_checkpoints", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&10) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS comparison_id TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_comparison_id ON jobs(comparison_id)",
+            r#"
+            CREATE TABLE IF NOT EXISTS job_comparisons (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                base_branch TEXT,
+                winner_job_id TEXT,
+                created_by TEXT,
+                created_by_name TEXT,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_job_comparisons_created ON job_comparisons(created_at DESC)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 10 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 10, "0010_job_comparisons").await?;
+        info!(version = 10, name = "0010_job_comparisons", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

@@ -238,6 +238,8 @@ pub struct Job {
     pub created_by_name: Option<String>,
     #[serde(default)]
     pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +309,94 @@ pub struct SteerJobRequest {
 pub struct ApprovalDecisionRequest {
     pub approved: bool,
     pub note: Option<String>,
+}
+
+// --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonVariantSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateComparisonRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub visibility: JobVisibility,
+    pub variants: Vec<ComparisonVariantSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobComparison {
+    pub id: Uuid,
+    pub title: String,
+    pub prompt: String,
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_job_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    #[serde(default)]
+    pub visibility: JobVisibility,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonVariantSummary {
+    pub job: Job,
+    pub variant_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<i64>,
+    pub files_changed: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    #[serde(default)]
+    pub diff_files: Vec<String>,
+    pub commands_total: usize,
+    pub commands_failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_exit_code: Option<i32>,
+    pub is_winner: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonDetail {
+    pub comparison: JobComparison,
+    pub variants: Vec<ComparisonVariantSummary>,
+    pub overall_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteWinnerRequest {
+    pub winner_job_id: Uuid,
+    #[serde(default)]
+    pub cleanup_losers: bool,
 }
 
 #[cfg(test)]

@@ -775,6 +775,7 @@ mod tests {
             created_by: None,
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,
+            comparison_id: None,
         };
         let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
         let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);

@@ -568,6 +568,7 @@ mod tests {
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
+            comparison_id: None,
         }
     }
 

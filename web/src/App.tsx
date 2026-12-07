@@ -30,6 +30,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Square,
+  Swords,
   Terminal,
   Trash2,
   User as UserIcon,
@@ -39,6 +40,7 @@ import {
   X,
 } from "lucide-react";
 import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
+import { ArenaPane } from "./components/ArenaPane";
 import { AuditTrailPane } from "./components/AuditTrailPane";
 import { BurlAppIcon, BurlLockup, BurlMark, BurlWordmark } from "./components/BurlBrand";
 import { CodeExplorerPane } from "./components/CodeExplorerPane";
@@ -206,9 +208,12 @@ export function App() {
 
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
-  const [workspaceMode, setWorkspaceMode] = useState<"jobs" | "pipelines">(() => {
+  const [workspaceMode, setWorkspaceMode] = useState<"jobs" | "pipelines" | "arena">(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("view") === "pipelines" ? "pipelines" : "jobs";
+    const v = params.get("view");
+    if (v === "pipelines") return "pipelines";
+    if (v === "arena") return "arena";
+    return "jobs";
   });
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -910,6 +915,12 @@ export function App() {
         run: () => setWorkspaceMode("pipelines"),
       },
       {
+        id: "view-arena",
+        category: "View",
+        label: "Switch to Model Arena (Best-of-N Comparisons)",
+        run: () => setWorkspaceMode("arena"),
+      },
+      {
         id: "view-jobs",
         category: "View",
         label: "Switch to Jobs Workspace",
@@ -1240,6 +1251,18 @@ export function App() {
                 <GitFork className="h-3.5 w-3.5" />
                 <span>Pipelines</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("arena")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "arena"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Swords className="h-3.5 w-3.5" />
+                <span>Arena</span>
+              </button>
             </div>
             {serverInfo && (
               <span
@@ -1411,6 +1434,20 @@ export function App() {
             setWorkspaceMode("jobs");
           }}
           onOpenMcpSettings={() => openSettingsTab("mcp-knowledge")}
+        />
+      ) : workspaceMode === "arena" ? (
+        <ArenaPane
+          me={me}
+          serverInfo={serverInfo}
+          agents={agents}
+          onOpenJob={(jobId, tab) => {
+            setSelectedJobId(jobId);
+            if (tab === "diff") {
+              setActiveTab("diff");
+              setRightPaneTab("diff");
+            }
+            setWorkspaceMode("jobs");
+          }}
         />
       ) : (
       <div className="relative flex min-h-0 flex-1">

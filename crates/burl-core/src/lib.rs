@@ -24,8 +24,10 @@ pub use identity::{
     PresenceParticipant, Role, SessionRecord, User, UserJobTemplate,
 };
 pub use job::{
-    AgentKind, AgentPresetInfo, ApprovalDecisionRequest, CreateJobRequest, Job, JobStatus,
-    JobVisibility, ResumeJobRequest, RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
+    AgentKind, AgentPresetInfo, ApprovalDecisionRequest, ComparisonDetail,
+    ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
+    Job, JobComparison, JobStatus, JobVisibility, PromoteWinnerRequest, ResumeJobRequest,
+    RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
 };
 pub use pipeline::{
     render_step_prompt, starter_pipeline_templates, topological_layers,

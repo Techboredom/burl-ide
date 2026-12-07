@@ -1,4 +1,5 @@
 mod audit;
+mod comparisons;
 mod identity;
 mod migrations;
 mod pipelines;
@@ -9,7 +10,8 @@ pub use postgres::{ControlCommand, DashboardNotifyKind, PostgresStore, StoreNoti
 
 use burl_core::{
     verify_job_audit_chain, AgentKind, ApiTokenPublic, AuditQueryFilter, BurlError,
-    ControlPlaneAuditEvent, EventPayload, Job, JobAuditSummary, JobCommandRun, JobEvent,
+    ControlPlaneAuditEvent, EventPayload, Job, JobAuditSummary, JobCommandRun, JobComparison,
+    JobEvent,
     JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
     NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
     PipelineStepRun, Result, Role, SessionRecord, User, TurnCheckpointInfo, UserJobTemplate,
@@ -182,6 +184,54 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => s.list_jobs().await,
             Self::Postgres(p) => p.list_jobs().await,
+        }
+    }
+
+    pub async fn list_jobs_for_comparison(&self, comparison_id: Uuid) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => s.list_jobs_for_comparison(comparison_id).await,
+            Self::Postgres(p) => p.list_jobs_for_comparison(comparison_id).await,
+        }
+    }
+
+    // --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+
+    pub async fn create_comparison(&self, cmp: &JobComparison) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => comparisons::sqlite_create_comparison(&s.pool, cmp).await,
+            Self::Postgres(p) => comparisons::pg_create_comparison(p.pool(), cmp).await,
+        }
+    }
+
+    pub async fn get_comparison(&self, id: Uuid) -> Result<Option<JobComparison>> {
+        match self {
+            Self::Sqlite(s) => comparisons::sqlite_get_comparison(&s.pool, id).await,
+            Self::Postgres(p) => comparisons::pg_get_comparison(p.pool(), id).await,
+        }
+    }
+
+    pub async fn list_comparisons(&self) -> Result<Vec<JobComparison>> {
+        match self {
+            Self::Sqlite(s) => comparisons::sqlite_list_comparisons(&s.pool).await,
+            Self::Postgres(p) => comparisons::pg_list_comparisons(p.pool()).await,
+        }
+    }
+
+    pub async fn set_comparison_winner(
+        &self,
+        id: Uuid,
+        winner_job_id: Uuid,
+    ) -> Result<Option<JobComparison>> {
+        match self {
+            Self::Sqlite(s) => comparisons::sqlite_set_comparison_winner(&s.pool, id, winner_job_id).await,
+            Self::Postgres(p) => comparisons::pg_set_comparison_winner(p.pool(), id, winner_job_id).await,
+        }
+    }
+
+    pub async fn delete_comparison(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => comparisons::sqlite_delete_comparison(&s.pool, id).await,
+            Self::Postgres(p) => comparisons::pg_delete_comparison(p.pool(), id).await,
         }
     }
 
@@ -973,14 +1023,14 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28
+                ?25, ?26, ?27, ?28, ?29
             )
             "#,
         )
@@ -1012,6 +1062,7 @@ impl SqliteStore {
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
         .bind(&job.runtime_plugin_id)
+        .bind(job.comparison_id.map(|u| u.to_string()))
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -1029,7 +1080,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1052,7 +1103,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1060,6 +1111,30 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("list_jobs failed: {e}")))?;
+
+        rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn list_jobs_for_comparison(&self, comparison_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, title, prompt, agent, repo_path, base_branch,
+                worktree_branch, workspace_path, command_override, model,
+                status, exit_code, error_message, created_at, started_at,
+                finished_at, last_seq, turns, input_tokens, output_tokens,
+                estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
+            FROM jobs
+            WHERE comparison_id = ?1
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(comparison_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("list_jobs_for_comparison failed: {e}")))?;
 
         rows.into_iter().map(row_to_job).collect()
     }
@@ -1546,6 +1621,11 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .ok()
             .and_then(|s| JobVisibility::from_str(&s).ok())
             .unwrap_or_default(),
+        comparison_id: row
+            .try_get::<Option<String>, _>("comparison_id")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
     })
 }
 
@@ -1626,6 +1706,7 @@ mod tests {
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
+            comparison_id: None,
         }
     }
 
@@ -2204,5 +2285,54 @@ steps:
         assert_eq!(store.list_turn_checkpoints(job.id).await.unwrap().len(), 2);
 
         let _ = std::fs::remove_file(&path);
+    }
+    #[tokio::test]
+    async fn sqlite_comparisons_crud_and_linked_jobs_work() {
+        let dir = std::env::temp_dir().join(format!("burl-cmp-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let store = JobStore::connect_sqlite(&db).await.unwrap();
+
+        let cmp_id = Uuid::new_v4();
+        let cmp = JobComparison {
+            id: cmp_id,
+            title: "Arena: Implement dark mode".to_string(),
+            prompt: "Add dark mode toggle".to_string(),
+            repo_path: "/tmp/repo".to_string(),
+            base_branch: Some("main".to_string()),
+            winner_job_id: None,
+            created_by: None,
+            created_by_name: Some("alice".to_string()),
+            visibility: JobVisibility::Shared,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        store.create_comparison(&cmp).await.unwrap();
+
+        let mut j1 = make_job(JobStatus::Succeeded, Utc::now(), Some(Utc::now()));
+        j1.comparison_id = Some(cmp_id);
+        let mut j2 = make_job(JobStatus::Succeeded, Utc::now(), Some(Utc::now()));
+        j2.comparison_id = Some(cmp_id);
+        store.create_job(&j1).await.unwrap();
+        store.create_job(&j2).await.unwrap();
+
+        let linked = store.list_jobs_for_comparison(cmp_id).await.unwrap();
+        assert_eq!(linked.len(), 2);
+        assert_eq!(linked[0].comparison_id, Some(cmp_id));
+
+        let promoted = store
+            .set_comparison_winner(cmp_id, j2.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.winner_job_id, Some(j2.id));
+        assert!(promoted.resolved_at.is_some());
+
+        let all = store.list_comparisons().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(store.delete_comparison(cmp_id).await.unwrap());
+        assert!(store.get_comparison(cmp_id).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

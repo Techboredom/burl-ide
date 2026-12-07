@@ -61,6 +61,7 @@ export interface Job {
   created_by?: string | null;
   created_by_name?: string | null;
   visibility?: JobVisibility;
+  comparison_id?: string | null;
 }
 
 export interface TurnCheckpointInfo {
@@ -1078,4 +1079,65 @@ export interface RuntimePluginTestResult {
   binary: string | null;
   version_output: string | null;
   error: string | null;
+}
+
+// --- Phase 18: Parallel "Best-of-N" / Model Arena Comparisons ---
+
+export interface ComparisonVariantSpec {
+  label?: string;
+  agent: AgentKind;
+  runtime_plugin_id?: string;
+  model?: string;
+  command_override?: string;
+}
+
+export interface CreateComparisonRequest {
+  title?: string;
+  prompt: string;
+  repo_path?: string;
+  base_branch?: string;
+  require_approval?: boolean;
+  max_turns?: number;
+  max_cost_usd?: number;
+  visibility?: JobVisibility;
+  variants: ComparisonVariantSpec[];
+}
+
+export interface JobComparison {
+  id: string;
+  title: string;
+  prompt: string;
+  repo_path: string;
+  base_branch?: string | null;
+  winner_job_id?: string | null;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  visibility?: JobVisibility;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ComparisonVariantSummary {
+  job: Job;
+  variant_label: string;
+  duration_secs?: number | null;
+  files_changed: number;
+  added_lines: number;
+  removed_lines: number;
+  diff_files: string[];
+  commands_total: number;
+  commands_failed: number;
+  last_command_exit_code?: number | null;
+  is_winner: boolean;
+}
+
+export interface ComparisonDetail {
+  comparison: JobComparison;
+  variants: ComparisonVariantSummary[];
+  overall_status: "running" | "ready" | "resolved" | "failed" | string;
+}
+
+export interface PromoteWinnerRequest {
+  winner_job_id: string;
+  cleanup_losers?: boolean;
 }
