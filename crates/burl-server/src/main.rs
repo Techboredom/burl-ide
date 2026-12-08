@@ -948,7 +948,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             5.0
         },
         if args.rate_limit_rps > 0.0 {
-            args.rate_limit_burst.min(20).max(5)
+            args.rate_limit_burst.clamp(5, 20)
         } else {
             20
         },

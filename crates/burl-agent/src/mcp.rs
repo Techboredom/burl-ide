@@ -669,7 +669,7 @@ impl Drop for LegacySseTransport {
 }
 
 enum TransportClient {
-    Stdio(StdioTransport),
+    Stdio(Box<StdioTransport>),
     StreamableHttp(StreamableHttpTransport),
     LegacySse(LegacySseTransport),
 }
@@ -704,7 +704,7 @@ impl McpConnection {
     ) -> Result<(Self, String, Vec<(String, String, Value)>)> {
         let transport = match cfg.transport {
             McpTransport::Stdio => {
-                TransportClient::Stdio(StdioTransport::spawn(cfg, workspace_dir).await?)
+                TransportClient::Stdio(Box::new(StdioTransport::spawn(cfg, workspace_dir).await?))
             }
             McpTransport::StreamableHttp => {
                 let url = cfg
