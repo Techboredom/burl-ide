@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -134,6 +134,7 @@ pub struct JobManager {
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
     control_plane_url: String,
     worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
+    spend_limit_lock: Mutex<()>,
 }
 
 impl JobManager {
@@ -187,6 +188,7 @@ impl JobManager {
             workspaces: RwLock::new(HashMap::new()),
             control_plane_url: config.control_plane_url.trim_end_matches('/').to_string(),
             worker_sessions: RwLock::new(HashMap::new()),
+            spend_limit_lock: Mutex::new(()),
         })
     }
 
@@ -222,9 +224,17 @@ impl JobManager {
                             let mgr = Arc::clone(self);
                             let job_clone = job.clone();
                             tokio::spawn(async move {
-                                mgr.consume_running_process(&job_clone, running, None).await;
-                                mgr.active_controls.write().await.remove(&job_clone.id);
-                                mgr.cancelled_jobs.write().await.remove(&job_clone.id);
+                                let allow_repo_local = mgr
+                                    .allow_repo_local_for_user(job_clone.created_by)
+                                    .await;
+                                mgr.consume_running_process(
+                                    &job_clone,
+                                    running,
+                                    None,
+                                    allow_repo_local,
+                                )
+                                .await;
+                                mgr.evict_finished_job_memory(job_clone.id).await;
                             });
                         }
                         Ok(None) => {
@@ -747,28 +757,46 @@ impl JobManager {
                     job: updated.clone(),
                 });
 
-                // For non-native agents that emit UsageUpdated telemetry, enforce max_cost_usd
-                // and max_turns guardrails by stopping the process when a budget is reached.
-                // (Native agent enforces its own guardrails cleanly with checkpoint preservation.)
-                if updated.agent != AgentKind::Native && !self.is_cancelled(job_id).await {
-                    let cost_exceeded = match (cost, updated.max_cost_usd) {
-                        (Some(current_cost), Some(max_cost))
-                            if max_cost > 0.0 && current_cost >= max_cost =>
+                if !self.is_cancelled(job_id).await {
+                    let mut stop_reason: Option<String> = None;
+
+                    // For non-native agents that emit UsageUpdated telemetry, enforce max_cost_usd
+                    // and max_turns guardrails by stopping the process when a budget is reached.
+                    // (Native agent enforces its own guardrails cleanly with checkpoint preservation.)
+                    if updated.agent != AgentKind::Native {
+                        let cost_exceeded = match (cost, updated.max_cost_usd) {
+                            (Some(current_cost), Some(max_cost))
+                                if max_cost > 0.0 && current_cost >= max_cost =>
+                            {
+                                Some(format!(
+                                    "Cost budget reached (${current_cost:.4} >= ${max_cost:.4}) — stopping job"
+                                ))
+                            }
+                            _ => None,
+                        };
+
+                        let turns_exceeded = updated.max_turns.and_then(|max_turns| {
+                            (max_turns > 0 && turns >= max_turns).then(|| {
+                                format!("Turn limit reached ({turns} >= {max_turns}) — stopping job")
+                            })
+                        });
+                        stop_reason = cost_exceeded.or(turns_exceeded);
+                    }
+
+                    // Mid-run monthly spend cap enforcement across ALL agent runtimes
+                    if stop_reason.is_none() && cost.is_some_and(|c| c > 0.0) {
+                        if let Err(e) = self
+                            .check_monthly_spend_for_owner(
+                                updated.created_by,
+                                updated.created_by_name.as_deref(),
+                            )
+                            .await
                         {
-                            Some(format!(
-                                "Cost budget reached (${current_cost:.4} >= ${max_cost:.4}) — stopping job"
-                            ))
+                            stop_reason = Some(format!("{e} — stopping job"));
                         }
-                        _ => None,
-                    };
+                    }
 
-                    let turns_exceeded = updated.max_turns.and_then(|max_turns| {
-                        (max_turns > 0 && turns >= max_turns).then(|| {
-                            format!("Turn limit reached ({turns} >= {max_turns}) — stopping job")
-                        })
-                    });
-
-                    if let Some(reason) = cost_exceeded.or(turns_exceeded) {
+                    if let Some(reason) = stop_reason {
                         self.cancelled_jobs.write().await.insert(job_id);
                         let _ = self
                             .persist_and_broadcast(
@@ -909,11 +937,14 @@ impl JobManager {
         ))
     }
 
-    /// Enforces configured monthly global and per-user USD spend caps prior to launching a job.
-    pub async fn enforce_monthly_spend_limits(&self, actor: &ActorContext) -> Result<()> {
+    async fn check_monthly_spend_for_owner(
+        &self,
+        user_id: Option<Uuid>,
+        username_or_display: Option<&str>,
+    ) -> Result<()> {
         let limits = self.settings.get_spend_limits().await?;
         let global_lim = limits.effective_global_limit();
-        let user_lim = limits.effective_user_limit(actor.user_id, Some(actor.username.as_str()));
+        let user_lim = limits.effective_user_limit(user_id, username_or_display);
         if global_lim.is_none() && user_lim.is_none() {
             return Ok(());
         }
@@ -922,7 +953,7 @@ impl JobManager {
         let month_start = utc_month_start(now);
         let (global_spent, user_spent) = self
             .store
-            .monthly_spend_totals(month_start, actor.user_id)
+            .monthly_spend_totals(month_start, user_id)
             .await?;
 
         if let Some(lim) = global_lim {
@@ -934,13 +965,48 @@ impl JobManager {
         }
         if let Some(lim) = user_lim {
             if user_spent >= lim {
+                let label = username_or_display.unwrap_or("user");
                 return Err(BurlError::Forbidden(format!(
-                    "monthly user USD spend limit reached (${user_spent:.2} / ${lim:.2}) for {}; ask an admin to raise your cap in Analytics",
-                    actor.display_name
+                    "monthly user USD spend limit reached (${user_spent:.2} / ${lim:.2}) for {label}; ask an admin to raise your cap in Analytics"
                 )));
             }
         }
         Ok(())
+    }
+
+    async fn allow_repo_local_for_user(&self, user_id: Option<Uuid>) -> bool {
+        let Some(uid) = user_id else {
+            return false;
+        };
+        self.store
+            .get_user(uid)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|u| !u.disabled && u.role.can_manage_system())
+    }
+
+    async fn evict_finished_job_memory(&self, job_id: Uuid) {
+        self.active_controls.write().await.remove(&job_id);
+        self.pending_approvals
+            .write()
+            .await
+            .retain(|(jid, _), _| *jid != job_id);
+        self.worker_sessions.write().await.remove(&job_id);
+        self.cancelled_jobs.write().await.remove(&job_id);
+        self.workspaces.write().await.remove(&job_id);
+        let mut ch = self.job_channels.write().await;
+        if let Some(tx) = ch.get(&job_id) {
+            if tx.receiver_count() == 0 {
+                ch.remove(&job_id);
+            }
+        }
+    }
+
+    /// Enforces configured monthly global and per-user USD spend caps prior to launching a job.
+    pub async fn enforce_monthly_spend_limits(&self, actor: &ActorContext) -> Result<()> {
+        self.check_monthly_spend_for_owner(actor.user_id, Some(actor.username.as_str()))
+            .await
     }
 
     pub async fn create_and_start_job(
@@ -968,16 +1034,16 @@ impl JobManager {
         extra_env: HashMap<String, String>,
         comparison_id: Option<Uuid>,
     ) -> Result<Job> {
+        let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
 
-        if req.prompt.trim().is_empty()
-            && req
-                .command_override
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-        {
+        let has_cmd_override = req
+            .command_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        if req.prompt.trim().is_empty() && !has_cmd_override {
             return Err(BurlError::InvalidRequest(
                 "prompt (or command_override) cannot be empty".to_string(),
             ));
@@ -994,6 +1060,20 @@ impl JobManager {
         } else {
             req.agent
         };
+
+        let allow_privileged_exec = actor.role.can_manage_system();
+        if !allow_privileged_exec {
+            if effective_agent == AgentKind::CustomShell {
+                return Err(BurlError::Forbidden(
+                    "custom-shell agent requires Admin or Operator role".to_string(),
+                ));
+            }
+            if has_cmd_override {
+                return Err(BurlError::Forbidden(
+                    "command_override requires Admin or Operator role".to_string(),
+                ));
+            }
+        }
 
         if self.is_containerized_runner() && effective_agent == AgentKind::Acp {
             return Err(BurlError::InvalidRequest(format!(
@@ -1067,7 +1147,7 @@ impl JobManager {
             })?;
             let plugin = self
                 .settings
-                .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)))
+                .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)), allow_privileged_exec)
                 .await
                 .ok_or_else(|| {
                     BurlError::InvalidRequest(format!("runtime plugin '{pid}' is not registered"))
@@ -1162,10 +1242,12 @@ impl JobManager {
             job: created.clone(),
         });
 
+        drop(_spend_guard);
         let mgr = Arc::clone(self);
         let job_clone = created.clone();
         tokio::spawn(async move {
-            mgr.execute_job(job_clone, None, None, extra_env).await;
+            mgr.execute_job(job_clone, None, None, extra_env, allow_privileged_exec)
+                .await;
         });
 
         Ok(created)
@@ -1248,6 +1330,7 @@ impl JobManager {
         }
 
         // Pre-validate every variant before persisting comparison or spawning any jobs
+        let allow_privileged_exec = actor.role.can_manage_system();
         let mut normalized_variants = Vec::with_capacity(req.variants.len());
         for (idx, variant) in req.variants.iter().enumerate() {
             let runtime_plugin_id = variant
@@ -1261,6 +1344,26 @@ impl JobManager {
             } else {
                 variant.agent
             };
+
+            if !allow_privileged_exec {
+                if effective_agent == AgentKind::CustomShell {
+                    return Err(BurlError::Forbidden(format!(
+                        "variant {}: custom-shell agent requires Admin or Operator role",
+                        idx + 1
+                    )));
+                }
+                if variant
+                    .command_override
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(BurlError::Forbidden(format!(
+                        "variant {}: command_override requires Admin or Operator role",
+                        idx + 1
+                    )));
+                }
+            }
 
             if self.is_containerized_runner() && effective_agent == AgentKind::Acp {
                 return Err(BurlError::InvalidRequest(format!(
@@ -1293,7 +1396,7 @@ impl JobManager {
                 })?;
                 let plugin = self
                     .settings
-                    .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)))
+                    .resolve_runtime_plugin(pid, Some(Path::new(&repo_path)), allow_privileged_exec)
                     .await
                     .ok_or_else(|| {
                         BurlError::InvalidRequest(format!(
@@ -1381,7 +1484,7 @@ impl JobManager {
             .await?;
         }
 
-        self.build_comparison_detail(comparison).await
+        self.build_comparison_detail(comparison, true).await
     }
 
     pub async fn list_comparisons(&self, actor: &ActorContext) -> Result<Vec<ComparisonDetail>> {
@@ -1394,7 +1497,8 @@ impl JobManager {
             {
                 continue;
             }
-            out.push(self.build_comparison_detail(cmp).await?);
+            // Avoid N+1 `git diff` subprocesses when listing comparisons; use persisted audit metrics.
+            out.push(self.build_comparison_detail(cmp, false).await?);
         }
         Ok(out)
     }
@@ -1408,7 +1512,7 @@ impl JobManager {
             .store
             .get_comparison(id)
             .await?
-            .ok_or_else(|| BurlError::InvalidRequest(format!("comparison '{id}' not found")))?;
+            .ok_or_else(|| BurlError::NotFound(format!("comparison '{id}' not found")))?;
         if !actor
             .role
             .can_view_job(cmp.visibility, actor.owns_job(cmp.created_by))
@@ -1417,7 +1521,7 @@ impl JobManager {
                 "you do not have permission to view this private comparison".to_string(),
             ));
         }
-        self.build_comparison_detail(cmp).await
+        self.build_comparison_detail(cmp, true).await
     }
 
     pub async fn promote_comparison_winner(
@@ -1444,11 +1548,25 @@ impl JobManager {
             )));
         }
 
+        if let Some(existing_winner) = cmp.winner_job_id {
+            if existing_winner != req.winner_job_id {
+                return Err(BurlError::InvalidState(format!(
+                    "comparison '{id}' already has a promoted winner ('{existing_winner}')"
+                )));
+            }
+        }
+
         let jobs = self.store.list_jobs_for_comparison(id).await?;
-        if !jobs.iter().any(|j| j.id == req.winner_job_id) {
-            return Err(BurlError::InvalidRequest(format!(
+        let winner = jobs.iter().find(|j| j.id == req.winner_job_id).ok_or_else(|| {
+            BurlError::InvalidRequest(format!(
                 "job '{}' does not belong to comparison '{id}'",
                 req.winner_job_id
+            ))
+        })?;
+        if winner.status != JobStatus::Succeeded {
+            return Err(BurlError::InvalidState(format!(
+                "cannot promote job '{}' with status '{}' as winner (must be succeeded)",
+                winner.id, winner.status
             )));
         }
 
@@ -1456,7 +1574,7 @@ impl JobManager {
             .store
             .set_comparison_winner(id, req.winner_job_id)
             .await?
-            .ok_or_else(|| BurlError::InvalidRequest(format!("comparison '{id}' not found")))?;
+            .ok_or_else(|| BurlError::NotFound(format!("comparison '{id}' not found")))?;
 
         let _ = self
             .emit_event(
@@ -1497,7 +1615,7 @@ impl JobManager {
             }
         }
 
-        self.build_comparison_detail(updated).await
+        self.build_comparison_detail(updated, true).await
     }
 
     pub async fn delete_comparison(
@@ -1546,6 +1664,7 @@ impl JobManager {
     async fn build_comparison_detail(
         &self,
         comparison: JobComparison,
+        include_live_git: bool,
     ) -> Result<ComparisonDetail> {
         let jobs = self.store.list_jobs_for_comparison(comparison.id).await?;
         let mut variants = Vec::with_capacity(jobs.len());
@@ -1589,9 +1708,13 @@ impl JobManager {
                 Err(_) => (0, 0, None, Vec::new(), 0, 0),
             };
 
-            let live_git = match self.resolve_job_workspace_target(job.id).await {
-                Ok(WorkspaceTarget::Local(ws_dir)) => collect_local_git_diff_stats(&ws_dir).await,
-                _ => None,
+            let live_git = if include_live_git {
+                match self.resolve_job_workspace_target(job.id).await {
+                    Ok(WorkspaceTarget::Local(ws_dir)) => collect_local_git_diff_stats(&ws_dir).await,
+                    _ => None,
+                }
+            } else {
+                None
             };
 
             let (files_changed, added_lines, removed_lines, diff_files) =
@@ -1645,7 +1768,15 @@ impl JobManager {
         })
     }
 
-    pub async fn resume_job(self: &Arc<Self>, job_id: Uuid, req: ResumeJobRequest) -> Result<Job> {
+    pub async fn resume_job(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        req: ResumeJobRequest,
+        actor: &ActorContext,
+    ) -> Result<Job> {
+        let _spend_guard = self.spend_limit_lock.lock().await;
+        self.enforce_monthly_spend_limits(actor).await?;
+
         let existing = self
             .store
             .get_job(job_id)
@@ -1666,28 +1797,48 @@ impl JobManager {
             BurlError::InvalidState("no saved turn checkpoint found for this job".to_string())
         })?;
 
+        // Atomic CAS ensures concurrent resume requests cannot double-spawn the same job.
+        let updated = self
+            .store
+            .transition_terminal_job_to_queued(job_id)
+            .await?
+            .ok_or_else(|| {
+                BurlError::InvalidState("job is already active or no longer terminal".to_string())
+            })?;
+
         self.cancelled_jobs.write().await.remove(&job_id);
         self.queued_cancels
             .write()
             .await
             .insert(job_id, CancellationToken::new());
 
-        let updated = self
-            .transition_status(
+        let _ = self
+            .emit_event(
                 job_id,
-                Some(existing.status),
-                JobStatus::Queued,
-                Some("Resuming job from saved checkpoint".to_string()),
-                None,
-                None,
+                EventPayload::StatusChanged {
+                    from: Some(existing.status),
+                    to: JobStatus::Queued,
+                    message: Some("Resuming job from saved checkpoint".to_string()),
+                },
             )
-            .await?;
+            .await;
+        let _ = self.dashboard_tx.send(DashboardEvent::JobUpdated {
+            job: updated.clone(),
+        });
 
+        drop(_spend_guard);
+        let allow_repo_local = actor.role.can_manage_system();
         let mgr = Arc::clone(self);
         let job_clone = updated.clone();
         tokio::spawn(async move {
-            mgr.execute_job(job_clone, Some(checkpoint), req.prompt, HashMap::new())
-                .await;
+            mgr.execute_job(
+                job_clone,
+                Some(checkpoint),
+                req.prompt,
+                HashMap::new(),
+                allow_repo_local,
+            )
+            .await;
         });
 
         Ok(updated)
@@ -1773,7 +1924,7 @@ impl JobManager {
 
         let updated = self
             .store
-            .update_job_telemetry(
+            .reset_job_telemetry(
                 job_id,
                 cp_info.turn,
                 cp_info.input_tokens,
@@ -1818,7 +1969,7 @@ impl JobManager {
         });
 
         if let Some(prompt) = next_prompt {
-            self.resume_job(job_id, ResumeJobRequest { prompt: Some(prompt) })
+            self.resume_job(job_id, ResumeJobRequest { prompt: Some(prompt) }, actor)
                 .await
         } else {
             Ok(updated)
@@ -2140,6 +2291,7 @@ impl JobManager {
         resume_checkpoint: Option<String>,
         followup_prompt: Option<String>,
         extra_env: HashMap<String, String>,
+        allow_repo_local: bool,
     ) {
         let job_id = job.id;
         info!(job_id = %job_id, agent = %job.agent, resuming = resume_checkpoint.is_some(), "starting job execution");
@@ -2319,7 +2471,7 @@ impl JobManager {
                 let plugin_id = job.runtime_plugin_id.as_deref().unwrap_or("");
                 let resolved = self
                     .settings
-                    .resolve_runtime_plugin(plugin_id, Some(&handle.path))
+                    .resolve_runtime_plugin(plugin_id, Some(&handle.path), allow_repo_local)
                     .await;
                 let Some(plugin) = resolved else {
                     self.fail_job_with_notice(
@@ -2329,28 +2481,24 @@ impl JobManager {
                         &format!("Runtime plugin '{plugin_id}' is no longer registered"),
                     )
                     .await;
+                    self.evict_finished_job_memory(job_id).await;
                     return;
                 };
                 if plugin.def.protocol == RuntimePluginProtocol::Acp {
                     self.execute_acp_job(&job, &handle, &extra_env, Some(plugin))
                         .await;
                 } else {
-                    self.execute_cli_job(&job, &handle, &extra_env, Some(plugin))
+                    self.execute_cli_job(&job, &handle, &extra_env, Some(plugin), allow_repo_local)
                         .await;
                 }
             }
             _ => {
-                self.execute_cli_job(&job, &handle, &extra_env, None).await;
+                self.execute_cli_job(&job, &handle, &extra_env, None, allow_repo_local)
+                    .await;
             }
         }
 
-        self.active_controls.write().await.remove(&job_id);
-        self.pending_approvals
-            .write()
-            .await
-            .retain(|(jid, _), _| *jid != job_id);
-        self.worker_sessions.write().await.remove(&job_id);
-        self.cancelled_jobs.write().await.remove(&job_id);
+        self.evict_finished_job_memory(job_id).await;
         info!(job_id = %job_id, "job execution finished");
     }
 
@@ -2394,18 +2542,12 @@ impl JobManager {
                 let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
                 let mut env_map = std::collections::BTreeMap::new();
                 for (k, v) in p.def.env_vars {
-                    if !burl_core::CONTROL_PLANE_SECRET_ENVS
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(&k))
-                    {
+                    if !burl_core::is_blocked_child_env(&k) {
                         env_map.insert(k, v);
                     }
                 }
                 for (k, v) in p.secret_env_vars {
-                    if !burl_core::CONTROL_PLANE_SECRET_ENVS
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(&k))
-                    {
+                    if !burl_core::is_blocked_child_env(&k) {
                         env_map.insert(k, v);
                     }
                 }
@@ -2422,7 +2564,7 @@ impl JobManager {
                 }
             };
             for (k, v) in job_env_clone {
-                if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                if !burl_core::is_blocked_child_env(&k) {
                     extra_env.insert(k, v);
                 }
             }
@@ -2692,11 +2834,12 @@ impl JobManager {
             let handle_clone = handle.clone();
             let extra_env_clone = job_extra_env.clone();
             let control_url = self.control_plane_url.clone();
+            let worker_token_cleanup = worker_token.clone();
             tokio::spawn(async move {
                 let res = if mgr.is_containerized_runner() {
                     let mut env_vars = HashMap::new();
                     for (k, v) in &extra_env_clone {
-                        if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                        if !burl_core::is_blocked_child_env(k) {
                             env_vars.insert(k.clone(), v.clone());
                         }
                     }
@@ -2757,6 +2900,10 @@ impl JobManager {
                         BurlError::Agent(format!("failed to locate burl binary: {e}"))
                     })?;
                     let mut cmd = tokio::process::Command::new(exe);
+                    burl_core::scrub_std_command_env(cmd.as_std_mut());
+                    for key in burl_core::DANGEROUS_CHILD_ENV_VARS {
+                        cmd.env_remove(key);
+                    }
                     cmd.args([
                         "worker",
                         "--control-plane-url",
@@ -2767,15 +2914,29 @@ impl JobManager {
                         &handle_clone.path.display().to_string(),
                     ])
                     .env("BURL_WORKER_TOKEN", worker_token)
+                    .kill_on_drop(true)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                     let mut child = cmd.spawn().map_err(|e| {
                         BurlError::Agent(format!("failed to spawn burl worker subprocess: {e}"))
                     })?;
-                    tokio::select! {
+                    let stdout_drain = child.stdout.take().map(|mut s| {
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+                        })
+                    });
+                    let stderr_drain = child.stderr.take().map(|mut s| {
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+                        })
+                    });
+                    let outcome = tokio::select! {
                         fin = finished_rx => {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                            if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
                             match fin {
                                 Ok(Ok(())) => Ok(()),
                                 Ok(Err(e)) => Err(BurlError::Agent(e)),
@@ -2789,10 +2950,18 @@ impl JobManager {
                                 Err(e) => Err(BurlError::Agent(format!("burl worker wait error: {e}"))),
                             }
                         }
+                    };
+                    if let Some(t) = stdout_drain {
+                        t.abort();
                     }
+                    if let Some(t) = stderr_drain {
+                        t.abort();
+                    }
+                    outcome
                 };
                 fwd_handle.abort();
                 mgr.worker_sessions.write().await.remove(&job_id);
+                mgr.redactor.unregister_secret(&worker_token_cleanup);
                 res
             })
         } else {
@@ -2809,14 +2978,16 @@ impl JobManager {
 
             let job_clone = job.clone();
             let ws_path = handle.path.clone();
+            let extra_env_clone = job_extra_env.clone();
             tokio::spawn(async move {
-                burl_agent::native::run_native_job_with_mcp(
+                burl_agent::native::run_native_job_with_mcp_and_env(
                     &job_clone,
                     ws_path,
                     resume_checkpoint,
                     followup_prompt,
                     routing_override,
                     mcp_servers,
+                    extra_env_clone,
                     tx,
                     control,
                 )
@@ -3089,6 +3260,7 @@ impl JobManager {
         handle: &WorkspaceHandle,
         job_extra_env: &HashMap<String, String>,
         plugin: Option<ResolvedRuntimePlugin>,
+        allow_repo_local: bool,
     ) {
         let job_id = job.id;
         let resolve_locally = !self.is_containerized_runner();
@@ -3136,10 +3308,7 @@ impl JobManager {
 
         if let Some(ref p) = plugin {
             for (k, v) in &p.secret_env_vars {
-                if !burl_core::CONTROL_PLANE_SECRET_ENVS
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(k))
-                {
+                if !burl_core::is_blocked_child_env(k) {
                     launch_spec.env.insert(k.clone(), v.clone());
                 }
             }
@@ -3162,13 +3331,13 @@ impl JobManager {
                 launch_spec.args.extend(cfg.extra_args.iter().cloned());
             }
             for (k, v) in &cfg.env_vars {
-                if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+                if !burl_core::is_blocked_child_env(k) {
                     launch_spec.env.insert(k.clone(), v.clone());
                 }
             }
         }
         for (k, v) in job_extra_env {
-            if !burl_core::CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) {
+            if !burl_core::is_blocked_child_env(k) {
                 launch_spec.env.insert(k.clone(), v.clone());
             }
         }
@@ -3408,7 +3577,7 @@ impl JobManager {
                 .await;
         }
 
-        self.consume_running_process(job, running, custom_shell_audit)
+        self.consume_running_process(job, running, custom_shell_audit, allow_repo_local)
             .await;
     }
 
@@ -3419,6 +3588,7 @@ impl JobManager {
         job: &Job,
         mut running: RunningProcess,
         custom_shell_audit: Option<CustomShellAuditCtx>,
+        allow_repo_local: bool,
     ) {
         let job_id = job.id;
         let policy = self.settings.policy_engine().await;
@@ -3429,7 +3599,7 @@ impl JobManager {
         let plugin_def = if job.agent == AgentKind::Plugin {
             if let Some(pid) = job.runtime_plugin_id.as_deref() {
                 self.settings
-                    .resolve_runtime_plugin(pid, Some(Path::new(&ws_display)))
+                    .resolve_runtime_plugin(pid, Some(Path::new(&ws_display)), allow_repo_local)
                     .await
                     .map(|p| p.def)
             } else {
@@ -4015,7 +4185,9 @@ fn parse_git_numstat_and_porcelain(
 }
 
 async fn collect_local_git_diff_stats(ws_dir: &Path) -> Option<(Vec<String>, usize, usize)> {
-    let status_out = tokio::process::Command::new("git")
+    let mut status_cmd = tokio::process::Command::new("git");
+    burl_core::scrub_std_command_env(status_cmd.as_std_mut());
+    let status_out = status_cmd
         .arg("-C")
         .arg(ws_dir)
         .args(["status", "--porcelain"])
@@ -4027,7 +4199,9 @@ async fn collect_local_git_diff_stats(ws_dir: &Path) -> Option<(Vec<String>, usi
     }
     let porcelain = String::from_utf8_lossy(&status_out.stdout).into_owned();
 
-    let numstat_head = tokio::process::Command::new("git")
+    let mut head_cmd = tokio::process::Command::new("git");
+    burl_core::scrub_std_command_env(head_cmd.as_std_mut());
+    let numstat_head = head_cmd
         .arg("-C")
         .arg(ws_dir)
         .args(["diff", "--numstat", "HEAD"])
@@ -4037,7 +4211,9 @@ async fn collect_local_git_diff_stats(ws_dir: &Path) -> Option<(Vec<String>, usi
     let numstat = match numstat_head {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            let fallback = tokio::process::Command::new("git")
+            let mut fb_cmd = tokio::process::Command::new("git");
+            burl_core::scrub_std_command_env(fb_cmd.as_std_mut());
+            let fallback = fb_cmd
                 .arg("-C")
                 .arg(ws_dir)
                 .args(["diff", "--numstat"])

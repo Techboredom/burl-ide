@@ -70,7 +70,7 @@ export function TerminalPane({ jobId, runner }: Props) {
     setConnStatus("connecting");
 
     const ws = new WebSocket(
-      buildWsUrl(`/api/v1/jobs/${jobId}/terminal`, {
+      buildWsUrl(`/api/v1/jobs/${encodeURIComponent(jobId)}/terminal`, {
         cols: term.cols,
         rows: term.rows,
       })

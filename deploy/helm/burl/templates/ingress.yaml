@@ -38,4 +38,16 @@ spec:
                   number: {{ $.Values.service.port }}
           {{- end }}
     {{- end }}
+    {{- if .Values.config.previewDomain }}
+    - host: {{ printf "*.%s" .Values.config.previewDomain | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "burl.fullname" $ }}
+                port:
+                  number: {{ $.Values.service.port }}
+    {{- end }}
 {{- end }}

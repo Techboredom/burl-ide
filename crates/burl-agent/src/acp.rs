@@ -1,8 +1,8 @@
 use crate::control::AgentControl;
-use crate::tools::resolve_jailed_path;
+use crate::tools::{canonical_rel_path_for_policy, ensure_writable_jailed_path, resolve_jailed_path};
 use burl_core::{
     BurlError, EventPayload, Job, NoticeLevel, OutputStream, PlanEntry, PlanEntryStatus,
-    PolicyAction, Result, CONTROL_PLANE_SECRET_ENVS,
+    PolicyAction, Result,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -78,12 +78,12 @@ pub async fn run_acp_job_with_config(
         .await;
 
     let mut std_cmd = std::process::Command::new(&program);
-    for secret_key in CONTROL_PLANE_SECRET_ENVS {
-        std_cmd.env_remove(secret_key);
-    }
-    std_cmd.env_remove("BURL_WORKER_TOKEN");
+    burl_core::scrub_std_command_env(&mut std_cmd);
     for (k, v) in extra_env {
-        if !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str()) && k != "BURL_WORKER_TOKEN" {
+        if burl_core::validate_env_key(k).is_ok()
+            && !burl_core::is_blocked_child_env(k)
+            && !v.contains('\0')
+        {
             std_cmd.env(k, v);
         }
     }
@@ -100,7 +100,9 @@ pub async fn run_acp_job_with_config(
         std_cmd.process_group(0);
     }
 
-    let mut child = Command::from(std_cmd)
+    let mut tokio_cmd = Command::from(std_cmd);
+    tokio_cmd.kill_on_drop(true);
+    let mut child = tokio_cmd
         .spawn()
         .map_err(|e| BurlError::Agent(format!("failed to spawn ACP server '{program}': {e}")))?;
 
@@ -581,7 +583,8 @@ async fn handle_agent_request(
         "fs/write_text_file" => {
             let path_str = params.get("path").and_then(Value::as_str).unwrap_or("");
             let content = params.get("content").and_then(Value::as_str).unwrap_or("");
-            let policy = control.policy.evaluate_path(path_str);
+            let canonical_rel = canonical_rel_path_for_policy(workspace_dir, path_str);
+            let policy = control.policy.evaluate_path(&canonical_rel);
             if policy.action == PolicyAction::Deny {
                 let msg = format!(
                     "Write to '{}' blocked by policy rule '{}': {}",
@@ -633,7 +636,7 @@ async fn handle_agent_request(
                     return Ok(());
                 }
             }
-            let res = resolve_jailed_path(workspace_dir, path_str).and_then(|p| {
+            let res = ensure_writable_jailed_path(workspace_dir, path_str).and_then(|p| {
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent)?;
                 }

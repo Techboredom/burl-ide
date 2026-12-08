@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use burl_agent::control::{AgentControl, ApprovalDecision};
-use burl_agent::native::{run_native_job_with_mcp, NativeRuntimeUpdate};
+use burl_agent::native::{run_native_job_with_mcp_and_env, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::{ServerToWorker, WorkerToServer};
-use burl_core::{PolicyEngine, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::PolicyEngine;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -36,8 +36,6 @@ pub struct WorkerArgs {
 }
 
 pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
-    // Scrub worker bridge token from process environment immediately so child shell commands cannot read it.
-    std::env::remove_var("BURL_WORKER_TOKEN");
 
     let ws_url = crate::cli::build_ws_url(
         &args.control_plane_url,
@@ -136,16 +134,19 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         mcp_servers,
     ) = init_payload;
 
-    // Expose non-secret pipeline/MCP/knowledge env vars to workspace tools
-    for (k, v) in extra_env {
-        let key = k.trim();
-        if !key.is_empty()
-            && key != "BURL_WORKER_TOKEN"
-            && !CONTROL_PLANE_SECRET_ENVS.contains(&key)
-        {
-            std::env::set_var(key, v);
-        }
-    }
+    // Filter non-secret pipeline/MCP/knowledge env vars and pass them directly to child tool commands
+    // (avoiding unsafe process-wide `std::env::set_var` in a multi-threaded Tokio runtime).
+    let safe_extra_env: HashMap<String, String> = extra_env
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_string();
+            if !key.is_empty() && !burl_core::is_blocked_child_env(&key) {
+                Some((key, v))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let cancel = CancellationToken::new();
     let (pause_tx, pause_rx) = watch::channel(false);
@@ -165,13 +166,14 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     let job_clone = job.clone();
 
     let mut native_task = tokio::spawn(async move {
-        run_native_job_with_mcp(
+        run_native_job_with_mcp_and_env(
             &job_clone,
             workspace_dir,
             existing_checkpoint,
             followup_prompt,
             Some(routing),
             mcp_servers,
+            safe_extra_env,
             update_tx,
             control,
         )
@@ -237,7 +239,9 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                                 let _ = pause_tx.send(false);
                             }
                             Ok(ServerToWorker::Steer { message }) => {
-                                let _ = steer_tx.send(message).await;
+                                if let Err(err) = steer_tx.try_send(message) {
+                                    warn!(job_id = %args.job_id, error = %err, "worker steer queue full or closed; dropping message");
+                                }
                             }
                             Ok(ServerToWorker::ApprovalDecision { request_id, approved, note }) => {
                                 if let Some(reply_tx) = pending_approvals.remove(&request_id) {

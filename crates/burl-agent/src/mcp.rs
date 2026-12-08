@@ -1,8 +1,10 @@
 use burl_core::{
+    is_blocked_child_env, is_cloud_metadata_ip, is_control_plane_secret_env, validate_env_key,
     BurlError, McpServerRuntimeConfig, McpTransport, Result, CONTROL_PLANE_SECRET_ENVS,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,12 +13,15 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
+use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TOOL_OUTPUT_BYTES: usize = 32_768;
+const MAX_MCP_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MCP_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOLS_PER_SERVER: usize = 128;
 const MAX_TOOL_NAME_LEN: usize = 64;
 
@@ -50,6 +55,15 @@ struct StdioTransport {
     pending: PendingMap,
     next_id: AtomicU64,
     _child: Mutex<Child>,
+    reader_handles: Vec<AbortHandle>,
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        for handle in &self.reader_handles {
+            handle.abort();
+        }
+    }
 }
 
 impl StdioTransport {
@@ -78,12 +92,17 @@ impl StdioTransport {
             cmd.env_remove(secret);
         }
         cmd.env_remove("BURL_WORKER_TOKEN");
+        for (k, _) in std::env::vars_os() {
+            if is_control_plane_secret_env(&k.to_string_lossy()) {
+                cmd.env_remove(&k);
+            }
+        }
 
         for (k, v) in &cfg.env {
             let key = k.trim();
-            if !key.is_empty()
-                && key != "BURL_WORKER_TOKEN"
-                && !CONTROL_PLANE_SECRET_ENVS.contains(&key)
+            if validate_env_key(key).is_ok()
+                && !is_blocked_child_env(key)
+                && !v.contains('\0')
             {
                 cmd.env(key, v);
             }
@@ -106,21 +125,23 @@ impl StdioTransport {
             .ok_or_else(|| BurlError::Agent("stdio MCP child stdout unavailable".to_string()))?;
         let stderr = child.stderr.take();
 
+        let mut reader_handles = Vec::new();
         if let Some(stderr) = stderr {
             let srv_name = cfg.name.clone();
-            tokio::spawn(async move {
+            let h = tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     debug!(mcp_server = %srv_name, stderr = %line, "mcp stdio stderr");
                 }
             });
+            reader_handles.push(h.abort_handle());
         }
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let srv_name = cfg.name.clone();
 
-        tokio::spawn(async move {
+        let stdout_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -146,12 +167,14 @@ impl StdioTransport {
                 ))));
             }
         });
+        reader_handles.push(stdout_handle.abort_handle());
 
         Ok(Self {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
             _child: Mutex::new(child),
+            reader_handles,
         })
     }
 
@@ -213,6 +236,107 @@ impl StdioTransport {
     }
 }
 
+/// Validates an admin-configured MCP HTTP/SSE URL: enforces http/https, blocks
+/// embedded credentials, blocks cloud metadata hosts/IPs, and returns resolved
+/// addresses for DNS pinning with redirects disabled.
+async fn validate_mcp_http_url(raw_url: &str) -> Result<(reqwest::Url, Vec<SocketAddr>)> {
+    let url = reqwest::Url::parse(raw_url)
+        .map_err(|e| BurlError::Agent(format!("invalid MCP URL '{raw_url}': {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(BurlError::Agent(format!(
+            "MCP URL must use http:// or https:// (got '{}')",
+            url.scheme()
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(BurlError::Agent(
+            "MCP URL rejects embedded credentials".to_string(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| BurlError::Agent("MCP URL missing host".to_string()))?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "metadata.google.internal" || host_lower == "metadata.goog" {
+        return Err(BurlError::Agent(format!(
+            "MCP URL blocked cloud metadata host '{host}'"
+        )));
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let mut pinned = Vec::new();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_cloud_metadata_ip(ip) {
+            return Err(BurlError::Agent(format!(
+                "MCP URL blocked cloud metadata IP '{ip}'"
+            )));
+        }
+        pinned.push(SocketAddr::new(ip, port));
+    } else {
+        let addrs = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| BurlError::Agent(format!("MCP DNS lookup failed for '{host}': {e}")))?;
+        for sock in addrs {
+            if is_cloud_metadata_ip(sock.ip()) {
+                return Err(BurlError::Agent(format!(
+                    "MCP URL blocked host '{host}' resolving to cloud metadata IP '{}'",
+                    sock.ip()
+                )));
+            }
+            pinned.push(sock);
+        }
+        if pinned.is_empty() {
+            return Err(BurlError::Agent(format!(
+                "MCP DNS lookup returned no addresses for '{host}'"
+            )));
+        }
+    }
+    Ok((url, pinned))
+}
+
+fn build_mcp_http_client(
+    url: &reqwest::Url,
+    pinned: &[SocketAddr],
+    timeout: Option<Duration>,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(host) = url.host_str() {
+        if !pinned.is_empty() && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host, pinned);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| BurlError::Agent(format!("build MCP HTTP client failed: {e}")))
+}
+
+async fn read_bounded_http_text(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BurlError::Agent(format!("read MCP HTTP response failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BurlError::Agent(format!(
+                "MCP HTTP response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn urls_same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 struct StreamableHttpTransport {
     client: reqwest::Client,
     url: String,
@@ -222,14 +346,12 @@ struct StreamableHttpTransport {
 }
 
 impl StreamableHttpTransport {
-    fn new(url: String, auth_header: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(TOOL_CALL_TIMEOUT)
-            .build()
-            .map_err(|e| BurlError::Agent(format!("build MCP HTTP client failed: {e}")))?;
+    async fn new(url: String, auth_header: Option<String>) -> Result<Self> {
+        let (parsed, pinned) = validate_mcp_http_url(&url).await?;
+        let client = build_mcp_http_client(&parsed, &pinned, Some(TOOL_CALL_TIMEOUT))?;
         Ok(Self {
             client,
-            url,
+            url: parsed.to_string(),
             auth_header,
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
@@ -273,10 +395,7 @@ impl StreamableHttpTransport {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| BurlError::Agent(format!("read MCP HTTP response failed: {e}")))?;
+        let body = read_bounded_http_text(resp, MAX_MCP_HTTP_BODY_BYTES).await?;
 
         if !status.is_success() {
             let excerpt: String = body.chars().take(400).collect();
@@ -342,9 +461,9 @@ struct LegacySseTransport {
 
 impl LegacySseTransport {
     async fn connect(sse_url: String, auth_header: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| BurlError::Agent(format!("build MCP SSE client failed: {e}")))?;
+        let (parsed_sse_url, pinned) = validate_mcp_http_url(&sse_url).await?;
+        let sse_url = parsed_sse_url.to_string();
+        let client = build_mcp_http_client(&parsed_sse_url, &pinned, None)?;
 
         let mut req = client.get(&sse_url).header("Accept", "text/event-stream");
         if let Some(auth) = auth_header.as_deref() {
@@ -376,6 +495,10 @@ impl LegacySseTransport {
             let mut current_data = Vec::<String>::new();
 
             while let Ok(Some(chunk)) = resp.chunk().await {
+                if buf.len().saturating_add(chunk.len()) > MAX_MCP_SSE_BUF_BYTES {
+                    warn!("MCP SSE buffer exceeded {} bytes; closing stream", MAX_MCP_SSE_BUF_BYTES);
+                    break;
+                }
                 buf.push_str(&String::from_utf8_lossy(&chunk));
                 while let Some(pos) = buf.find('\n') {
                     let line = buf[..pos].trim_end_matches('\r').to_string();
@@ -432,6 +555,17 @@ impl LegacySseTransport {
                 BurlError::Agent("MCP SSE endpoint channel dropped".to_string())
             })??;
 
+        let parsed_post_url = reqwest::Url::parse(&post_url).map_err(|e| {
+            sse_task.abort();
+            BurlError::Agent(format!("invalid MCP SSE endpoint URL '{post_url}': {e}"))
+        })?;
+        if !urls_same_origin(&parsed_sse_url, &parsed_post_url) {
+            sse_task.abort();
+            return Err(BurlError::Agent(format!(
+                "MCP SSE endpoint URL '{post_url}' rejected: cross-origin redirect from '{sse_url}' is forbidden"
+            )));
+        }
+
         Ok(Self {
             client,
             post_url,
@@ -484,7 +618,7 @@ impl LegacySseTransport {
 
         // Some hybrid servers reply inline on POST with 200 JSON instead of pushing over SSE
         if resp.status().as_u16() == 200 {
-            if let Ok(body) = resp.text().await {
+            if let Ok(body) = read_bounded_http_text(resp, MAX_MCP_HTTP_BODY_BYTES).await {
                 if let Ok(val) = serde_json::from_str::<Value>(body.trim()) {
                     if extract_jsonrpc_id(&val) == Some(id) {
                         self.pending.lock().await.remove(&id);
@@ -584,10 +718,9 @@ impl McpConnection {
                             cfg.name
                         ))
                     })?;
-                TransportClient::StreamableHttp(StreamableHttpTransport::new(
-                    url.to_string(),
-                    cfg.auth_header.clone(),
-                )?)
+                TransportClient::StreamableHttp(
+                    StreamableHttpTransport::new(url.to_string(), cfg.auth_header.clone()).await?,
+                )
             }
             McpTransport::Sse => {
                 let url = cfg
@@ -609,10 +742,10 @@ impl McpConnection {
                             error = %sse_err,
                             "legacy SSE handshake failed; falling back to Streamable HTTP POST"
                         );
-                        TransportClient::StreamableHttp(StreamableHttpTransport::new(
-                            url.to_string(),
-                            cfg.auth_header.clone(),
-                        )?)
+                        TransportClient::StreamableHttp(
+                            StreamableHttpTransport::new(url.to_string(), cfg.auth_header.clone())
+                                .await?,
+                        )
                     }
                 }
             }

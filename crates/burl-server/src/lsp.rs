@@ -1,5 +1,5 @@
 use axum::extract::ws::{Message as WsMessage, WebSocket};
-use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::{scrub_std_command_env, BurlError, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 
 const VIRTUAL_WORKSPACE_URI: &str = "file:///workspace";
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LSP_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LspLanguage {
@@ -62,8 +63,9 @@ pub struct ResolvedLspCommand {
     pub args: Vec<String>,
 }
 
-/// Resolves the installed LSP server binary for a given language and workspace.
-pub fn resolve_lsp_command(lang: LspLanguage, workspace_dir: &Path) -> Option<ResolvedLspCommand> {
+/// Resolves the installed LSP server binary for a given language from host `$PATH` only.
+/// Workspace-local binaries (e.g. `node_modules/.bin/`) are deliberately never executed.
+pub fn resolve_lsp_command(lang: LspLanguage, _workspace_dir: &Path) -> Option<ResolvedLspCommand> {
     match lang {
         LspLanguage::Rust => find_executable("rust-analyzer").map(|p| ResolvedLspCommand {
             server_name: "rust-analyzer".to_string(),
@@ -71,16 +73,7 @@ pub fn resolve_lsp_command(lang: LspLanguage, workspace_dir: &Path) -> Option<Re
             args: Vec::new(),
         }),
         LspLanguage::TypeScript => {
-            // Check workspace-local node_modules first (root or web/), then PATH
-            let local_candidates = [
-                workspace_dir.join("node_modules/.bin/typescript-language-server"),
-                workspace_dir.join("web/node_modules/.bin/typescript-language-server"),
-                workspace_dir.join("frontend/node_modules/.bin/typescript-language-server"),
-            ];
-            let program = local_candidates
-                .into_iter()
-                .find(|p| p.is_file())
-                .or_else(|| find_executable("typescript-language-server"))?;
+            let program = find_executable("typescript-language-server")?;
             Some(ResolvedLspCommand {
                 server_name: "typescript-language-server".to_string(),
                 program,
@@ -182,6 +175,86 @@ fn percent_encode_uri_path(path: &str) -> String {
     out
 }
 
+fn percent_decode_uri(raw: &str) -> std::result::Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in LSP URI".to_string());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in LSP URI".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in LSP URI".to_string())?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return Err("NUL byte in LSP URI".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("NUL byte in LSP URI".to_string());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "non-UTF-8 LSP URI".to_string())
+}
+
+fn is_safe_virtual_rest(rest: &str) -> bool {
+    let Ok(decoded) = percent_decode_uri(rest) else {
+        return false;
+    };
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return false;
+    }
+    !decoded.split('/').any(|seg| seg == "..")
+}
+
+/// Validates and rewrites all inbound (client -> LSP server) `file:` URIs.
+/// Any `file:` URI that does not strictly reside under `file:///workspace` or contains
+/// encoded/raw `..` traversal or NUL bytes causes the entire message to be rejected.
+pub fn rewrite_inbound_lsp_uris(
+    val: &mut Value,
+    real_uri_prefix: &str,
+) -> std::result::Result<(), String> {
+    match val {
+        Value::String(s) => {
+            if s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
+                let decoded_full = percent_decode_uri(s)?;
+                if decoded_full == VIRTUAL_WORKSPACE_URI {
+                    *s = real_uri_prefix.to_string();
+                } else if let Some(rest) = s.strip_prefix(&format!("{VIRTUAL_WORKSPACE_URI}/")) {
+                    if !is_safe_virtual_rest(rest) {
+                        return Err(format!("rejected path traversal in LSP URI '{s}'"));
+                    }
+                    *s = format!("{real_uri_prefix}/{rest}");
+                } else {
+                    return Err(format!("rejected non-workspace file URI '{s}'"));
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_inbound_lsp_uris(item, real_uri_prefix)?;
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                rewrite_inbound_lsp_uris(v, real_uri_prefix)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Rewrites `file:///workspace...` URIs to real host workspace `file://...` URIs (client → server)
 /// or real host workspace `file://...` URIs back to `file:///workspace...` (server → client).
 pub fn rewrite_lsp_uris(val: &mut Value, from_prefix: &str, to_prefix: &str) {
@@ -190,8 +263,8 @@ pub fn rewrite_lsp_uris(val: &mut Value, from_prefix: &str, to_prefix: &str) {
             if s == from_prefix {
                 *s = to_prefix.to_string();
             } else if let Some(rest) = s.strip_prefix(&format!("{from_prefix}/")) {
-                // Reject path traversal segments on inbound virtual URI rewrites
-                if from_prefix == VIRTUAL_WORKSPACE_URI && rest.split('/').any(|seg| seg == "..") {
+                // Reject raw or percent-encoded path traversal segments on inbound virtual URI rewrites
+                if from_prefix == VIRTUAL_WORKSPACE_URI && !is_safe_virtual_rest(rest) {
                     return;
                 }
                 *s = format!("{to_prefix}/{rest}");
@@ -220,19 +293,50 @@ pub fn encode_lsp_frame(json_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Reads a single header line with a hard upper byte bound to prevent unbounded allocation
+/// if a misbehaving server emits bytes without a newline.
+async fn read_bounded_header_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    remaining: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((remaining + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > remaining {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "LSP header block exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "LSP header is not valid UTF-8",
+        )
+    })
+}
+
 /// Reads the next LSP `Content-Length`-framed JSON payload from an async reader.
 /// Returns `Ok(None)` on clean EOF.
 pub async fn read_lsp_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
     let mut saw_any_header = false;
+    let mut header_bytes_read: usize = 0;
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let remaining = MAX_LSP_HEADER_BYTES.saturating_sub(header_bytes_read);
+        if remaining == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP headers exceed maximum allowed size",
+            ));
+        }
+        let Some(line) = read_bounded_header_line(reader, remaining).await? else {
             if !saw_any_header {
                 return Ok(None);
             }
@@ -240,7 +344,8 @@ pub async fn read_lsp_frame<R: AsyncRead + Unpin>(
                 std::io::ErrorKind::UnexpectedEof,
                 "EOF while reading LSP headers",
             ));
-        }
+        };
+        header_bytes_read += line.len();
         saw_any_header = true;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -290,10 +395,7 @@ pub async fn handle_lsp_websocket(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    for secret in CONTROL_PLANE_SECRET_ENVS {
-        cmd.env_remove(secret);
-    }
-    cmd.env_remove("BURL_WORKER_TOKEN");
+    scrub_std_command_env(cmd.as_std_mut());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -353,7 +455,10 @@ pub async fn handle_lsp_websocket(
                 WsMessage::Text(txt) => {
                     let bytes = match serde_json::from_str::<Value>(&txt) {
                         Ok(mut val) => {
-                            rewrite_lsp_uris(&mut val, VIRTUAL_WORKSPACE_URI, &real_for_in);
+                            if let Err(reason) = rewrite_inbound_lsp_uris(&mut val, &real_for_in) {
+                                warn!(reason = %reason, "dropped unsafe inbound LSP message");
+                                continue;
+                            }
                             match serde_json::to_vec(&val) {
                                 Ok(b) => b,
                                 Err(_) => continue,
@@ -419,7 +524,7 @@ mod tests {
                 "textDocument": { "uri": "file:///workspace/src/main.rs" }
             }
         });
-        rewrite_lsp_uris(&mut inbound, VIRTUAL_WORKSPACE_URI, host_uri);
+        rewrite_inbound_lsp_uris(&mut inbound, host_uri).unwrap();
         assert_eq!(inbound["params"]["rootUri"], host_uri);
         assert_eq!(
             inbound["params"]["textDocument"]["uri"],
@@ -437,10 +542,15 @@ mod tests {
         rewrite_lsp_uris(&mut outbound, host_uri, VIRTUAL_WORKSPACE_URI);
         assert_eq!(outbound["params"]["uri"], "file:///workspace/src/main.rs");
 
-        // Traversal segments on inbound virtual URIs are ignored
-        let mut traversal = json!({ "uri": "file:///workspace/../../etc/passwd" });
-        rewrite_lsp_uris(&mut traversal, VIRTUAL_WORKSPACE_URI, host_uri);
-        assert_eq!(traversal["uri"], "file:///workspace/../../etc/passwd");
+        // Reject arbitrary host file URIs and raw or percent-encoded traversals
+        let mut host_escape = json!({ "uri": "file:///etc/passwd" });
+        assert!(rewrite_inbound_lsp_uris(&mut host_escape, host_uri).is_err());
+
+        let mut raw_traversal = json!({ "uri": "file:///workspace/../../etc/passwd" });
+        assert!(rewrite_inbound_lsp_uris(&mut raw_traversal, host_uri).is_err());
+
+        let mut encoded_traversal = json!({ "uri": "file:///workspace/%2e%2e/%2e%2e/etc/passwd" });
+        assert!(rewrite_inbound_lsp_uris(&mut encoded_traversal, host_uri).is_err());
     }
 
     #[tokio::test]
@@ -457,5 +567,12 @@ mod tests {
         let parsed = read_lsp_frame(&mut cursor).await.unwrap().unwrap();
         assert_eq!(parsed, raw);
         assert!(read_lsp_frame(&mut cursor).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_lsp_header_lines() {
+        let huge = vec![b'A'; MAX_LSP_HEADER_BYTES + 128];
+        let mut cursor = BufReader::new(std::io::Cursor::new(huge));
+        assert!(read_lsp_frame(&mut cursor).await.is_err());
     }
 }

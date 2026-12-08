@@ -306,6 +306,9 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     view.dispatch(setDiagnostics(view.state, cmDiags));
   }, []);
 
+  const savedContentRef = useRef(savedContent);
+  savedContentRef.current = savedContent;
+
   // Connect LSP and sync document lifecycle when active file changes
   useEffect(() => {
     if (!selectedPath || loadingFile || isBinary) {
@@ -353,10 +356,11 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     window.setTimeout(() => applyDiagnosticsToEditor(existing), 40);
 
     void activeClient
-      .didOpen(selectedPath, langInfo.languageId, savedContent)
+      .didOpen(selectedPath, langInfo.languageId, savedContentRef.current)
       .catch(() => setLspConnState("error"));
 
     return () => {
+      activeClient.didClose(selectedPath);
       unsubStatus();
       unsubDiag();
     };
@@ -367,7 +371,6 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     isBinary,
     lspSupported,
     lspServers,
-    savedContent,
     applyDiagnosticsToEditor,
   ]);
 

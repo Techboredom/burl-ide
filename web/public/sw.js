@@ -3,7 +3,7 @@
  * - Web Push notification rendering & Approval Gate deep-link routing
  */
 
-const CACHE_NAME = "burl-pwa-shell-v1";
+const CACHE_NAME = "burl-pwa-shell-v2";
 const APP_SHELL_URLS = [
   "/",
   "/site.webmanifest",
@@ -11,6 +11,27 @@ const APP_SHELL_URLS = [
   "/icon-192.png",
   "/icon-512.png",
 ];
+
+function sanitizeTargetUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl || "/", self.location.origin);
+    if (parsed.origin !== self.location.origin || parsed.pathname.startsWith("/api/")) {
+      return `${self.location.origin}/`;
+    }
+    return parsed.href;
+  } catch {
+    return `${self.location.origin}/`;
+  }
+}
+
+function isControlPlaneClient(clientUrl) {
+  try {
+    const parsed = new URL(clientUrl);
+    return parsed.origin === self.location.origin && !parsed.pathname.startsWith("/api/");
+  } catch {
+    return false;
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -56,7 +77,7 @@ self.addEventListener("fetch", (event) => {
       caches.match(req).then((cached) => {
         if (cached) return cached;
         return fetch(req).then((resp) => {
-          if (resp.ok) {
+          if (resp.ok && !resp.redirected) {
             const copy = resp.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
           }
@@ -67,12 +88,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation / app shell: network-first with cached fallback for offline resilience
+  // Navigation / app shell: network-first with cached fallback for offline resilience.
+  // Only cache exact "/" HTML responses that were not redirected.
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req)
         .then((resp) => {
-          if (resp.ok) {
+          const ct = (resp.headers.get("content-type") || "").toLowerCase();
+          if (url.pathname === "/" && resp.ok && !resp.redirected && ct.includes("text/html")) {
             const copy = resp.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
           }
@@ -121,7 +144,7 @@ self.addEventListener("push", (event) => {
       renotify: true,
       requireInteraction: Boolean(payload.require_interaction),
       data: {
-        url: payload.url || "/",
+        url: sanitizeTargetUrl(payload.url),
         job_id: payload.job_id || null,
         request_id: payload.request_id || null,
         event: payload.event || null,
@@ -134,14 +157,14 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const targetUrl = new URL(data.url || "/", self.location.origin).href;
+  const targetUrl = sanitizeTargetUrl(data.url);
 
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
       .then(async (clients) => {
         for (const client of clients) {
-          if (client.url.startsWith(self.location.origin) && "focus" in client) {
+          if (isControlPlaneClient(client.url) && "focus" in client) {
             await client.focus();
             client.postMessage({
               type: "burl:navigate",

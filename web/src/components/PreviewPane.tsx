@@ -6,20 +6,53 @@ import {
   Monitor,
   Radar,
   RefreshCw,
+  Shield,
+  ShieldCheck,
   Smartphone,
   Tablet,
 } from "lucide-react";
 import { api, buildPreviewUrl } from "../api";
-import type { DetectedPort } from "../types";
+import type { DetectedPort, PreviewIsolationMode } from "../types";
 
 interface Props {
   jobId: string;
   previewEnabled?: boolean;
+  previewIsolationMode?: PreviewIsolationMode;
 }
 
 type ViewportPreset = "desktop" | "tablet" | "mobile";
 
 const COMMON_DEV_PORTS = [3000, 5173, 4173, 8000, 8080];
+
+/**
+ * Resolves `rawPath` within a ticketed isolated preview URL (`ticketUrl`) while preserving
+ * both the isolated origin/prefix (`/preview/<id>/<port>/` or `/`) and `?burl_ticket=...`,
+ * and preventing `..` path traversal outside the job's preview root.
+ */
+function buildIsolatedPreviewUrl(ticketUrl: string, rawPath: string): string {
+  try {
+    const parsed = new URL(ticketUrl);
+    const ticket = parsed.searchParams.get("burl_ticket");
+    const rootPath = parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`;
+    const base = new URL(rootPath, parsed.origin);
+
+    const trimmed = rawPath.trim();
+    const rel = !trimmed || trimmed === "/" ? "" : trimmed.replace(/^\/+/, "");
+    let target = base;
+    if (rel) {
+      const candidate = new URL(rel, base);
+      if (candidate.origin === base.origin && candidate.pathname.startsWith(rootPath)) {
+        target = candidate;
+      }
+    }
+    if (ticket) {
+      target.searchParams.set("burl_ticket", ticket);
+    }
+    return target.toString();
+  } catch {
+    return ticketUrl;
+  }
+}
 
 function sourceBadge(source: string): { label: string; className: string } {
   switch (source) {
@@ -46,9 +79,14 @@ function sourceBadge(source: string): { label: string; className: string } {
   }
 }
 
-export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Props) {
+export function PreviewPane({
+  jobId,
+  previewEnabled: initialEnabled = true,
+  previewIsolationMode: initialIsolationMode = "sandboxed",
+}: Props) {
   const [ports, setPorts] = useState<DetectedPort[]>([]);
   const [previewEnabled, setPreviewEnabled] = useState(initialEnabled);
+  const [isolationMode, setIsolationMode] = useState<PreviewIsolationMode>(initialIsolationMode);
   const [runnerName, setRunnerName] = useState<string>("local");
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,18 +98,33 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
   const [viewport, setViewport] = useState<ViewportPreset>("desktop");
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeLoading, setIframeLoading] = useState(false);
+  const [isolatedUrl, setIsolatedUrl] = useState<string | null>(null);
+  const [openingNewTab, setOpeningNewTab] = useState(false);
 
   const selectedPortRef = useRef<number | null>(null);
   selectedPortRef.current = selectedPort;
+  const scanRequestIdRef = useRef(0);
+  const ticketRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    setIsolationMode(initialIsolationMode);
+  }, [initialIsolationMode]);
+
+  const isIsolatedOrigin = isolationMode === "domain" || isolationMode === "port";
 
   const scanPorts = useCallback(
     async (autoPick = false) => {
+      const reqId = ++scanRequestIdRef.current;
       setScanning(true);
       setError(null);
       try {
         const res = await api.listJobPorts(jobId);
+        if (reqId !== scanRequestIdRef.current) return;
         setPorts(res.ports);
         setPreviewEnabled(res.preview_enabled);
+        if (res.isolation_mode) {
+          setIsolationMode(res.isolation_mode);
+        }
         setRunnerName(res.runner);
 
         if (autoPick && selectedPortRef.current === null && res.ports.length > 0) {
@@ -88,9 +141,12 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
           }
         }
       } catch (err) {
+        if (reqId !== scanRequestIdRef.current) return;
         setError(err instanceof Error ? err.message : "Failed to scan listening ports");
       } finally {
-        setScanning(false);
+        if (reqId === scanRequestIdRef.current) {
+          setScanning(false);
+        }
       }
     },
     [jobId]
@@ -102,6 +158,7 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
     setPathInput("/");
     setActivePath("/");
     setReloadNonce(0);
+    setIsolatedUrl(null);
     void scanPorts(true);
   }, [jobId, scanPorts]);
 
@@ -113,6 +170,34 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
     }, 8000);
     return () => window.clearInterval(timer);
   }, [selectedPort, previewEnabled, scanPorts]);
+
+  // Mint a single-use isolated preview ticket whenever a port/path/reload changes in isolated mode
+  useEffect(() => {
+    if (!previewEnabled || selectedPort === null || !isIsolatedOrigin) {
+      setIsolatedUrl(null);
+      return;
+    }
+    const reqId = ++ticketRequestIdRef.current;
+    setIframeLoading(true);
+    setError(null);
+    api
+      .createPreviewTicket(jobId, selectedPort)
+      .then((res) => {
+        if (reqId !== ticketRequestIdRef.current) return;
+        setIsolationMode(res.mode);
+        if (res.mode === "domain" || res.mode === "port") {
+          setIsolatedUrl(buildIsolatedPreviewUrl(res.url, activePath));
+        } else {
+          setIsolatedUrl(null);
+        }
+      })
+      .catch((err) => {
+        if (reqId !== ticketRequestIdRef.current) return;
+        setIsolatedUrl(null);
+        setIframeLoading(false);
+        setError(err instanceof Error ? err.message : "Failed to mint isolated preview ticket");
+      });
+  }, [jobId, selectedPort, activePath, reloadNonce, previewEnabled, isIsolatedOrigin]);
 
   const choosePort = (port: number) => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -153,10 +238,37 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
     setReloadNonce((n) => n + 1);
   };
 
+  const handleOpenIsolatedNewTab = async () => {
+    if (selectedPort === null || !isIsolatedOrigin || openingNewTab) return;
+    setOpeningNewTab(true);
+    setError(null);
+    try {
+      const res = await api.createPreviewTicket(jobId, selectedPort);
+      if (res.mode === "domain" || res.mode === "port") {
+        const target = buildIsolatedPreviewUrl(res.url, activePath);
+        window.open(target, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to open preview in new tab");
+    } finally {
+      setOpeningNewTab(false);
+    }
+  };
+
   const previewUrl = useMemo(() => {
     if (selectedPort === null) return null;
+    if (isIsolatedOrigin) return isolatedUrl;
     return buildPreviewUrl(jobId, selectedPort, activePath);
-  }, [jobId, selectedPort, activePath]);
+  }, [jobId, selectedPort, activePath, isIsolatedOrigin, isolatedUrl]);
+
+  // Security (C-01 Hybrid):
+  // - Dedicated isolated origin (`--preview-domain` / `--preview-port`): safe to grant
+  //   `allow-same-origin` inside the preview origin because it cannot access Burl's cookies or API.
+  // - Same-origin fallback (`sandboxed`): OMIT `allow-same-origin` and `allow-popups` so previewed
+  //   code executes in an opaque origin and can never read/call `/api/v1/*` with Burl credentials.
+  const iframeSandbox = isIsolatedOrigin
+    ? "allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-same-origin"
+    : "allow-scripts allow-forms allow-modals allow-downloads";
 
   if (!previewEnabled) {
     return (
@@ -253,17 +365,42 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
           >
             <RefreshCw className={`h-3.5 w-3.5 ${iframeLoading ? "animate-spin text-amber-400" : ""}`} />
           </button>
-          {previewUrl && (
-            <a
-              href={previewUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-amber-300"
-              title="Open proxied preview in a new browser tab"
+
+          {/* Origin Isolation Indicator & Safe New Tab */}
+          {isIsolatedOrigin ? (
+            <>
+              <span
+                className="hidden sm:inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-300"
+                title={
+                  isolationMode === "domain"
+                    ? "Origin-isolated via dedicated wildcard preview domain"
+                    : "Origin-isolated via dedicated preview port"
+                }
+              >
+                <ShieldCheck className="h-3 w-3" />
+                Isolated
+              </span>
+              {selectedPort !== null && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenIsolatedNewTab()}
+                  disabled={openingNewTab}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-amber-300 disabled:opacity-50"
+                  title="Open origin-isolated preview in a new browser tab"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">New Tab</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10.5px] font-medium text-amber-300"
+              title="Opaque-origin sandbox active (same-origin New Tab disabled for security). Configure --preview-domain or --preview-port to enable full origin-isolated previews and New Tab."
             >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">New Tab</span>
-            </a>
+              <Shield className="h-3 w-3" />
+              Sandboxed
+            </span>
           )}
         </form>
 
@@ -333,7 +470,7 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
 
       {/* Preview Viewport Area */}
       <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-zinc-950">
-        {previewUrl === null ? (
+        {selectedPort === null ? (
           <div className="flex max-w-md flex-col items-center justify-center p-8 text-center">
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/80 text-amber-400">
               <Globe className="h-5 w-5" />
@@ -348,9 +485,16 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
                   : runnerName === "podman"
                     ? "Podman container"
                     : "local worktree or Terminal"}{" "}
-              over an
-              authenticated HTTP &amp; WebSocket (HMR) proxy.
+              over an authenticated HTTP &amp; WebSocket (HMR) proxy.
             </p>
+            {!isIsolatedOrigin && (
+              <p className="mt-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px] text-zinc-400">
+                Running in opaque-origin sandbox mode. Start Burl with{" "}
+                <code className="font-mono text-zinc-300">--preview-domain</code> or{" "}
+                <code className="font-mono text-zinc-300">--preview-port</code> for dedicated-origin
+                previews &amp; New Tab support.
+              </p>
+            )}
             <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
               <span className="w-full text-[10.5px] uppercase tracking-wider text-zinc-500">
                 Quick-connect common ports
@@ -367,13 +511,19 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
               ))}
             </div>
           </div>
+        ) : previewUrl === null ? (
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
+            Preparing isolated preview session…
+          </div>
         ) : viewport === "desktop" ? (
           <iframe
-            key={`${jobId}-${selectedPort}-${activePath}-${reloadNonce}`}
+            key={`${jobId}-${selectedPort}-${activePath}-${reloadNonce}-${isolationMode}`}
             src={previewUrl}
             title={`Live preview on port ${selectedPort}`}
             onLoad={() => setIframeLoading(false)}
-            sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-same-origin"
+            sandbox={iframeSandbox}
+            referrerPolicy="no-referrer"
             className="h-full w-full border-0 bg-white"
           />
         ) : (
@@ -381,7 +531,10 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
             <div className="mb-2 flex items-center gap-2 font-mono text-[11px] text-zinc-400">
               <span>{viewport === "tablet" ? "Tablet · 768 × 1024" : "Mobile · 390 × 844"}</span>
               <span className="text-zinc-600">·</span>
-              <span>:{selectedPort}{activePath}</span>
+              <span>
+                :{selectedPort}
+                {activePath}
+              </span>
             </div>
             <div
               className="overflow-hidden rounded-2xl border-4 border-zinc-800 bg-white shadow-2xl"
@@ -392,11 +545,12 @@ export function PreviewPane({ jobId, previewEnabled: initialEnabled = true }: Pr
               }}
             >
               <iframe
-                key={`${jobId}-${selectedPort}-${activePath}-${reloadNonce}`}
+                key={`${jobId}-${selectedPort}-${activePath}-${reloadNonce}-${isolationMode}`}
                 src={previewUrl}
                 title={`Live preview on port ${selectedPort}`}
                 onLoad={() => setIframeLoading(false)}
-                sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-same-origin"
+                sandbox={iframeSandbox}
+                referrerPolicy="no-referrer"
                 className="h-full w-full border-0 bg-white"
               />
             </div>

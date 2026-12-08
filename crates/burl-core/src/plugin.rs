@@ -1,5 +1,8 @@
 use crate::error::{BurlError, Result};
 use crate::job::AgentKind;
+use crate::security::{
+    is_blocked_child_env, validate_container_image_ref, validate_env_key, validate_model_name,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -187,6 +190,52 @@ pub fn validate_runtime_plugin(def: &RuntimePluginDef) -> Result<()> {
             )));
         }
     }
+    if def.args_template.len() > 64 || def.version_args.len() > 32 {
+        return Err(BurlError::InvalidRequest(
+            "runtime plugin has too many arguments".to_string(),
+        ));
+    }
+    for arg in def.args_template.iter().chain(def.version_args.iter()) {
+        if arg.chars().any(|c| c.is_control()) {
+            return Err(BurlError::InvalidRequest(
+                "runtime plugin argument contains control characters".to_string(),
+            ));
+        }
+    }
+    if let Some(model) = def
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_model_name(model)?;
+    }
+    if let Some(image) = def
+        .k8s_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_container_image_ref(image)?;
+    }
+    if def.env_vars.len() > 64 {
+        return Err(BurlError::InvalidRequest(
+            "runtime plugin cannot define more than 64 env_vars".to_string(),
+        ));
+    }
+    for (k, v) in &def.env_vars {
+        validate_env_key(k)?;
+        if is_blocked_child_env(k) {
+            return Err(BurlError::InvalidRequest(format!(
+                "runtime plugin env_var '{k}' is forbidden for security reasons"
+            )));
+        }
+        if v.contains('\0') {
+            return Err(BurlError::InvalidRequest(format!(
+                "runtime plugin env_var '{k}' value cannot contain NUL bytes"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -333,5 +382,27 @@ mod tests {
         for starter in starter_runtime_plugins() {
             validate_runtime_plugin(&starter).expect("starter plugin should validate");
         }
+    }
+
+    #[test]
+    fn rejects_dangerous_plugin_env_vars_and_images() {
+        let mut def = starter_runtime_plugins().remove(0);
+        def.env_vars
+            .insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        assert!(validate_runtime_plugin(&def).is_err());
+
+        def.env_vars.clear();
+        def.env_vars
+            .insert("burl_token".to_string(), "leak".to_string());
+        assert!(validate_runtime_plugin(&def).is_err());
+
+        def.env_vars.clear();
+        def.k8s_image = Some("--privileged".to_string());
+        assert!(validate_runtime_plugin(&def).is_err());
+
+        def.k8s_image = Some("ghcr.io/burl/agent:v1.1".to_string());
+        def.env_vars
+            .insert("SAFE_VAR".to_string(), "1".to_string());
+        assert!(validate_runtime_plugin(&def).is_ok());
     }
 }

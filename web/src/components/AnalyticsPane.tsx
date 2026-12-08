@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { formatSecondsDuration, formatTokens } from "../utils/format";
 import type {
   DailyUsagePoint,
   MeResponse,
@@ -42,21 +43,7 @@ function formatUsd(val: number): string {
   return `$${val.toFixed(2)}`;
 }
 
-function formatTokens(val: number): string {
-  if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
-  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k`;
-  return String(val);
-}
-
-function formatDuration(secs?: number | null): string {
-  if (secs == null || !Number.isFinite(secs)) return "—";
-  const rounded = Math.round(secs);
-  if (rounded < 60) return `${rounded}s`;
-  const m = Math.floor(rounded / 60);
-  const s = rounded % 60;
-  return `${m}m ${s}s`;
-}
+const formatDuration = formatSecondsDuration;
 
 function BreakdownCard({
   title,

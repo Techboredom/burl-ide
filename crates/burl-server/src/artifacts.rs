@@ -9,6 +9,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 const MAX_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB per artifact file
+const MAX_OUTPUTS_JSON_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB for outputs.json
 
 #[derive(Debug, Clone)]
 pub struct S3ArtifactConfig {
@@ -44,6 +45,7 @@ impl ArtifactStore {
         };
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| BurlError::Store(format!("failed to build artifact HTTP client: {e}")))?;
         Ok(Self {
@@ -63,29 +65,40 @@ impl ArtifactStore {
     }
 
     pub fn step_output_dir(&self, run_id: Uuid, step_key: &str) -> PathBuf {
+        let safe_step = sanitize_step_key_lossy(step_key);
         self.run_dir(run_id)
             .join("steps")
-            .join(step_key)
+            .join(safe_step)
             .join("artifacts")
     }
 
     pub fn step_output_json_path(&self, run_id: Uuid, step_key: &str) -> PathBuf {
+        let safe_step = sanitize_step_key_lossy(step_key);
         self.run_dir(run_id)
             .join("steps")
-            .join(step_key)
+            .join(safe_step)
             .join("outputs.json")
     }
 
-    pub fn upstream_artifacts_dir(&self, run_id: Uuid) -> PathBuf {
-        self.run_dir(run_id).join("inputs")
+    pub fn upstream_artifacts_dir(&self, run_id: Uuid, step_key: &str) -> PathBuf {
+        let safe_step = sanitize_step_key_lossy(step_key);
+        self.run_dir(run_id)
+            .join("steps")
+            .join(safe_step)
+            .join("inputs")
     }
 
-    pub fn upstream_outputs_path(&self, run_id: Uuid) -> PathBuf {
-        self.run_dir(run_id).join("upstream_outputs.json")
+    pub fn upstream_outputs_path(&self, run_id: Uuid, step_key: &str) -> PathBuf {
+        let safe_step = sanitize_step_key_lossy(step_key);
+        self.run_dir(run_id)
+            .join("steps")
+            .join(safe_step)
+            .join("upstream_outputs.json")
     }
 
-    /// Prepares directories for a step run and stages upstream outputs & artifacts so the step
-    /// can read `$BURL_UPSTREAM_OUTPUTS_FILE` and `$BURL_UPSTREAM_ARTIFACTS_DIR/<step>/<name>`.
+    /// Prepares isolated per-step directories and stages upstream outputs & artifacts so the step
+    /// can read `$BURL_UPSTREAM_OUTPUTS_FILE` and `$BURL_UPSTREAM_ARTIFACTS_DIR/<step>/<name>`
+    /// without racing with parallel sibling steps.
     pub async fn prepare_step_dirs(
         &self,
         run_id: Uuid,
@@ -94,15 +107,16 @@ impl ArtifactStore {
         upstream_artifacts: &[PipelineArtifact],
         input_filter: &[String],
     ) -> Result<()> {
-        let out_dir = self.step_output_dir(run_id, step_key);
-        let inputs_dir = self.upstream_artifacts_dir(run_id);
-        std::fs::create_dir_all(&out_dir)?;
-        std::fs::create_dir_all(&inputs_dir)?;
+        let safe_step = sanitize_step_key(step_key)?;
+        let out_dir = self.step_output_dir(run_id, &safe_step);
+        let inputs_dir = self.upstream_artifacts_dir(run_id, &safe_step);
+        tokio::fs::create_dir_all(&out_dir).await?;
+        tokio::fs::create_dir_all(&inputs_dir).await?;
 
-        let outputs_path = self.upstream_outputs_path(run_id);
+        let outputs_path = self.upstream_outputs_path(run_id, &safe_step);
         let encoded =
             serde_json::to_vec_pretty(upstream_outputs).unwrap_or_else(|_| b"{}".to_vec());
-        std::fs::write(&outputs_path, encoded)?;
+        tokio::fs::write(&outputs_path, encoded).await?;
 
         let filter_set: HashSet<&str> = input_filter.iter().map(|s| s.as_str()).collect();
         for art in upstream_artifacts {
@@ -112,20 +126,23 @@ impl ArtifactStore {
             if !include {
                 continue;
             }
+            let Ok(art_step) = sanitize_step_key(&art.step_key) else {
+                continue;
+            };
             let safe_name = match sanitize_artifact_rel_path(&art.name) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let dest = inputs_dir.join(&art.step_key).join(safe_name);
-            if dest.exists() {
+            let dest = inputs_dir.join(&art_step).join(safe_name);
+            if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
                 continue;
             }
             if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tokio::fs::create_dir_all(parent).await;
             }
             match self.read_artifact_bytes(art).await {
                 Ok(bytes) => {
-                    let _ = std::fs::write(&dest, bytes);
+                    let _ = tokio::fs::write(&dest, bytes).await;
                 }
                 Err(e) => {
                     warn!(artifact_id = %art.id, error = %e, "failed staging upstream artifact");
@@ -143,6 +160,7 @@ impl ArtifactStore {
         name: &str,
         bytes: &[u8],
     ) -> Result<PipelineArtifact> {
+        let safe_step = sanitize_step_key(step_key)?;
         let rel = sanitize_artifact_rel_path(name)?;
         if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
             return Err(BurlError::InvalidRequest(format!(
@@ -158,14 +176,14 @@ impl ArtifactStore {
             .essence_str()
             .to_string();
 
-        let local_path = self.step_output_dir(run_id, step_key).join(&rel);
+        let local_path = self.step_output_dir(run_id, &safe_step).join(&rel);
         if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        std::fs::write(&local_path, bytes)?;
+        tokio::fs::write(&local_path, bytes).await?;
 
         let storage_uri = if let Some(s3) = &self.s3 {
-            let key = s3_object_key(s3, run_id, step_key, &normalized_name);
+            let key = s3_object_key(s3, run_id, &safe_step, &normalized_name);
             self.s3_put_object(s3, &key, bytes, &content_type).await?;
             format!("s3://{}/{key}", s3.bucket)
         } else {
@@ -175,7 +193,7 @@ impl ArtifactStore {
         Ok(PipelineArtifact {
             id: Uuid::new_v4(),
             run_id,
-            step_key: step_key.to_string(),
+            step_key: safe_step,
             job_id,
             name: normalized_name,
             content_type,
@@ -199,42 +217,64 @@ impl ArtifactStore {
         declared_output_artifacts: &[String],
         redactor: &Arc<SecretRedactor>,
     ) -> Result<(serde_json::Value, Vec<PipelineArtifact>)> {
-        // 1. Parse and redact structured JSON outputs
-        let outputs_path = self.step_output_json_path(run_id, step_key);
-        let outputs = if outputs_path.is_file() {
-            match std::fs::read_to_string(&outputs_path) {
-                Ok(raw) => {
-                    let scrubbed = redactor.redact_str(&raw);
-                    serde_json::from_str::<serde_json::Value>(scrubbed.trim())
-                        .unwrap_or_else(|_| serde_json::json!({ "raw": scrubbed.trim() }))
+        let safe_step = sanitize_step_key(step_key)?;
+
+        // 1. Parse and redact structured JSON outputs (reject symlinks & enforce size limit)
+        let outputs_path = self.step_output_json_path(run_id, &safe_step);
+        let outputs = match tokio::fs::symlink_metadata(&outputs_path).await {
+            Ok(meta)
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && meta.len() <= MAX_OUTPUTS_JSON_BYTES =>
+            {
+                match tokio::fs::read_to_string(&outputs_path).await {
+                    Ok(raw) => {
+                        let scrubbed = redactor.redact_str(&raw);
+                        serde_json::from_str::<serde_json::Value>(scrubbed.trim())
+                            .unwrap_or_else(|_| serde_json::json!({ "raw": scrubbed.trim() }))
+                    }
+                    Err(_) => serde_json::json!({}),
                 }
-                Err(_) => serde_json::json!({}),
             }
-        } else {
-            serde_json::json!({})
+            _ => serde_json::json!({}),
         };
 
         let mut collected = Vec::new();
         let mut seen_names = HashSet::new();
 
-        // 2. Collect files dropped into $BURL_ARTIFACT_DIR
-        let out_dir = self.step_output_dir(run_id, step_key);
-        if out_dir.is_dir() {
-            let mut files = Vec::new();
-            collect_files_recursive(&out_dir, &out_dir, 0, &mut files);
+        // 2. Collect files dropped into $BURL_ARTIFACT_DIR (symlinks rejected, size capped before read)
+        let out_dir = self.step_output_dir(run_id, &safe_step);
+        if tokio::fs::symlink_metadata(&out_dir)
+            .await
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
+            let scan_root = out_dir.clone();
+            let files = tokio::task::spawn_blocking(move || {
+                let mut files = Vec::new();
+                collect_files_recursive(&scan_root, &scan_root, 0, &mut files);
+                files
+            })
+            .await
+            .unwrap_or_default();
+
             for (rel_name, full_path) in files {
                 if !seen_names.insert(rel_name.clone()) {
                     continue;
                 }
-                if let Ok(meta) = std::fs::metadata(&full_path) {
-                    if meta.len() > MAX_ARTIFACT_BYTES {
-                        continue;
-                    }
+                let Ok(meta) = tokio::fs::symlink_metadata(&full_path).await else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.len() > MAX_ARTIFACT_BYTES
+                {
+                    continue;
                 }
-                if let Ok(bytes) = std::fs::read(&full_path) {
-                    let final_bytes = maybe_redact_text_bytes(&rel_name, bytes, redactor);
+                if let Ok(bytes) = tokio::fs::read(&full_path).await {
+                    let final_bytes = maybe_redact_text_bytes(bytes, redactor);
                     if let Ok(art) = self
-                        .store_bytes(run_id, step_key, job_id, &rel_name, &final_bytes)
+                        .store_bytes(run_id, &safe_step, job_id, &rel_name, &final_bytes)
                         .await
                     {
                         collected.push(art);
@@ -243,28 +283,38 @@ impl ArtifactStore {
             }
         }
 
-        // 3. Collect explicitly declared workspace output_artifacts (jailed inside workspace_path)
+        // 3. Collect explicitly declared workspace output_artifacts (jailed inside workspace_path,
+        //    symlinks rejected, size capped before read)
         if let Some(ws) = workspace_path {
-            if let Ok(ws_canon) = std::fs::canonicalize(ws) {
+            if let Ok(ws_canon) = tokio::fs::canonicalize(ws).await {
                 for decl in declared_output_artifacts {
                     let Ok(rel) = sanitize_artifact_rel_path(decl) else {
                         continue;
                     };
                     let candidate = ws_canon.join(&rel);
-                    let Ok(cand_canon) = std::fs::canonicalize(&candidate) else {
+                    let Ok(sym_meta) = tokio::fs::symlink_metadata(&candidate).await else {
                         continue;
                     };
-                    if !cand_canon.starts_with(&ws_canon) || !cand_canon.is_file() {
+                    if sym_meta.file_type().is_symlink()
+                        || !sym_meta.is_file()
+                        || sym_meta.len() > MAX_ARTIFACT_BYTES
+                    {
+                        continue;
+                    }
+                    let Ok(cand_canon) = tokio::fs::canonicalize(&candidate).await else {
+                        continue;
+                    };
+                    if !cand_canon.starts_with(&ws_canon) {
                         continue;
                     }
                     let rel_name = rel.to_string_lossy().replace('\\', "/");
                     if !seen_names.insert(rel_name.clone()) {
                         continue;
                     }
-                    if let Ok(bytes) = std::fs::read(&cand_canon) {
-                        let final_bytes = maybe_redact_text_bytes(&rel_name, bytes, redactor);
+                    if let Ok(bytes) = tokio::fs::read(&cand_canon).await {
+                        let final_bytes = maybe_redact_text_bytes(bytes, redactor);
                         if let Ok(art) = self
-                            .store_bytes(run_id, step_key, job_id, &rel_name, &final_bytes)
+                            .store_bytes(run_id, &safe_step, job_id, &rel_name, &final_bytes)
                             .await
                         {
                             collected.push(art);
@@ -288,13 +338,29 @@ impl ArtifactStore {
         }
 
         // Fallback to local/PVC file strictly jailed under base_dir
+        let safe_step = sanitize_step_key(&artifact.step_key)?;
         let rel = sanitize_artifact_rel_path(&artifact.name)?;
-        let expected = self
-            .step_output_dir(artifact.run_id, &artifact.step_key)
-            .join(rel);
-        let base_canon = std::fs::canonicalize(&self.base_dir)?;
-        let file_canon = std::fs::canonicalize(&expected).map_err(|_| {
-            BurlError::InvalidRequest(format!(
+        let expected = self.step_output_dir(artifact.run_id, &safe_step).join(rel);
+        let base_canon = tokio::fs::canonicalize(&self.base_dir).await?;
+        let sym_meta = tokio::fs::symlink_metadata(&expected).await.map_err(|_| {
+            BurlError::NotFound(format!(
+                "artifact file '{}' not found on disk",
+                artifact.name
+            ))
+        })?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(BurlError::Forbidden(
+                "artifact path must be a regular file".to_string(),
+            ));
+        }
+        if sym_meta.len() > MAX_ARTIFACT_BYTES {
+            return Err(BurlError::InvalidRequest(format!(
+                "artifact '{}' exceeds maximum allowed size",
+                artifact.name
+            )));
+        }
+        let file_canon = tokio::fs::canonicalize(&expected).await.map_err(|_| {
+            BurlError::NotFound(format!(
                 "artifact file '{}' not found on disk",
                 artifact.name
             ))
@@ -304,7 +370,7 @@ impl ArtifactStore {
                 "artifact path escapes configured artifact storage root".to_string(),
             ));
         }
-        Ok(std::fs::read(&file_canon)?)
+        Ok(tokio::fs::read(&file_canon).await?)
     }
 
     async fn s3_signed_request(
@@ -380,6 +446,25 @@ impl ArtifactStore {
     }
 }
 
+pub fn sanitize_step_key(step_key: &str) -> Result<String> {
+    let trimmed = step_key.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid pipeline step key '{step_key}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_step_key_lossy(step_key: &str) -> String {
+    sanitize_step_key(step_key).unwrap_or_else(|_| "invalid-step".to_string())
+}
+
 fn sanitize_artifact_rel_path(name: &str) -> Result<PathBuf> {
     let trimmed = name.trim().trim_start_matches("./");
     if trimmed.is_empty() {
@@ -438,17 +523,10 @@ fn collect_files_recursive(
     }
 }
 
-fn maybe_redact_text_bytes(name: &str, bytes: Vec<u8>, redactor: &Arc<SecretRedactor>) -> Vec<u8> {
-    let lower = name.to_ascii_lowercase();
-    let looks_text = lower.ends_with(".json")
-        || lower.ends_with(".jsonl")
-        || lower.ends_with(".txt")
-        || lower.ends_with(".md")
-        || lower.ends_with(".csv")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".yml")
-        || lower.ends_with(".log");
-    if looks_text {
+/// Redacts any valid UTF-8, NUL-free artifact content regardless of file extension
+/// so secrets in `.env`, `.xml`, `.html`, `.py`, `.sh`, or extensionless files are never leaked.
+fn maybe_redact_text_bytes(bytes: Vec<u8>, redactor: &Arc<SecretRedactor>) -> Vec<u8> {
+    if !bytes.contains(&0) {
         if let Ok(s) = std::str::from_utf8(&bytes) {
             return redactor.redact_str(s).into_bytes();
         }
@@ -478,6 +556,21 @@ fn s3_url_parts(s3: &S3ArtifactConfig, key: &str) -> (String, String, String) {
         .filter(|s| !s.is_empty())
     {
         let base = ep.trim_end_matches('/');
+        if let Ok(parsed) = reqwest::Url::parse(base) {
+            let ep_path = parsed.path().trim_end_matches('/');
+            let canonical_uri = if ep_path.is_empty() {
+                format!("/{}/{}", s3.bucket, encoded_key)
+            } else {
+                format!("{ep_path}/{}/{}", s3.bucket, encoded_key)
+            };
+            let host = match (parsed.host_str(), parsed.port()) {
+                (Some(h), Some(p)) => format!("{h}:{p}"),
+                (Some(h), None) => h.to_string(),
+                _ => base.to_string(),
+            };
+            let full_url = format!("{}://{host}{canonical_uri}", parsed.scheme());
+            return (full_url, host, canonical_uri);
+        }
         let canonical_uri = format!("/{}/{}", s3.bucket, encoded_key);
         let host = base
             .strip_prefix("https://")
@@ -584,13 +677,17 @@ mod tests {
         let redactor = Arc::new(SecretRedactor::new(vec!["sk-ant-secret1234567890".into()]));
         let run_id = Uuid::new_v4();
 
-        // Reject traversal
+        // Reject traversal in artifact name and step key
         assert!(store
             .store_bytes(run_id, "step1", None, "../escape.txt", b"nope")
             .await
             .is_err());
+        assert!(store
+            .store_bytes(run_id, "../bad", None, "report.txt", b"nope")
+            .await
+            .is_err());
 
-        // Prepare dirs and simulate step outputs
+        // Prepare dirs and simulate step outputs (including non-standard text extension)
         store
             .prepare_step_dirs(run_id, "step1", &HashMap::new(), &[], &[])
             .await
@@ -601,8 +698,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            store.step_output_dir(run_id, "step1").join("report.md"),
-            "Score: 0.95 token=sk-ant-secret1234567890",
+            store.step_output_dir(run_id, "step1").join("report.env"),
+            "SECRET=sk-ant-secret1234567890",
         )
         .unwrap();
 
@@ -616,13 +713,32 @@ mod tests {
             .unwrap()
             .contains("sk-ant-secret1234567890"));
         assert_eq!(artifacts.len(), 1);
-        assert_eq!(artifacts[0].name, "report.md");
+        assert_eq!(artifacts[0].name, "report.env");
 
         let read_back = store.read_artifact_bytes(&artifacts[0]).await.unwrap();
         let text = String::from_utf8(read_back).unwrap();
         assert!(!text.contains("sk-ant-secret1234567890"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_url_parts_preserves_endpoint_path_prefix_in_canonical_uri() {
+        let cfg = S3ArtifactConfig {
+            endpoint: Some("https://storage.example.com:9000/s3-prefix/".into()),
+            region: "us-east-1".into(),
+            bucket: "burl-artifacts".into(),
+            prefix: String::new(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+        };
+        let (url, host, uri) = s3_url_parts(&cfg, "run1/step1/out.txt");
+        assert_eq!(host, "storage.example.com:9000");
+        assert_eq!(uri, "/s3-prefix/burl-artifacts/run1/step1/out.txt");
+        assert_eq!(
+            url,
+            "https://storage.example.com:9000/s3-prefix/burl-artifacts/run1/step1/out.txt"
+        );
     }
 
     #[test]

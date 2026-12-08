@@ -822,6 +822,7 @@ export function RuntimePluginsTab({ canManageSystem, onConfigChanged }: Props) {
               rows={2}
               value={secretEnvText}
               onChange={(e) => setSecretEnvText(e.target.value)}
+              autoComplete="off"
               spellCheck={false}
               placeholder="OPENAI_API_KEY=sk-..."
               className="w-full rounded-md border border-zinc-800 bg-zinc-900 p-2 font-mono text-[11px] text-zinc-100 focus:border-amber-500/70 focus:outline-none"

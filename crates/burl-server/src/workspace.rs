@@ -1,7 +1,8 @@
 use crate::settings::GitAuthEnv;
-use burl_agent::tools::resolve_jailed_path;
+use burl_agent::tools::{ensure_writable_jailed_path, resolve_jailed_path};
 use burl_core::{
-    validate_git_ref_name, BurlError, ExecOutput, JobRunner, Result, CONTROL_PLANE_SECRET_ENVS,
+    path_contains_git_component, scrub_std_command_env, validate_git_ref_name, BurlError,
+    ExecOutput, JobRunner, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -16,11 +17,32 @@ const REMOTE_WORKSPACE_ROOT: &str = "/workspace";
 
 fn sanitized_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
-    for secret_key in CONTROL_PLANE_SECRET_ENVS {
-        cmd.env_remove(secret_key);
-    }
+    scrub_std_command_env(cmd.as_std_mut());
     cmd
 }
+
+/// POSIX shell snippet verifying a target path (and its deepest existing ancestor)
+/// resolves strictly within `/workspace` and never crosses any `.git` component.
+const REMOTE_JAIL_CHECK_FN: &str = concat!(
+    r#"check_jail() { "#,
+    r#"  p="$1"; "#,
+    r#"  cur="$p"; "#,
+    r#"  while [ ! -e "$cur" ] && [ ! -L "$cur" ]; do "#,
+    r#"    nxt="$(dirname -- "$cur")"; "#,
+    r#"    [ "$nxt" = "$cur" ] && break; "#,
+    r#"    cur="$nxt"; "#,
+    r#"  done; "#,
+    r#"  if [ -L "$cur" ]; then echo 'symlink path rejected' >&2; exit 2; fi; "#,
+    r#"  real="$(readlink -f -- "$cur" 2>/dev/null || realpath -- "$cur" 2>/dev/null || (cd -- "$cur" 2>/dev/null && pwd -P))"; "#,
+    r#"  case "$real" in "#,
+    r#"    /workspace|/workspace/*) ;; "#,
+    r#"    *) echo 'path escapes /workspace' >&2; exit 2 ;; "#,
+    r#"  esac; "#,
+    r#"  case "$real" in "#,
+    r#"    /workspace/.git|/workspace/.git/*|*/.git|*/.git/*) echo 'refusing to access .git' >&2; exit 2 ;; "#,
+    r#"  esac; "#,
+    r#"}; "#
+);
 
 /// Validates and normalizes a workspace-relative path for remote `pods/exec` operations,
 /// rejecting traversal (`..`), absolute paths, NUL bytes, and Windows drive prefixes.
@@ -490,7 +512,7 @@ pub async fn read_workspace_file_remote(
     let clean_rel = validate_remote_rel_path(rel_path, false)?;
     let full = remote_full_path(&clean_rel);
     let script = format!(
-        "f=\"$1\"; if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then echo 'not a file' >&2; exit 2; fi; sz=$(wc -c < \"$f\"); if [ \"$sz\" -gt {MAX_READ_BYTES} ]; then echo \"file exceeds 2 MiB editor limit ($sz bytes)\" >&2; exit 3; fi; exec cat -- \"$f\""
+        "{REMOTE_JAIL_CHECK_FN}f=\"$1\"; check_jail \"$f\"; if [ -L \"$f\" ] || [ ! -f \"$f\" ]; then echo 'not a file' >&2; exit 2; fi; sz=$(wc -c < \"$f\"); if [ \"$sz\" -gt {MAX_READ_BYTES} ]; then echo \"file exceeds 2 MiB editor limit ($sz bytes)\" >&2; exit 3; fi; exec cat -- \"$f\""
     );
 
     let out = run_remote_exec(
@@ -544,7 +566,12 @@ pub fn write_workspace_file(workspace: &Path, req: &WriteFileRequest) -> Result<
             req.content.len()
         )));
     }
-    let target = resolve_jailed_path(workspace, &req.path)?;
+    if is_protected_git_path(&req.path) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to write workspace root or .git metadata".to_string(),
+        ));
+    }
+    let target = ensure_writable_jailed_path(workspace, &req.path)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -564,9 +591,15 @@ pub async fn write_workspace_file_remote(
         )));
     }
     let clean_rel = validate_remote_rel_path(&req.path, false)?;
+    if is_protected_git_path(&clean_rel) {
+        return Err(BurlError::InvalidRequest(
+            "refusing to write workspace root or .git metadata".to_string(),
+        ));
+    }
     let full = remote_full_path(&clean_rel);
-    let script =
-        "f=\"$1\"; if [ -L \"$f\" ]; then echo 'refusing to write symlink' >&2; exit 2; fi; mkdir -p -- \"$(dirname -- \"$f\")\" && cat > \"$f\"";
+    let script = format!(
+        "{REMOTE_JAIL_CHECK_FN}f=\"$1\"; check_jail \"$f\"; if [ -L \"$f\" ]; then echo 'refusing to write symlink' >&2; exit 2; fi; mkdir -p -- \"$(dirname -- \"$f\")\" && check_jail \"$(dirname -- \"$f\")\" && cat > \"$f\""
+    );
 
     let out = run_remote_exec(
         runner,
@@ -574,7 +607,7 @@ pub async fn write_workspace_file_remote(
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            script.to_string(),
+            script,
             "_".to_string(),
             full,
         ],
@@ -1123,7 +1156,7 @@ pub struct GitLogResponse {
 fn is_protected_git_path(rel: &str) -> bool {
     let norm = rel.trim().replace('\\', "/");
     let clean = norm.trim_start_matches("./").trim_end_matches('/');
-    clean.is_empty() || clean == "." || clean == ".git" || clean.starts_with(".git/")
+    clean.is_empty() || clean == "." || path_contains_git_component(clean)
 }
 
 pub fn search_workspace(
@@ -1300,7 +1333,7 @@ pub fn create_directory(workspace: &Path, rel_path: &str) -> Result<String> {
             "refusing to create workspace root or .git directory".to_string(),
         ));
     }
-    let target = resolve_jailed_path(workspace, rel_path)?;
+    let target = ensure_writable_jailed_path(workspace, rel_path)?;
     std::fs::create_dir_all(&target)?;
     Ok(rel_path.trim().to_string())
 }
@@ -1317,10 +1350,17 @@ pub async fn create_directory_remote(
         ));
     }
     let full = remote_full_path(&clean);
+    let script = format!("{REMOTE_JAIL_CHECK_FN}d=\"$1\"; check_jail \"$d\"; mkdir -p -- \"$d\"");
     let out = run_remote_exec(
         runner,
         job_id,
-        vec!["mkdir".to_string(), "-p".to_string(), "--".to_string(), full],
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script,
+            "_".to_string(),
+            full,
+        ],
         None,
     )
     .await?;
@@ -1338,8 +1378,8 @@ pub fn rename_path(workspace: &Path, req: &RenamePathRequest) -> Result<()> {
             "refusing to rename workspace root or .git metadata".to_string(),
         ));
     }
-    let from = resolve_jailed_path(workspace, &req.from)?;
-    let to = resolve_jailed_path(workspace, &req.to)?;
+    let from = ensure_writable_jailed_path(workspace, &req.from)?;
+    let to = ensure_writable_jailed_path(workspace, &req.to)?;
     if !from.exists() {
         return Err(BurlError::InvalidRequest(format!(
             "source path '{}' does not exist",
@@ -1373,14 +1413,16 @@ pub async fn rename_path_remote(
     }
     let from_full = remote_full_path(&from_clean);
     let to_full = remote_full_path(&to_clean);
-    let script = "src=\"$1\"; dst=\"$2\"; if [ ! -e \"$src\" ]; then echo 'source does not exist' >&2; exit 2; fi; if [ -e \"$dst\" ]; then echo 'destination already exists' >&2; exit 3; fi; mkdir -p -- \"$(dirname -- \"$dst\")\" && mv -- \"$src\" \"$dst\"";
+    let script = format!(
+        "{REMOTE_JAIL_CHECK_FN}src=\"$1\"; dst=\"$2\"; check_jail \"$src\"; check_jail \"$dst\"; if [ ! -e \"$src\" ]; then echo 'source does not exist' >&2; exit 2; fi; if [ -e \"$dst\" ]; then echo 'destination already exists' >&2; exit 3; fi; mkdir -p -- \"$(dirname -- \"$dst\")\" && mv -- \"$src\" \"$dst\""
+    );
     let out = run_remote_exec(
         runner,
         job_id,
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            script.to_string(),
+            script,
             "_".to_string(),
             from_full,
             to_full,
@@ -1407,18 +1449,39 @@ pub fn delete_path(workspace: &Path, rel_path: &str) -> Result<()> {
     }
     let canonical_root =
         std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let target = resolve_jailed_path(workspace, rel_path)?;
+    let clean_rel = validate_remote_rel_path(rel_path, false)?;
+    let parent_rel = Path::new(&clean_rel)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let file_name = Path::new(&clean_rel)
+        .file_name()
+        .ok_or_else(|| BurlError::InvalidRequest("invalid file path".to_string()))?;
+    let jailed_parent = if parent_rel.is_empty() {
+        canonical_root.clone()
+    } else {
+        ensure_writable_jailed_path(workspace, &parent_rel)?
+    };
+    let direct_target = jailed_parent.join(file_name);
+    if direct_target == canonical_root {
+        return Err(BurlError::InvalidRequest(
+            "refusing to delete workspace root".to_string(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(&direct_target).map_err(|_| {
+        BurlError::InvalidRequest(format!("path '{rel_path}' does not exist"))
+    })?;
+    if meta.file_type().is_symlink() {
+        // Unlink the symlink itself without following it to its target
+        std::fs::remove_file(&direct_target)?;
+        return Ok(());
+    }
+    let target = ensure_writable_jailed_path(workspace, &clean_rel)?;
     if target == canonical_root {
         return Err(BurlError::InvalidRequest(
             "refusing to delete workspace root".to_string(),
         ));
     }
-    if !target.exists() {
-        return Err(BurlError::InvalidRequest(format!(
-            "path '{rel_path}' does not exist"
-        )));
-    }
-    let meta = std::fs::symlink_metadata(&target)?;
     if meta.is_dir() {
         std::fs::remove_dir_all(&target)?;
     } else {
@@ -1439,10 +1502,19 @@ pub async fn delete_path_remote(
         ));
     }
     let full = remote_full_path(&clean);
+    let script = format!(
+        "{REMOTE_JAIL_CHECK_FN}t=\"$1\"; parent=\"$(dirname -- \"$t\")\"; check_jail \"$parent\"; if [ -L \"$t\" ]; then rm -f -- \"$t\"; else check_jail \"$t\"; rm -rf -- \"$t\"; fi"
+    );
     let out = run_remote_exec(
         runner,
         job_id,
-        vec!["rm".to_string(), "-rf".to_string(), "--".to_string(), full],
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script,
+            "_".to_string(),
+            full,
+        ],
         None,
     )
     .await?;
@@ -1563,29 +1635,10 @@ pub async fn git_discard(
     } else {
         match exec {
             WorkspaceExec::Local(ws) => {
-                let full = resolve_jailed_path(ws, &clean)?;
-                if full.exists() {
-                    if full.is_dir() {
-                        std::fs::remove_dir_all(&full)?;
-                    } else {
-                        std::fs::remove_file(&full)?;
-                    }
-                }
+                let _ = delete_path(ws, &clean);
             }
             WorkspaceExec::Remote { runner, job_id } => {
-                let full = remote_full_path(&clean);
-                let out = run_remote_exec(
-                    runner,
-                    job_id,
-                    vec!["rm".to_string(), "-rf".to_string(), "--".to_string(), full],
-                    None,
-                )
-                .await?;
-                if out.exit_code != 0 {
-                    return Err(BurlError::Runner(
-                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                    ));
-                }
+                delete_path_remote(runner, job_id, &clean).await?;
             }
         }
     }

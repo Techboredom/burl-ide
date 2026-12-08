@@ -4,6 +4,8 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const MAX_RATE_LIMIT_BUCKETS: usize = 8192;
+
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitDecision {
     pub allowed: bool,
@@ -50,30 +52,36 @@ impl IpRateLimiter {
         self.rps
     }
 
+    pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
+        self.trusted_proxies.contains(&peer_ip)
+    }
+
     pub fn extract_client_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
         if !self.trusted_proxies.contains(&peer_ip) {
             return peer_ip;
         }
 
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            let parsed: Vec<IpAddr> = xff
-                .split(',')
-                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-                .collect();
-            if !parsed.is_empty() {
-                // Walk from the right (closest proxy) and pick the first non-trusted client IP.
-                if let Some(client) = parsed
-                    .iter()
-                    .rev()
-                    .find(|ip| !self.trusted_proxies.contains(ip))
-                {
-                    return *client;
+        // Parse ALL X-Forwarded-For headers in order so duplicate headers cannot spoof client IPs.
+        let mut parsed: Vec<IpAddr> = Vec::new();
+        for val in headers.get_all("x-forwarded-for") {
+            if let Ok(xff) = val.to_str() {
+                for part in xff.split(',') {
+                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                        parsed.push(ip);
+                    }
                 }
-                return parsed[0];
             }
+        }
+        if !parsed.is_empty() {
+            // Walk from the right (closest proxy) and pick the first non-trusted client IP.
+            if let Some(client) = parsed
+                .iter()
+                .rev()
+                .find(|ip| !self.trusted_proxies.contains(ip))
+            {
+                return *client;
+            }
+            return parsed[0];
         }
 
         if let Some(real_ip) = headers
@@ -100,18 +108,21 @@ impl IpRateLimiter {
             };
         }
 
-        let Ok(mut map) = self.buckets.lock() else {
-            return RateLimitDecision {
-                allowed: true,
-                remaining: 0,
-                retry_after_secs: 0,
-            };
-        };
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Opportunistic eviction to keep memory bounded under high IP churn.
+        // Bounded memory under high IP churn: first evict stale entries, then enforce hard cap.
         if map.len() > 4096 {
             let stale_cutoff = Duration::from_secs(600);
             map.retain(|_, b| now.saturating_duration_since(b.last_refill) < stale_cutoff);
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+                let mut by_age: Vec<(IpAddr, Instant)> =
+                    map.iter().map(|(&k, v)| (k, v.last_refill)).collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let to_drop = map.len() / 2;
+                for (old_ip, _) in by_age.into_iter().take(to_drop) {
+                    map.remove(&old_ip);
+                }
+            }
         }
 
         let bucket = map.entry(ip).or_insert_with(|| TokenBucket {
@@ -185,7 +196,8 @@ mod tests {
         let limiter = IpRateLimiter::new(5.0, 10, vec![proxy]);
 
         let mut headers = HeaderMap::new();
-        headers.insert(
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        headers.append(
             "x-forwarded-for",
             HeaderValue::from_static("203.0.113.9, 127.0.0.1"),
         );

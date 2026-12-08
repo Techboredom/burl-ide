@@ -18,7 +18,9 @@ use tracing::warn;
 
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(900);
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(900);
+const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const PENDING_STATE_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING_STATES: usize = 10_000;
 const CLOCK_SKEW_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
@@ -70,7 +72,10 @@ impl OidcConfig {
         } else if has_any(&self.viewer_groups) {
             Some(Role::Viewer)
         } else {
-            None
+            // When group mappings are configured and the user no longer belongs to any mapped
+            // privileged group, explicitly downgrade back to default_role rather than leaving
+            // stale privileges intact.
+            Some(self.default_role)
         }
     }
 }
@@ -152,20 +157,47 @@ pub struct OidcService {
     client: reqwest::Client,
     discovery_cache: Arc<RwLock<Option<(DiscoveryDocument, Instant)>>>,
     jwks_cache: Arc<RwLock<Option<(JwksDocument, Instant)>>>,
+    last_jwks_force_refresh: Arc<RwLock<Option<Instant>>>,
     pending: Arc<RwLock<HashMap<String, PendingAuthState>>>,
+}
+
+fn is_loopback_http_issuer(issuer: &str) -> bool {
+    reqwest::Url::parse(issuer)
+        .ok()
+        .is_some_and(|u| {
+            u.scheme() == "http"
+                && matches!(
+                    u.host_str(),
+                    Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+                )
+        })
+}
+
+fn validate_oidc_endpoint_url(label: &str, raw: &str, allow_http_loopback: bool) -> Result<()> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| BurlError::Unauthorized(format!("invalid OIDC {label} URL: {e}")))?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_http_loopback => Ok(()),
+        _ => Err(BurlError::Unauthorized(format!(
+            "OIDC {label} endpoint must use https://"
+        ))),
+    }
 }
 
 impl OidcService {
     pub fn new(config: OidcConfig) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build OIDC HTTP client");
         Self {
             config: Arc::new(config),
             client,
             discovery_cache: Arc::new(RwLock::new(None)),
             jwks_cache: Arc::new(RwLock::new(None)),
+            last_jwks_force_refresh: Arc::new(RwLock::new(None)),
             pending: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -201,12 +233,36 @@ impl OidcService {
             .json()
             .await
             .map_err(|e| BurlError::Unauthorized(format!("invalid OIDC discovery JSON: {e}")))?;
+        if doc.issuer.trim().trim_end_matches('/') != base {
+            return Err(BurlError::Unauthorized(format!(
+                "OIDC discovery issuer '{}' does not match configured issuer '{base}'",
+                doc.issuer
+            )));
+        }
+        let allow_http = is_loopback_http_issuer(base);
+        validate_oidc_endpoint_url("authorization_endpoint", &doc.authorization_endpoint, allow_http)?;
+        validate_oidc_endpoint_url("token_endpoint", &doc.token_endpoint, allow_http)?;
+        validate_oidc_endpoint_url("jwks_uri", &doc.jwks_uri, allow_http)?;
+        if let Some(ref ui) = doc.userinfo_endpoint {
+            validate_oidc_endpoint_url("userinfo_endpoint", ui, allow_http)?;
+        }
         *self.discovery_cache.write().await = Some((doc.clone(), Instant::now()));
         Ok(doc)
     }
 
     async fn fetch_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Result<JwksDocument> {
-        if !force_refresh {
+        if force_refresh {
+            let mut last = self.last_jwks_force_refresh.write().await;
+            if let Some(prev) = *last {
+                if prev.elapsed() < JWKS_FORCE_REFRESH_COOLDOWN {
+                    let cache = self.jwks_cache.read().await;
+                    if let Some((doc, _)) = cache.as_ref() {
+                        return Ok(doc.clone());
+                    }
+                }
+            }
+            *last = Some(Instant::now());
+        } else {
             let cache = self.jwks_cache.read().await;
             if let Some((doc, ts)) = cache.as_ref() {
                 if ts.elapsed() < JWKS_CACHE_TTL {
@@ -250,6 +306,15 @@ impl OidcService {
         {
             let mut pending = self.pending.write().await;
             pending.retain(|_, v| v.created_at.elapsed() < PENDING_STATE_TTL);
+            if pending.len() >= MAX_PENDING_STATES {
+                if let Some(oldest_key) = pending
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    pending.remove(&oldest_key);
+                }
+            }
             pending.insert(
                 state.clone(),
                 PendingAuthState {
@@ -444,17 +509,35 @@ impl OidcService {
             )));
         }
 
-        let aud_ok = match payload.get("aud") {
-            Some(Value::String(s)) => s == &self.config.client_id,
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .any(|v| v.as_str() == Some(self.config.client_id.as_str())),
-            _ => false,
+        let (aud_ok, multi_aud) = match payload.get("aud") {
+            Some(Value::String(s)) => (s == &self.config.client_id, false),
+            Some(Value::Array(arr)) => (
+                arr.iter()
+                    .any(|v| v.as_str() == Some(self.config.client_id.as_str())),
+                arr.len() > 1,
+            ),
+            _ => (false, false),
         };
         if !aud_ok {
             return Err(BurlError::Unauthorized(
                 "id_token 'aud' claim does not match client_id".into(),
             ));
+        }
+        // OIDC Core 3.1.3.7: if multiple audiences exist, `azp` MUST be present and match client_id.
+        if multi_aud {
+            let azp = payload.get("azp").and_then(Value::as_str);
+            if azp != Some(self.config.client_id.as_str()) {
+                return Err(BurlError::Unauthorized(
+                    "multi-audience id_token 'azp' claim missing or does not match client_id"
+                        .into(),
+                ));
+            }
+        } else if let Some(azp) = payload.get("azp").and_then(Value::as_str) {
+            if azp != self.config.client_id.as_str() {
+                return Err(BurlError::Unauthorized(
+                    "id_token 'azp' claim does not match client_id".into(),
+                ));
+            }
         }
 
         let now = Utc::now().timestamp();
@@ -535,7 +618,13 @@ impl OidcService {
 
 fn extract_string_list_claim(payload: &Value, claim_name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for key in [claim_name, "groups", "roles"] {
+    let trimmed = claim_name.trim();
+    let keys: Vec<&str> = if trimmed.is_empty() || trimmed == "groups" {
+        vec!["groups", "roles"]
+    } else {
+        vec![trimmed]
+    };
+    for key in keys {
         if let Some(val) = payload.get(key) {
             match val {
                 Value::Array(arr) => {
@@ -563,6 +652,12 @@ fn extract_string_list_claim(payload: &Value, claim_name: &str) -> Vec<String> {
 }
 
 fn merge_userinfo_claims(claims: &mut OidcUserClaims, ui: &Value, group_claim: &str) {
+    // OIDC Core 5.3.4: UserInfo sub MUST exactly match the ID token sub.
+    let ui_sub = ui.get("sub").and_then(Value::as_str);
+    if ui_sub != Some(claims.subject.as_str()) {
+        warn!("ignoring OIDC UserInfo response whose 'sub' claim does not match id_token 'sub'");
+        return;
+    }
     if claims.email.is_none() {
         claims.email = ui
             .get("email")

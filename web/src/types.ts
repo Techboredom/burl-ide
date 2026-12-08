@@ -241,6 +241,17 @@ export interface ServerInfo {
   oidc_provider_name?: string | null;
   artifact_storage_kind?: string;
   preview_enabled?: boolean;
+  preview_isolation_mode?: PreviewIsolationMode;
+  preview_domain?: string | null;
+  preview_port?: number | null;
+}
+
+export type PreviewIsolationMode = "domain" | "port" | "sandboxed";
+
+export interface PreviewTicketResponse {
+  mode: PreviewIsolationMode;
+  url: string;
+  ticket: string | null;
 }
 
 export interface DetectedPort {
@@ -254,6 +265,7 @@ export interface DetectedPort {
 export interface JobPortsResponse {
   ports: DetectedPort[];
   preview_enabled: boolean;
+  isolation_mode?: PreviewIsolationMode;
   runner: string;
 }
 

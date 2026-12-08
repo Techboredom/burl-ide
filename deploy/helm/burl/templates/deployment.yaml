@@ -82,6 +82,10 @@ spec:
             - name: BURL_PUBLIC_URL
               value: {{ .Values.config.publicUrl | quote }}
             {{- end }}
+            {{- if .Values.config.previewDomain }}
+            - name: BURL_PREVIEW_DOMAIN
+              value: {{ .Values.config.previewDomain | quote }}
+            {{- end }}
             {{- if .Values.config.trustedAuthHeader }}
             - name: BURL_TRUSTED_AUTH_HEADER
               value: {{ .Values.config.trustedAuthHeader | quote }}
@@ -129,7 +133,9 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ include "burl.secretName" . }}
+                {{- if not .Values.existingSecret }}
                 optional: true
+                {{- end }}
           {{- if and .Values.config.k8s.pvcName .Values.config.k8s.mountPvcOnServer }}
           volumeMounts:
             - name: workspaces

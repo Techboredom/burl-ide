@@ -2,6 +2,8 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: burl
       POSTGRES_USER: burl
@@ -13,26 +15,39 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
 
   burl:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
     ports:
       - "${BURL_BIND_IP:-127.0.0.1}:${BURL_PORT:-3080}:3080"
+      - "${BURL_BIND_IP:-127.0.0.1}:${BURL_PREVIEW_PORT:-3081}:3081"
     environment:
       BURL_HOST: 0.0.0.0
       BURL_PORT: 3080
+      BURL_PREVIEW_PORT: ${BURL_PREVIEW_PORT:-3081}
+      BURL_PREVIEW_DOMAIN: ${BURL_PREVIEW_DOMAIN:-}
       BURL_RUNNER: local
       BURL_DATA_DIR: /data
       BURL_DEFAULT_REPO: /workspace
       BURL_ALLOWED_REPO_ROOTS: /workspace
       BURL_DATABASE_URL: postgres://burl:${POSTGRES_PASSWORD}@postgres:5432/burl
       BURL_TOKEN: ${BURL_TOKEN:?Set BURL_TOKEN in .env or environment}
+      BURL_ENCRYPTION_KEY: ${BURL_ENCRYPTION_KEY:-}
       BURL_PUBLIC_URL: ${BURL_PUBLIC_URL:-http://localhost:3080}
       BURL_WEBHOOK_URL: ${BURL_WEBHOOK_URL:-}
       BURL_WEBHOOK_SECRET: ${BURL_WEBHOOK_SECRET:-}
@@ -45,6 +60,11 @@ services:
     volumes:
       - burl-data:/data
       - ${BURL_HOST_REPO:-..}:/workspace
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 2G
 
 volumes:
   burl-pg-data:

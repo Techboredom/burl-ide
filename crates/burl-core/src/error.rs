@@ -6,6 +6,9 @@ pub enum BurlError {
     #[error("job not found: {0}")]
     JobNotFound(Uuid),
 
+    #[error("not found: {0}")]
+    NotFound(String),
+
     #[error("invalid state transition: {0}")]
     InvalidState(String),
 

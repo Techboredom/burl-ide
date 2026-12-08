@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.1.0"
+  tag: "1.1.1"
 
 serviceAccount:
   create: true
@@ -55,6 +55,8 @@ config:
   defaultRepo: ""
   # Public URL used for clickable links in Slack/webhook notifications
   publicUrl: ""
+  # Optional dedicated preview wildcard domain (e.g. "preview.burl.example.com") for isolated Live Preview origins
+  previewDomain: ""
   # Internal control-plane URL reachable by containerized `burl worker` Pods.
   # Defaults to http://<release-fullname>:<service.port> when left empty.
   controlPlaneUrl: ""
@@ -85,7 +87,7 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.1.0
+    image: ghcr.io/burl-dev/burl-agent:1.1.1
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""

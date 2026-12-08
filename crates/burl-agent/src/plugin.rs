@@ -2,7 +2,7 @@ use crate::{find_executable, parse_output_line, safe_cli_prompt_arg};
 use burl_core::{
     validate_model_name, validate_runtime_plugin, AgentKind, AgentPresetInfo, BurlError,
     EventPayload, Job, LaunchSpec, NoticeLevel, OutputStream, Result, RuntimePluginDef,
-    RuntimePluginProtocol, StreamJsonMapping, CONTROL_PLANE_SECRET_ENVS,
+    RuntimePluginProtocol, StreamJsonMapping,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -96,10 +96,9 @@ pub fn build_plugin_launch_spec(
 
     for (k, v) in &plugin.env_vars {
         let key = k.trim();
-        if key.is_empty()
-            || CONTROL_PLANE_SECRET_ENVS
-                .iter()
-                .any(|blocked| blocked.eq_ignore_ascii_case(key))
+        if burl_core::validate_env_key(key).is_err()
+            || burl_core::is_blocked_child_env(key)
+            || v.contains('\0')
         {
             continue;
         }
@@ -579,15 +578,14 @@ mod tests {
             .find(|p| p.id == "codex")
             .unwrap();
         codex.max_turns_flag = Some("--max-turns".to_string());
+        let job = sample_plugin_job("codex", "--leading-dash prompt", Some("o4-mini"));
         codex.env_vars = BTreeMap::from([
             ("CUSTOM_FLAG".to_string(), "1".to_string()),
-            (
-                "BURL_TOKEN".to_string(),
-                "should-be-stripped".to_string(),
-            ),
+            ("BURL_TOKEN".to_string(), "forbidden".to_string()),
         ]);
+        assert!(build_plugin_launch_spec(&codex, &job, PathBuf::from("/tmp/ws"), false).is_err());
 
-        let job = sample_plugin_job("codex", "--leading-dash prompt", Some("o4-mini"));
+        codex.env_vars.remove("BURL_TOKEN");
         let spec = build_plugin_launch_spec(&codex, &job, PathBuf::from("/tmp/ws"), false).unwrap();
 
         assert_eq!(spec.program, "codex");

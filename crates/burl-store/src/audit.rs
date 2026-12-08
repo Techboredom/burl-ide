@@ -586,21 +586,62 @@ fn filter_file_changes(mut rows: Vec<JobFileChange>, f: &AuditQueryFilter) -> Ve
     rows
 }
 
+pub async fn sqlite_list_all_job_command_runs(
+    pool: &SqlitePool,
+    job_id: Uuid,
+) -> Result<Vec<JobCommandRun>> {
+    let rows = sqlx::query("SELECT * FROM job_command_runs WHERE job_id = ?1 ORDER BY chain_seq ASC")
+        .bind(job_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite list_all_job_command_runs failed: {e}")))?;
+    rows.into_iter().map(sqlite_row_to_cmd).collect()
+}
+
+pub async fn sqlite_list_all_job_file_changes(
+    pool: &SqlitePool,
+    job_id: Uuid,
+) -> Result<Vec<JobFileChange>> {
+    let rows = sqlx::query("SELECT * FROM job_file_changes WHERE job_id = ?1 ORDER BY chain_seq ASC")
+        .bind(job_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite list_all_job_file_changes failed: {e}")))?;
+    rows.into_iter().map(sqlite_row_to_fc).collect()
+}
+
 pub async fn sqlite_list_command_runs(
     pool: &SqlitePool,
     filter: &AuditQueryFilter,
 ) -> Result<Vec<JobCommandRun>> {
-    let rows = if let Some(jid) = filter.job_id {
-        sqlx::query("SELECT * FROM job_command_runs WHERE job_id = ?1 ORDER BY chain_seq ASC")
-            .bind(jid.to_string())
-            .fetch_all(pool)
-            .await
-    } else {
-        sqlx::query("SELECT * FROM job_command_runs ORDER BY started_at DESC LIMIT 5000")
-            .fetch_all(pool)
-            .await
+    let mut qb: sqlx::QueryBuilder<Sqlite> =
+        sqlx::QueryBuilder::new("SELECT * FROM job_command_runs WHERE 1=1");
+    if let Some(jid) = filter.job_id {
+        qb.push(" AND job_id = ").push_bind(jid.to_string());
     }
-    .map_err(|e| BurlError::Store(format!("sqlite list_command_runs failed: {e}")))?;
+    if let Some(agent) = filter.agent {
+        qb.push(" AND agent = ").push_bind(agent.as_str().to_string());
+    }
+    if let Some(repo) = filter.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(repo_path) LIKE ")
+            .push_bind(format!("%{}%", repo.to_ascii_lowercase()));
+    }
+    if let Some(since) = filter.since {
+        qb.push(" AND started_at >= ").push_bind(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        qb.push(" AND started_at <= ").push_bind(until.to_rfc3339());
+    }
+    if filter.job_id.is_some() {
+        qb.push(" ORDER BY chain_seq ASC");
+    } else {
+        qb.push(" ORDER BY started_at DESC LIMIT 5000");
+    }
+    let rows = qb
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite list_command_runs failed: {e}")))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -613,17 +654,34 @@ pub async fn sqlite_list_file_changes(
     pool: &SqlitePool,
     filter: &AuditQueryFilter,
 ) -> Result<Vec<JobFileChange>> {
-    let rows = if let Some(jid) = filter.job_id {
-        sqlx::query("SELECT * FROM job_file_changes WHERE job_id = ?1 ORDER BY chain_seq ASC")
-            .bind(jid.to_string())
-            .fetch_all(pool)
-            .await
-    } else {
-        sqlx::query("SELECT * FROM job_file_changes ORDER BY created_at DESC LIMIT 5000")
-            .fetch_all(pool)
-            .await
+    let mut qb: sqlx::QueryBuilder<Sqlite> =
+        sqlx::QueryBuilder::new("SELECT * FROM job_file_changes WHERE 1=1");
+    if let Some(jid) = filter.job_id {
+        qb.push(" AND job_id = ").push_bind(jid.to_string());
     }
-    .map_err(|e| BurlError::Store(format!("sqlite list_file_changes failed: {e}")))?;
+    if let Some(agent) = filter.agent {
+        qb.push(" AND agent = ").push_bind(agent.as_str().to_string());
+    }
+    if let Some(repo) = filter.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(repo_path) LIKE ")
+            .push_bind(format!("%{}%", repo.to_ascii_lowercase()));
+    }
+    if let Some(since) = filter.since {
+        qb.push(" AND created_at >= ").push_bind(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        qb.push(" AND created_at <= ").push_bind(until.to_rfc3339());
+    }
+    if filter.job_id.is_some() {
+        qb.push(" ORDER BY chain_seq ASC");
+    } else {
+        qb.push(" ORDER BY created_at DESC LIMIT 5000");
+    }
+    let rows = qb
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite list_file_changes failed: {e}")))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -632,39 +690,112 @@ pub async fn sqlite_list_file_changes(
     Ok(filter_file_changes(out, filter))
 }
 
+/// Prunes audit records on whole-job boundaries inside a transaction so no active or
+/// partially-expired job ever has its SHA-256 hash chain broken mid-sequence.
 pub async fn sqlite_prune_audit_records_before(
     pool: &SqlitePool,
     cutoff: DateTime<Utc>,
 ) -> Result<u64> {
     let cutoff_str = cutoff.to_rfc3339();
-    let r1 = sqlx::query("DELETE FROM job_command_runs WHERE started_at < ?1")
-        .bind(&cutoff_str)
-        .execute(pool)
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
-        .map_err(|e| BurlError::Store(format!("sqlite prune job_command_runs failed: {e}")))?;
-    let r2 = sqlx::query("DELETE FROM job_file_changes WHERE created_at < ?1")
-        .bind(&cutoff_str)
-        .execute(pool)
+        .map_err(|e| BurlError::Store(format!("begin sqlite audit prune failed: {e}")))?;
+
+    let job_rows = sqlx::query(
+        r#"
+        SELECT job_id FROM (
+            SELECT job_id, started_at AS ts FROM job_command_runs
+            UNION ALL
+            SELECT job_id, created_at AS ts FROM job_file_changes
+        )
+        GROUP BY job_id
+        HAVING MAX(ts) < ?1
+        "#,
+    )
+    .bind(&cutoff_str)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("sqlite find expired audit jobs failed: {e}")))?;
+
+    let mut deleted = 0u64;
+    for row in job_rows {
+        let jid: String = row.get("job_id");
+        let r1 = sqlx::query("DELETE FROM job_command_runs WHERE job_id = ?1")
+            .bind(&jid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite prune job_command_runs failed: {e}")))?;
+        let r2 = sqlx::query("DELETE FROM job_file_changes WHERE job_id = ?1")
+            .bind(&jid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite prune job_file_changes failed: {e}")))?;
+        deleted += r1.rows_affected() + r2.rows_affected();
+    }
+
+    tx.commit()
         .await
-        .map_err(|e| BurlError::Store(format!("sqlite prune job_file_changes failed: {e}")))?;
-    Ok(r1.rows_affected() + r2.rows_affected())
+        .map_err(|e| BurlError::Store(format!("commit sqlite audit prune failed: {e}")))?;
+    Ok(deleted)
+}
+
+pub async fn pg_list_all_job_command_runs(
+    pool: &PgPool,
+    job_id: Uuid,
+) -> Result<Vec<JobCommandRun>> {
+    let rows = sqlx::query("SELECT * FROM job_command_runs WHERE job_id = $1 ORDER BY chain_seq ASC")
+        .bind(job_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg list_all_job_command_runs failed: {e}")))?;
+    rows.into_iter().map(pg_row_to_cmd).collect()
+}
+
+pub async fn pg_list_all_job_file_changes(
+    pool: &PgPool,
+    job_id: Uuid,
+) -> Result<Vec<JobFileChange>> {
+    let rows = sqlx::query("SELECT * FROM job_file_changes WHERE job_id = $1 ORDER BY chain_seq ASC")
+        .bind(job_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg list_all_job_file_changes failed: {e}")))?;
+    rows.into_iter().map(pg_row_to_fc).collect()
 }
 
 pub async fn pg_list_command_runs(
     pool: &PgPool,
     filter: &AuditQueryFilter,
 ) -> Result<Vec<JobCommandRun>> {
-    let rows = if let Some(jid) = filter.job_id {
-        sqlx::query("SELECT * FROM job_command_runs WHERE job_id = $1 ORDER BY chain_seq ASC")
-            .bind(jid.to_string())
-            .fetch_all(pool)
-            .await
-    } else {
-        sqlx::query("SELECT * FROM job_command_runs ORDER BY started_at DESC LIMIT 5000")
-            .fetch_all(pool)
-            .await
+    let mut qb: sqlx::QueryBuilder<Postgres> =
+        sqlx::QueryBuilder::new("SELECT * FROM job_command_runs WHERE 1=1");
+    if let Some(jid) = filter.job_id {
+        qb.push(" AND job_id = ").push_bind(jid.to_string());
     }
-    .map_err(|e| BurlError::Store(format!("pg list_command_runs failed: {e}")))?;
+    if let Some(agent) = filter.agent {
+        qb.push(" AND agent = ").push_bind(agent.as_str().to_string());
+    }
+    if let Some(repo) = filter.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(repo_path) LIKE ")
+            .push_bind(format!("%{}%", repo.to_ascii_lowercase()));
+    }
+    if let Some(since) = filter.since {
+        qb.push(" AND started_at >= ").push_bind(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        qb.push(" AND started_at <= ").push_bind(until.to_rfc3339());
+    }
+    if filter.job_id.is_some() {
+        qb.push(" ORDER BY chain_seq ASC");
+    } else {
+        qb.push(" ORDER BY started_at DESC LIMIT 5000");
+    }
+    let rows = qb
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg list_command_runs failed: {e}")))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -677,17 +808,34 @@ pub async fn pg_list_file_changes(
     pool: &PgPool,
     filter: &AuditQueryFilter,
 ) -> Result<Vec<JobFileChange>> {
-    let rows = if let Some(jid) = filter.job_id {
-        sqlx::query("SELECT * FROM job_file_changes WHERE job_id = $1 ORDER BY chain_seq ASC")
-            .bind(jid.to_string())
-            .fetch_all(pool)
-            .await
-    } else {
-        sqlx::query("SELECT * FROM job_file_changes ORDER BY created_at DESC LIMIT 5000")
-            .fetch_all(pool)
-            .await
+    let mut qb: sqlx::QueryBuilder<Postgres> =
+        sqlx::QueryBuilder::new("SELECT * FROM job_file_changes WHERE 1=1");
+    if let Some(jid) = filter.job_id {
+        qb.push(" AND job_id = ").push_bind(jid.to_string());
     }
-    .map_err(|e| BurlError::Store(format!("pg list_file_changes failed: {e}")))?;
+    if let Some(agent) = filter.agent {
+        qb.push(" AND agent = ").push_bind(agent.as_str().to_string());
+    }
+    if let Some(repo) = filter.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(repo_path) LIKE ")
+            .push_bind(format!("%{}%", repo.to_ascii_lowercase()));
+    }
+    if let Some(since) = filter.since {
+        qb.push(" AND created_at >= ").push_bind(since.to_rfc3339());
+    }
+    if let Some(until) = filter.until {
+        qb.push(" AND created_at <= ").push_bind(until.to_rfc3339());
+    }
+    if filter.job_id.is_some() {
+        qb.push(" ORDER BY chain_seq ASC");
+    } else {
+        qb.push(" ORDER BY created_at DESC LIMIT 5000");
+    }
+    let rows = qb
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg list_file_changes failed: {e}")))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -698,17 +846,47 @@ pub async fn pg_list_file_changes(
 
 pub async fn pg_prune_audit_records_before(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64> {
     let cutoff_str = cutoff.to_rfc3339();
-    let r1 = sqlx::query("DELETE FROM job_command_runs WHERE started_at < $1")
-        .bind(&cutoff_str)
-        .execute(pool)
+    let mut tx = pool
+        .begin()
         .await
-        .map_err(|e| BurlError::Store(format!("pg prune job_command_runs failed: {e}")))?;
-    let r2 = sqlx::query("DELETE FROM job_file_changes WHERE created_at < $1")
-        .bind(&cutoff_str)
-        .execute(pool)
+        .map_err(|e| BurlError::Store(format!("begin pg audit prune failed: {e}")))?;
+
+    let job_rows = sqlx::query(
+        r#"
+        SELECT job_id FROM (
+            SELECT job_id, started_at AS ts FROM job_command_runs
+            UNION ALL
+            SELECT job_id, created_at AS ts FROM job_file_changes
+        ) AS combined
+        GROUP BY job_id
+        HAVING MAX(ts) < $1
+        "#,
+    )
+    .bind(&cutoff_str)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg find expired audit jobs failed: {e}")))?;
+
+    let mut deleted = 0u64;
+    for row in job_rows {
+        let jid: String = row.get("job_id");
+        let r1 = sqlx::query("DELETE FROM job_command_runs WHERE job_id = $1")
+            .bind(&jid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg prune job_command_runs failed: {e}")))?;
+        let r2 = sqlx::query("DELETE FROM job_file_changes WHERE job_id = $1")
+            .bind(&jid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg prune job_file_changes failed: {e}")))?;
+        deleted += r1.rows_affected() + r2.rows_affected();
+    }
+
+    tx.commit()
         .await
-        .map_err(|e| BurlError::Store(format!("pg prune job_file_changes failed: {e}")))?;
-    Ok(r1.rows_affected() + r2.rows_affected())
+        .map_err(|e| BurlError::Store(format!("commit pg audit prune failed: {e}")))?;
+    Ok(deleted)
 }
 
 fn sqlite_row_to_cmd(row: sqlx::sqlite::SqliteRow) -> Result<JobCommandRun> {

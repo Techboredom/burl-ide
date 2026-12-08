@@ -53,9 +53,19 @@ export function TeamAndAuditTab({ me }: Props) {
   const [mintedPat, setMintedPat] = useState<{ username: string; plaintext: string } | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Audit filter
+  // Audit filter (debounced 300ms so typing does not fire an API call per keystroke)
   const [actionFilter, setActionFilter] = useState("");
   const [actorFilter, setActorFilter] = useState("");
+  const [debouncedActionFilter, setDebouncedActionFilter] = useState("");
+  const [debouncedActorFilter, setDebouncedActorFilter] = useState("");
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedActionFilter(actionFilter);
+      setDebouncedActorFilter(actorFilter);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [actionFilter, actorFilter]);
 
   const loadAll = useCallback(async () => {
     if (!canManageSystem) return;
@@ -65,8 +75,8 @@ export function TeamAndAuditTab({ me }: Props) {
       const [userList, auditList] = await Promise.all([
         api.listUsers(),
         api.listControlPlaneAuditEvents({
-          action: actionFilter || undefined,
-          actor: actorFilter || undefined,
+          action: debouncedActionFilter || undefined,
+          actor: debouncedActorFilter || undefined,
           limit: 150,
         }),
       ]);
@@ -77,7 +87,7 @@ export function TeamAndAuditTab({ me }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [canManageSystem, actionFilter, actorFilter]);
+  }, [canManageSystem, debouncedActionFilter, debouncedActorFilter]);
 
   useEffect(() => {
     void loadAll();

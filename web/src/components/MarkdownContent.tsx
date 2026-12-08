@@ -1,18 +1,51 @@
 import { useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, ExternalLink } from "lucide-react";
+
+function hasControlCharsOrBackslash(value: string): boolean {
+  if (value.includes("\\")) return true;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function isSafeLinkHref(href?: string): boolean {
   if (!href) return false;
-  const trimmed = href.trim().toLowerCase();
-  return (
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("mailto:") ||
-    trimmed.startsWith("#") ||
-    (trimmed.startsWith("/") && !trimmed.startsWith("//"))
-  );
+  const trimmed = href.trim();
+  if (!trimmed || hasControlCharsOrBackslash(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) {
+    return true;
+  }
+  if (lower.startsWith("#")) {
+    return true;
+  }
+  if (lower.startsWith("/") && !lower.startsWith("//")) {
+    // Prevent agent-generated Markdown links from targeting authenticated API endpoints
+    if (lower === "/api" || lower.startsWith("/api/")) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isSafeInlineImageSrc(src?: string): boolean {
+  if (!src) return false;
+  const trimmed = src.trim();
+  if (!trimmed || hasControlCharsOrBackslash(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:image/")) {
+    // Reject inline SVG data URIs
+    return !lower.startsWith("data:image/svg+xml");
+  }
+  if (lower.startsWith("/") && !lower.startsWith("//")) {
+    return lower !== "/api" && !lower.startsWith("/api/");
+  }
+  return false;
 }
 
 export function MarkdownContent({ content }: { content: string }) {
@@ -55,6 +88,34 @@ export function MarkdownContent({ content }: { content: string }) {
             ) : (
               <span className="text-zinc-400">{children}</span>
             ),
+          img: ({ src, alt }) => {
+            if (isSafeInlineImageSrc(src)) {
+              return (
+                <img
+                  src={src}
+                  alt={alt ?? ""}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  className="max-h-80 max-w-full rounded-md border border-zinc-800"
+                />
+              );
+            }
+            if (isSafeLinkHref(src)) {
+              return (
+                <a
+                  href={src}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/70 px-2 py-0.5 text-xs text-amber-300 hover:border-amber-500/50"
+                  title="External image blocked from auto-loading to prevent tracking beacons"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>{alt?.trim() || "External image"}</span>
+                </a>
+              );
+            }
+            return <span className="text-xs text-zinc-500">[{alt?.trim() || "image"}]</span>;
+          },
           blockquote: ({ children }) => (
             <blockquote className="border-l-2 border-amber-500/50 pl-3 text-zinc-400 italic">
               {children}
@@ -99,10 +160,14 @@ export function MarkdownContent({ content }: { content: string }) {
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = () => {
-    void navigator.clipboard.writeText(code);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard API unavailable (non-HTTPS or permission denied)
+    }
   };
 
   return (
@@ -111,7 +176,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         <span className="font-mono">{lang || "code"}</span>
         <button
           type="button"
-          onClick={handleCopy}
+          onClick={() => void handleCopy()}
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}

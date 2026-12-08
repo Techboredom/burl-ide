@@ -17,6 +17,8 @@ use tracing::{debug, warn};
 
 const MAX_OUTPUT_EXCERPT_BYTES: usize = 4096;
 const MAX_DIFF_PATCH_BYTES: usize = 16_384;
+const MAX_RECONCILE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const SIEM_QUEUE_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, Default)]
 pub struct AuditWebhookConfig {
@@ -37,7 +39,7 @@ pub struct AuditService {
     store: JobStore,
     redactor: Arc<SecretRedactor>,
     webhook: AuditWebhookConfig,
-    client: reqwest::Client,
+    siem_tx: Option<tokio::sync::mpsc::Sender<(&'static str, Value)>>,
 }
 
 impl AuditService {
@@ -46,15 +48,50 @@ impl AuditService {
         redactor: Arc<SecretRedactor>,
         webhook: AuditWebhookConfig,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let siem_tx = webhook
+            .url
+            .clone()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(|url| {
+                let secret = webhook.secret.clone();
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<(&'static str, Value)>(SIEM_QUEUE_CAPACITY);
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                tokio::spawn(async move {
+                    while let Some((event, record)) = rx.recv().await {
+                        let body = json!({
+                            "event": event,
+                            "timestamp": Utc::now().to_rfc3339(),
+                            "record": record,
+                        });
+                        let mut req = client.post(&url).json(&body);
+                        if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
+                            req = req.header("X-Burl-Audit-Secret", sec);
+                        }
+                        match req.send().await {
+                            Ok(resp) if resp.status().is_success() => {
+                                debug!(event, "streamed audit record to SIEM webhook");
+                            }
+                            Ok(resp) => {
+                                warn!(event, status = %resp.status(), "SIEM audit webhook returned non-2xx");
+                            }
+                            Err(e) => {
+                                warn!(event, error = %e, "SIEM audit webhook delivery failed");
+                            }
+                        }
+                    }
+                });
+                tx
+            });
         Self {
             store,
             redactor,
             webhook,
-            client,
+            siem_tx,
         }
     }
 
@@ -89,36 +126,15 @@ impl AuditService {
     }
 
     fn stream_siem(&self, event: &'static str, record: Option<Value>) {
-        let Some(url) = self.webhook.url.clone().filter(|u| !u.trim().is_empty()) else {
+        let Some(tx) = &self.siem_tx else {
             return;
         };
         let Some(record) = record else {
             return;
         };
-        let secret = self.webhook.secret.clone();
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let body = json!({
-                "event": event,
-                "timestamp": Utc::now().to_rfc3339(),
-                "record": record,
-            });
-            let mut req = client.post(&url).json(&body);
-            if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
-                req = req.header("X-Burl-Audit-Secret", sec);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    debug!(event, "streamed audit record to SIEM webhook");
-                }
-                Ok(resp) => {
-                    warn!(event, status = %resp.status(), "SIEM audit webhook returned non-2xx");
-                }
-                Err(e) => {
-                    warn!(event, error = %e, "SIEM audit webhook delivery failed");
-                }
-            }
-        });
+        if let Err(err) = tx.try_send((event, record)) {
+            warn!(event, error = %err, "SIEM audit queue full or closed; dropping record");
+        }
     }
 }
 
@@ -405,12 +421,36 @@ pub async fn reconcile_workspace_git_changes(
             FileChangeKind::Modified
         };
 
-        let file_path = ws_dir.join(&f.path);
         let after_sha256 = if change_kind != FileChangeKind::Deleted {
-            tokio::fs::read(&file_path)
-                .await
-                .ok()
-                .map(|b| sha256_hex(&b))
+            if let Ok(rel_norm) = burl_core::normalize_lexical_rel_path(&f.path) {
+                let file_path = ws_dir.join(&rel_norm);
+                match tokio::fs::symlink_metadata(&file_path).await {
+                    Ok(meta)
+                        if meta.is_file()
+                            && !meta.file_type().is_symlink()
+                            && meta.len() <= MAX_RECONCILE_FILE_BYTES =>
+                    {
+                        if let (Ok(canon_ws), Ok(canon_file)) = (
+                            tokio::fs::canonicalize(ws_dir).await,
+                            tokio::fs::canonicalize(&file_path).await,
+                        ) {
+                            if canon_file.starts_with(&canon_ws) {
+                                tokio::fs::read(&canon_file)
+                                    .await
+                                    .ok()
+                                    .map(|b| sha256_hex(&b))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -537,14 +577,13 @@ pub async fn reconcile_remote_git_changes(
 }
 
 async fn git_head_file_sha256(ws_dir: &Path, rel_path: &str) -> Option<String> {
-    let spec = format!("HEAD:{rel_path}");
+    let rel_norm = burl_core::normalize_lexical_rel_path(rel_path).ok()?;
+    let spec = format!("HEAD:{rel_norm}");
     let mut cmd = Command::new("git");
     cmd.args(["show", &spec]).current_dir(ws_dir);
-    for key in burl_core::CONTROL_PLANE_SECRET_ENVS {
-        cmd.env_remove(key);
-    }
+    burl_core::scrub_std_command_env(cmd.as_std_mut());
     let out = cmd.output().await.ok()?;
-    if !out.status.success() {
+    if !out.status.success() || out.stdout.len() as u64 > MAX_RECONCILE_FILE_BYTES {
         return None;
     }
     Some(sha256_hex(&out.stdout))
@@ -730,11 +769,7 @@ pub fn export_job_summary(
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
+    burl_core::csv_escape_safe(field)
 }
 
 #[cfg(test)]

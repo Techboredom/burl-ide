@@ -1,19 +1,106 @@
 use burl_core::EventPayload;
 use regex::Regex;
 use serde_json::Value;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 struct RedactRule {
     regex: Regex,
     replacement: &'static str,
 }
 
-/// Redacts well-known secret formats (API keys, cloud/git/Slack tokens, Bearer headers,
+static REDACT_RULES: OnceLock<Vec<RedactRule>> = OnceLock::new();
+
+fn redact_rules() -> &'static [RedactRule] {
+    REDACT_RULES.get_or_init(|| {
+        vec![
+            RedactRule {
+                regex: Regex::new(
+                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                replacement: "[REDACTED:PRIVATE_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"sk-ant-[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:ANTHROPIC_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}").unwrap(),
+                replacement: "[REDACTED:OPENAI_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(r"burl_pat_[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:BURL_PAT]",
+            },
+            RedactRule {
+                regex: Regex::new(r"burl_fwh_[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:BURL_WEBHOOK_SECRET]",
+            },
+            RedactRule {
+                regex: Regex::new(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}").unwrap(),
+                replacement: "[REDACTED:GITHUB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
+                replacement: "[REDACTED:GITHUB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"glpat-[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:GITLAB_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
+                replacement: "[REDACTED:SLACK_TOKEN]",
+            },
+            RedactRule {
+                regex: Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
+                replacement: "[REDACTED:SLACK_WEBHOOK]",
+            },
+            RedactRule {
+                regex: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+                replacement: "[REDACTED:AWS_KEY]",
+            },
+            RedactRule {
+                regex: Regex::new(
+                    r"(?i)(Authorization:\s*(?:Bearer|Basic|Token|Vapid)\s+)[^\s\x22']+",
+                )
+                .unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+            RedactRule {
+                regex: Regex::new(
+                    r"(?i)((?:PRIVATE-TOKEN|X-Api-Key|X-Burl-Webhook-Secret|X-Gitlab-Token):\s*)[^\s\x22']+",
+                )
+                .unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+            RedactRule {
+                regex: Regex::new(r"(?i)(Cookie:\s*)[^\r\n]+").unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+            RedactRule {
+                regex: Regex::new(
+                    r"(postgres(?:ql)?|https?|ssh|rediss?|mongodb(?:\+srv)?|mysql|amqps?)://([^:/@\s]+):([^@\s]+)@",
+                )
+                .unwrap(),
+                replacement: "${1}://${2}:[REDACTED]@",
+            },
+            RedactRule {
+                regex: Regex::new(
+                    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|WEBHOOK_SECRET|PASSWORD)\s*=\s*)([^\s\x22';]{8,})",
+                )
+                .unwrap(),
+                replacement: "${1}[REDACTED]",
+            },
+        ]
+    })
+}
+
+/// Redacts well-known secret formats (API keys, cloud/git/Slack/Burl tokens, Bearer/Cookie headers,
 /// URL passwords, PEM private keys) as well as exact server runtime secrets before
 /// events are stored in SQLite/Postgres or broadcast over WebSockets.
 pub struct SecretRedactor {
     exact_secrets: RwLock<Vec<String>>,
-    rules: Vec<RedactRule>,
 }
 
 impl SecretRedactor {
@@ -45,66 +132,11 @@ impl SecretRedactor {
         exact_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         exact_secrets.dedup();
 
-        let rules = vec![
-            RedactRule {
-                regex: Regex::new(
-                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .unwrap(),
-                replacement: "[REDACTED:PRIVATE_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"sk-ant-[A-Za-z0-9_-]{16,}").unwrap(),
-                replacement: "[REDACTED:ANTHROPIC_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}").unwrap(),
-                replacement: "[REDACTED:OPENAI_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}").unwrap(),
-                replacement: "[REDACTED:GITHUB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
-                replacement: "[REDACTED:GITHUB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"glpat-[A-Za-z0-9_-]{16,}").unwrap(),
-                replacement: "[REDACTED:GITLAB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
-                replacement: "[REDACTED:SLACK_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
-                replacement: "[REDACTED:SLACK_WEBHOOK]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-                replacement: "[REDACTED:AWS_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"(?i)(Authorization:\s*(?:Bearer|Basic)\s+)[^\s\x22']+").unwrap(),
-                replacement: "${1}[REDACTED]",
-            },
-            RedactRule {
-                regex: Regex::new(r"(postgres(?:ql)?|https?|ssh)://([^:/@\s]+):([^@\s]+)@").unwrap(),
-                replacement: "${1}://${2}:[REDACTED]@",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|WEBHOOK_SECRET|PASSWORD)\s*=\s*)([^\s\x22';]{8,})",
-                )
-                .unwrap(),
-                replacement: "${1}[REDACTED]",
-            },
-        ];
+        // Ensure regex rules are compiled once
+        let _ = redact_rules();
 
         Self {
             exact_secrets: RwLock::new(exact_secrets),
-            rules,
         }
     }
 
@@ -122,6 +154,18 @@ impl SecretRedactor {
         }
     }
 
+    /// Removes an ephemeral secret (such as a completed job's worker bridge token)
+    /// so the exact-secret list does not grow unboundedly across runs.
+    pub fn unregister_secret(&self, secret: &str) {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.exact_secrets.write() {
+            guard.retain(|s| s != trimmed);
+        }
+    }
+
     pub fn redact_str(&self, input: &str) -> String {
         if input.is_empty() {
             return String::new();
@@ -136,7 +180,7 @@ impl SecretRedactor {
             }
         }
 
-        for rule in &self.rules {
+        for rule in redact_rules() {
             if rule.regex.is_match(&out) {
                 out = rule.regex.replace_all(&out, rule.replacement).into_owned();
             }
@@ -271,9 +315,13 @@ mod tests {
             "ANTHROPIC=sk-ant-api03-abcdefghijklmnopqrstuvwx ",
             "OPENAI=sk-proj-1234567890abcdefghijklmno ",
             "GH=ghp_1234567890abcdefghijklmnop ",
+            "PAT=burl_pat_1234567890abcdefghij ",
+            "FWH=burl_fwh_1234567890abcdefghij ",
             "AWS=AKIAIOSFODNN7EXAMPLE ",
             "PG=postgres://burl:superpass@db.internal:5432/burl ",
+            "REDIS=rediss://default:redispw@cache.internal:6379 ",
             "HDR=Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc ",
+            "API=x-api-key: topsecretapikey123 ",
             "EXACT=my-custom-runtime-token-999"
         );
         let redacted = r.redact_str(sample);
@@ -281,18 +329,37 @@ mod tests {
         assert!(redacted.contains("[REDACTED:ANTHROPIC_KEY]"), "{redacted}");
         assert!(redacted.contains("[REDACTED:OPENAI_KEY]"), "{redacted}");
         assert!(redacted.contains("[REDACTED:GITHUB_TOKEN]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED:BURL_PAT]"), "{redacted}");
+        assert!(
+            redacted.contains("[REDACTED:BURL_WEBHOOK_SECRET]"),
+            "{redacted}"
+        );
         assert!(redacted.contains("[REDACTED:AWS_KEY]"), "{redacted}");
         assert!(
             redacted.contains("postgres://burl:[REDACTED]@db.internal:5432/burl"),
             "{redacted}"
         );
         assert!(
+            redacted.contains("rediss://default:[REDACTED]@cache.internal:6379"),
+            "{redacted}"
+        );
+        assert!(
             redacted.contains("Authorization: Bearer [REDACTED]"),
             "{redacted}"
         );
+        assert!(redacted.contains("x-api-key: [REDACTED]"), "{redacted}");
         assert!(redacted.contains("[REDACTED:SECRET]"), "{redacted}");
         assert!(!redacted.contains("superpass"));
+        assert!(!redacted.contains("redispw"));
+        assert!(!redacted.contains("topsecretapikey123"));
         assert!(!redacted.contains("my-custom-runtime-token-999"));
+
+        // Unregistering an ephemeral secret stops redacting it
+        r.unregister_secret("my-custom-runtime-token-999");
+        assert_eq!(
+            r.redact_str("EXACT=my-custom-runtime-token-999"),
+            "EXACT=my-custom-runtime-token-999"
+        );
     }
 
     #[test]

@@ -199,6 +199,12 @@ impl BurlClient {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(ToString::to_string);
+        if token.is_some() && is_insecure_non_loopback_http(&base_url) {
+            eprintln!(
+                "Warning: sending bearer token over unencrypted HTTP to non-loopback host '{}'; use https:// in production.",
+                base_url
+            );
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -352,11 +358,101 @@ pub fn build_ws_url(base_url: &str, path: &str, query: &[(&str, String)]) -> Res
     } else {
         let qs = query
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    burl_core::percent_encode_component(k),
+                    burl_core::percent_encode_component(v)
+                )
+            })
             .collect::<Vec<_>>()
             .join("&");
         Ok(format!("{ws_base}{clean_path}?{qs}"))
     }
+}
+
+fn is_insecure_non_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_only = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(inner) = host_only.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host_only.split(':').next().unwrap_or("")
+    };
+    !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+    )
+}
+
+/// Strips non-SGR ANSI/OSC/C1 terminal control sequences from untrusted remote text
+/// while preserving safe SGR color codes (`ESC [ ... m`) and standard whitespace.
+fn sanitize_terminal_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI sequence: allow only SGR (final byte 'm' and params in 0-9;:)
+                    let start = i;
+                    i += 2;
+                    let params_start = i;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        let final_b = bytes[i];
+                        let params = &bytes[params_start..i];
+                        i += 1;
+                        if final_b == b'm'
+                            && params.iter().all(|c| c.is_ascii_digit() || *c == b';' || *c == b':')
+                        {
+                            out.push_str(&input[start..i]);
+                        }
+                    }
+                }
+                b']' | b'P' | b'^' | b'_' => {
+                    // OSC / DCS / PM / APC: skip until BEL (0x07) or ST (ESC \)
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 2;
+                }
+            }
+            continue;
+        }
+        // Decode valid UTF-8 char at i
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == '\n' || ch == '\r' || ch == '\t' || (!ch.is_control()) {
+            out.push(ch);
+        }
+        i += ch_len;
+    }
+    out
 }
 
 pub fn resolve_job_id_from_list(input: &str, jobs: &[Job]) -> Result<Uuid> {
@@ -639,8 +735,9 @@ impl LogPrinter {
                 self.in_delta_stream = true;
                 self.last_delta_text.clear();
             }
-            self.last_delta_text.push_str(delta);
-            print!("{delta}");
+            let safe_delta = sanitize_terminal_text(delta);
+            self.last_delta_text.push_str(&safe_delta);
+            print!("{safe_delta}");
             let _ = io::stdout().flush();
             return;
         }
@@ -655,7 +752,7 @@ impl LogPrinter {
                 {
                     if let Some(remainder) = norm_final.strip_prefix(norm_delta) {
                         if !remainder.is_empty() {
-                            print!("{remainder}");
+                            print!("{}", sanitize_terminal_text(remainder));
                         }
                     }
                     self.flush_delta_newline();
@@ -673,6 +770,7 @@ impl LogPrinter {
         }
 
         if let Some(line) = format_event_line(ev, self.raw_only) {
+            let safe_line = sanitize_terminal_text(&line);
             if matches!(
                 ev.payload,
                 EventPayload::RawOutput {
@@ -680,9 +778,9 @@ impl LogPrinter {
                     ..
                 }
             ) {
-                eprintln!("{line}");
+                eprintln!("{safe_line}");
             } else {
-                println!("{line}");
+                println!("{safe_line}");
             }
         }
     }

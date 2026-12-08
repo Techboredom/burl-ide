@@ -150,6 +150,9 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command Palette"
         className="flex w-full max-w-xl flex-col overflow-hidden rounded-xl border border-zinc-700/90 bg-zinc-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >

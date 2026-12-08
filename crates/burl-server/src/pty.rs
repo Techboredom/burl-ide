@@ -40,6 +40,13 @@ impl PtySession {
         for secret_key in CONTROL_PLANE_SECRET_ENVS {
             cmd.env_remove(secret_key);
         }
+        for (k, _) in std::env::vars_os() {
+            if let Some(ks) = k.to_str() {
+                if burl_core::is_control_plane_secret_env(ks) {
+                    cmd.env_remove(&k);
+                }
+            }
+        }
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -200,7 +207,7 @@ impl PtyManager {
     pub async fn close(&self, job_id: Uuid) {
         let removed = self.sessions.write().await.remove(&job_id);
         if let Some(session) = removed {
-            session.kill();
+            let _ = tokio::task::spawn_blocking(move || session.kill()).await;
         }
     }
 
@@ -209,8 +216,13 @@ impl PtyManager {
             let mut map = self.sessions.write().await;
             map.drain().map(|(_, s)| s).collect()
         };
-        for session in drained {
-            session.kill();
+        if !drained.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for session in drained {
+                    session.kill();
+                }
+            })
+            .await;
         }
     }
 }

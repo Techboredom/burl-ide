@@ -3,9 +3,13 @@ use crate::settings::SettingsService;
 use crate::workspace::GitCreatePrResponse;
 use axum::http::HeaderMap;
 use burl_core::{
-    constant_time_eq, ActorContext, AgentKind, AuthMethod, BurlError, CreateJobRequest,
-    EventPayload, Job, JobStatus, JobVisibility, Result, Role,
+    constant_time_eq, is_cloud_metadata_ip, percent_encode_component, sha256_hex, ActorContext,
+    AgentKind, AuthMethod, BurlError, CreateJobRequest, EventPayload, Job, JobStatus,
+    JobVisibility, Result, Role,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Instant;
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
 use ring::hmac;
@@ -18,6 +22,48 @@ use uuid::Uuid;
 
 const NS_FORGE_INTEGRATIONS: &str = "forge_integrations";
 const BOT_COMMENT_MARKER: &str = "<!-- burl-bot -->";
+const WEBHOOK_REPLAY_WINDOW: Duration = Duration::from_secs(15 * 60);
+const MAX_DELIVERY_CACHE: usize = 4096;
+
+async fn validate_forge_api_origin(origin: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(origin).map_err(|e| {
+        BurlError::InvalidRequest(format!("invalid forge API origin '{origin}': {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BurlError::InvalidRequest(
+            "forge API origin must use http:// or https://".to_string(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        BurlError::InvalidRequest("forge API origin missing host".to_string())
+    })?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        if is_cloud_metadata_ip(ip) {
+            return Err(BurlError::Forbidden(format!(
+                "refusing to contact cloud metadata IP '{ip}'"
+            )));
+        }
+    } else if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            if is_cloud_metadata_ip(addr.ip()) {
+                return Err(BurlError::Forbidden(format!(
+                    "forge API host '{host}' resolved to cloud metadata IP {}",
+                    addr.ip()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_owner_path(owner: &str) -> String {
+    owner
+        .split('/')
+        .map(percent_encode_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -213,6 +259,9 @@ pub async fn create_pull_request(
     draft: bool,
 ) -> Result<GitCreatePrResponse> {
     let origin = remote.api_origin.trim_end_matches('/');
+    validate_forge_api_origin(origin).await?;
+    let enc_owner = encode_owner_path(&remote.owner);
+    let enc_repo = percent_encode_component(&remote.repo);
     let (resp, provider_label) = match remote.kind {
         ForgeKind::Forgejo => {
             let final_title = if draft
@@ -225,8 +274,7 @@ pub async fn create_pull_request(
                 title.to_string()
             };
             let url = format!(
-                "{origin}/api/v1/repos/{}/{}/pulls",
-                remote.owner, remote.repo
+                "{origin}/api/v1/repos/{enc_owner}/{enc_repo}/pulls"
             );
             let res = http
                 .post(&url)
@@ -246,7 +294,7 @@ pub async fn create_pull_request(
         }
         ForgeKind::GitHub => {
             let api_base = github_api_base(remote);
-            let url = format!("{api_base}/repos/{}/{}/pulls", remote.owner, remote.repo);
+            let url = format!("{api_base}/repos/{enc_owner}/{enc_repo}/pulls");
             let res = http
                 .post(&url)
                 .header("Authorization", format!("Bearer {token}"))
@@ -348,6 +396,9 @@ pub async fn post_issue_comment(
     body: &str,
 ) -> Result<()> {
     let origin = remote.api_origin.trim_end_matches('/');
+    validate_forge_api_origin(origin).await?;
+    let enc_owner = encode_owner_path(&remote.owner);
+    let enc_repo = percent_encode_component(&remote.repo);
     let marked_body = if body.contains(BOT_COMMENT_MARKER) {
         body.to_string()
     } else {
@@ -357,8 +408,7 @@ pub async fn post_issue_comment(
     let resp = match remote.kind {
         ForgeKind::Forgejo => {
             let url = format!(
-                "{origin}/api/v1/repos/{}/{}/issues/{number}/comments",
-                remote.owner, remote.repo
+                "{origin}/api/v1/repos/{enc_owner}/{enc_repo}/issues/{number}/comments"
             );
             http.post(&url)
                 .header("Authorization", format!("token {token}"))
@@ -371,8 +421,7 @@ pub async fn post_issue_comment(
         ForgeKind::GitHub => {
             let api_base = github_api_base(remote);
             let url = format!(
-                "{api_base}/repos/{}/{}/issues/{number}/comments",
-                remote.owner, remote.repo
+                "{api_base}/repos/{enc_owner}/{enc_repo}/issues/{number}/comments"
             );
             http.post(&url)
                 .header("Authorization", format!("Bearer {token}"))
@@ -441,6 +490,10 @@ struct ForgeIntegrationStored {
     base_branch: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default)]
+    allowed_authors: Vec<String>,
+    #[serde(default = "default_true")]
+    require_approval: bool,
     secret_enc: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -477,6 +530,10 @@ pub struct ForgeIntegrationPublic {
     pub model: Option<String>,
     pub base_branch: Option<String>,
     pub enabled: bool,
+    #[serde(default)]
+    pub allowed_authors: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
     pub has_secret: bool,
     pub webhook_path: String,
     pub created_at: DateTime<Utc>,
@@ -499,6 +556,8 @@ impl ForgeIntegrationStored {
             model: self.model.clone(),
             base_branch: self.base_branch.clone(),
             enabled: self.enabled,
+            allowed_authors: self.allowed_authors.clone(),
+            require_approval: self.require_approval,
             has_secret: !self.secret_enc.is_empty(),
             webhook_path: format!("/api/v1/webhooks/forge/{}", self.id),
             created_at: self.created_at,
@@ -531,6 +590,10 @@ pub struct UpsertForgeIntegrationRequest {
     pub base_branch: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub allowed_authors: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -572,6 +635,7 @@ pub struct ForgeService {
     settings: Arc<SettingsService>,
     jobs: Arc<JobManager>,
     http: reqwest::Client,
+    delivery_cache: Mutex<HashMap<String, Instant>>,
 }
 
 impl ForgeService {
@@ -582,6 +646,7 @@ impl ForgeService {
     ) -> Result<Arc<Self>> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| BurlError::Store(format!("forge http client init failed: {e}")))?;
         Ok(Arc::new(Self {
@@ -589,7 +654,40 @@ impl ForgeService {
             settings,
             jobs,
             http,
+            delivery_cache: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn check_and_record_delivery(&self, integration_id: &str, headers: &HeaderMap, body: &[u8]) -> Result<()> {
+        let delivery_id = headers
+            .get("x-github-delivery")
+            .or_else(|| headers.get("x-forgejo-delivery"))
+            .or_else(|| headers.get("x-gitea-delivery"))
+            .or_else(|| headers.get("x-gitlab-event-uuid"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sha256_hex(body));
+        let key = format!("{integration_id}:{delivery_id}");
+        let now = Instant::now();
+        let mut cache = self.delivery_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, ts| now.saturating_duration_since(*ts) < WEBHOOK_REPLAY_WINDOW);
+        if cache.contains_key(&key) {
+            return Err(BurlError::InvalidRequest(
+                "duplicate webhook delivery rejected (replay protection)".to_string(),
+            ));
+        }
+        if cache.len() >= MAX_DELIVERY_CACHE {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, now);
+        Ok(())
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -677,6 +775,13 @@ impl ForgeService {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
             enabled: req.enabled,
+            allowed_authors: req
+                .allowed_authors
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect(),
+            require_approval: req.require_approval,
             secret_enc,
             created_at: existing.map(|e| e.created_at).unwrap_or(now),
             updated_at: now,
@@ -749,11 +854,32 @@ impl ForgeService {
 
         let secret = self.settings.decrypt_secret(&integration.secret_enc)?;
         verify_forge_signature(integration.forge_kind, headers, body, &secret)?;
+        self.check_and_record_delivery(&integration.id, headers, body)?;
 
         let event_header = extract_event_header(headers);
         let payload: serde_json::Value = serde_json::from_slice(body).map_err(|e| {
             BurlError::InvalidRequest(format!("webhook body is not valid JSON: {e}"))
         })?;
+
+        // Verify the webhook payload repository matches the configured integration repository (if remote URL)
+        if let Some(configured_remote) =
+            parse_git_remote(&integration.repo_path, Some(integration.forge_kind))
+        {
+            if let Some(payload_remote) = extract_remote_from_payload(&integration, &payload) {
+                if !payload_remote
+                    .full_path
+                    .eq_ignore_ascii_case(&configured_remote.full_path)
+                    || !payload_remote
+                        .host
+                        .eq_ignore_ascii_case(&configured_remote.host)
+                {
+                    return Err(BurlError::Forbidden(
+                        "webhook payload repository does not match configured forge integration"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
 
         let Some(trigger) = parse_forge_webhook_event(&integration, event_header, &payload) else {
             return Ok(ForgeWebhookOutcome {
@@ -767,14 +893,33 @@ impl ForgeService {
             });
         };
 
+        if !integration.allowed_authors.is_empty()
+            && trigger.kind != "ci_failure"
+            && !integration
+                .allowed_authors
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&trigger.triggered_by))
+        {
+            return Ok(ForgeWebhookOutcome {
+                accepted: false,
+                action: "ignored".to_string(),
+                reason: Some(format!(
+                    "author '{}' is not in allowed_authors for this integration",
+                    trigger.triggered_by
+                )),
+                job_id: None,
+            });
+        }
+
         let actor = ActorContext {
             user_id: None,
             username: format!("forge-bot:{}", trigger.triggered_by),
             display_name: format!("{} ({})", integration.name, trigger.triggered_by),
             email: None,
             avatar_url: None,
-            role: Role::Operator,
+            role: Role::Developer,
             auth_method: AuthMethod::Loopback,
+            scopes: None,
         };
 
         let req = CreateJobRequest {
@@ -786,7 +931,7 @@ impl ForgeService {
             base_branch: trigger.branch.clone().or(integration.base_branch.clone()),
             command_override: None,
             model: integration.model.clone(),
-            require_approval: false,
+            require_approval: integration.require_approval,
             max_turns: None,
             max_cost_usd: None,
             visibility: JobVisibility::Shared,
@@ -866,7 +1011,7 @@ impl ForgeService {
         loop {
             if let Ok(Some(current)) = self.jobs.store().get_job(job.id).await {
                 if current.status.is_terminal() {
-                    let final_msg = format_completion_comment(&current, &last_assistant_msg);
+                    let final_msg = self.settings.redact_str(&format_completion_comment(&current, &last_assistant_msg));
                     if let Err(e) = post_issue_comment(
                         &self.http,
                         &target.remote,
@@ -891,8 +1036,9 @@ impl ForgeService {
                     }
                     EventPayload::StatusChanged { to, .. } if to.is_terminal() => {
                         if let Ok(Some(current)) = self.jobs.store().get_job(job.id).await {
-                            let final_msg =
-                                format_completion_comment(&current, &last_assistant_msg);
+                            let final_msg = self
+                                .settings
+                                .redact_str(&format_completion_comment(&current, &last_assistant_msg));
                             let _ = post_issue_comment(
                                 &self.http,
                                 &target.remote,
@@ -972,30 +1118,41 @@ pub fn verify_forge_signature(
     body: &[u8],
     secret: &str,
 ) -> Result<()> {
-    // GitLab sends the shared token directly in `X-Gitlab-Token`
-    if let Some(gl_token) = headers.get("x-gitlab-token").and_then(|v| v.to_str().ok()) {
-        if constant_time_eq(gl_token.as_bytes(), secret.as_bytes()) {
-            return Ok(());
+    match kind {
+        ForgeKind::GitLab => {
+            let gl_token = headers
+                .get("x-gitlab-token")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    BurlError::Unauthorized("missing X-Gitlab-Token webhook secret".to_string())
+                })?;
+            if constant_time_eq(gl_token.as_bytes(), secret.as_bytes()) {
+                return Ok(());
+            }
+            return Err(BurlError::Unauthorized(
+                "invalid X-Gitlab-Token webhook secret".to_string(),
+            ));
         }
-        return Err(BurlError::Unauthorized(
-            "invalid X-Gitlab-Token webhook secret".to_string(),
-        ));
+        ForgeKind::GitHub => {}
+        ForgeKind::Forgejo => {}
     }
 
-    // Forgejo/Gitea send raw hex HMAC-SHA256 in X-Forgejo-Signature / X-Gitea-Signature,
-    // while GitHub (and newer Forgejo) send `sha256=<hex>` in X-Hub-Signature-256.
-    let raw_sig = headers
-        .get("x-hub-signature-256")
-        .or_else(|| headers.get("x-forgejo-signature"))
-        .or_else(|| headers.get("x-gitea-signature"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .ok_or_else(|| {
-            BurlError::Unauthorized(format!(
-                "missing {} webhook signature header",
-                kind.display_name()
-            ))
-        })?;
+    let raw_sig = match kind {
+        ForgeKind::GitHub => headers.get("x-hub-signature-256"),
+        ForgeKind::Forgejo => headers
+            .get("x-hub-signature-256")
+            .or_else(|| headers.get("x-forgejo-signature"))
+            .or_else(|| headers.get("x-gitea-signature")),
+        ForgeKind::GitLab => unreachable!(),
+    }
+    .and_then(|v| v.to_str().ok())
+    .map(str::trim)
+    .ok_or_else(|| {
+        BurlError::Unauthorized(format!(
+            "missing {} webhook signature header",
+            kind.display_name()
+        ))
+    })?;
 
     let supplied_hex = raw_sig
         .strip_prefix("sha256=")
@@ -1280,7 +1437,7 @@ fn parse_forge_webhook_event(
             let prompt = format!(
                 "CI workflow '{wf_name}' failed on branch `{}` (commit `{}`).\nWorkflow run URL: {run_url}\n\nInvestigate the failure by reproducing tests/lint/build locally, fix the root cause, and verify all checks pass.",
                 branch.as_deref().unwrap_or("default"),
-                &sha[..sha.len().min(12)]
+                sha.chars().take(12).collect::<String>()
             );
             return Some(ParsedForgeTrigger {
                 kind: "ci_failure".to_string(),
@@ -1317,7 +1474,7 @@ fn parse_forge_webhook_event(
             let prompt = format!(
                 "GitLab CI pipeline #{pipe_id} failed on branch `{}` (commit `{}`).\n\nReproduce the failing tests/lint/build locally, fix the root cause, and verify checks pass.",
                 branch.as_deref().unwrap_or("default"),
-                &sha[..sha.len().min(12)]
+                sha.chars().take(12).collect::<String>()
             );
             return Some(ParsedForgeTrigger {
                 kind: "ci_failure".to_string(),
@@ -1410,6 +1567,8 @@ mod tests {
             model: None,
             base_branch: None,
             enabled: true,
+            allowed_authors: Vec::new(),
+            require_approval: true,
             secret_enc: "enc".to_string(),
             created_at: now,
             updated_at: now,

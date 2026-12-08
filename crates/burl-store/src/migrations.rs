@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -56,6 +56,9 @@ async fn sqlite_table_columns(
     conn: &mut sqlx::SqliteConnection,
     table: &str,
 ) -> Result<HashSet<String>> {
+    if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(BurlError::Store(format!("invalid SQLite table identifier: {table}")));
+    }
     let query = format!("PRAGMA table_info({table})");
     let rows = sqlx::query(&query)
         .fetch_all(&mut *conn)
@@ -80,7 +83,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&1) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 1 failed: {e}")))?;
 
@@ -141,7 +144,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&2) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 2 failed: {e}")))?;
 
@@ -184,7 +187,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&3) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 3 failed: {e}")))?;
 
@@ -227,7 +230,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&4) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 4 failed: {e}")))?;
 
@@ -255,7 +258,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&5) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 5 failed: {e}")))?;
 
@@ -348,7 +351,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&6) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 6 failed: {e}")))?;
 
@@ -492,7 +495,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&7) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 7 failed: {e}")))?;
 
@@ -599,7 +602,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&8) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 8 failed: {e}")))?;
 
@@ -622,7 +625,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&9) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 9 failed: {e}")))?;
 
@@ -659,7 +662,7 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
 
     if !applied.contains(&10) {
         let mut tx = pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| BurlError::Store(format!("begin sqlite migration 10 failed: {e}")))?;
 
@@ -702,6 +705,40 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
             .await
             .map_err(|e| BurlError::Store(format!("commit sqlite migration 10 failed: {e}")))?;
         info!(version = 10, name = "0010_job_comparisons", "applied SQLite schema migration");
+    }
+
+    if !applied.contains(&11) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 11 failed: {e}")))?;
+
+        let step_cols = sqlite_table_columns(&mut tx, "pipeline_steps").await?;
+        if !step_cols.contains("step_order") {
+            sqlx::query("ALTER TABLE pipeline_steps ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 11 (pipeline_steps.step_order) failed: {e}"))
+                })?;
+        }
+
+        for ddl in [
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_command_runs_job_chain_seq ON job_command_runs(job_id, chain_seq);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_file_changes_job_chain_seq ON job_file_changes(job_id, chain_seq);",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username));",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_steps_job_id ON pipeline_steps(job_id);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 11 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 11, "0011_security_integrity_indexes").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 11 failed: {e}")))?;
+        info!(version = 11, name = "0011_security_integrity_indexes", "applied SQLite schema migration");
     }
 
     list_sqlite_migrations(pool).await
@@ -1223,6 +1260,22 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 10, "0010_job_comparisons").await?;
         info!(version = 10, name = "0010_job_comparisons", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&11) {
+        for ddl in [
+            "ALTER TABLE pipeline_steps ADD COLUMN IF NOT EXISTS step_order INTEGER NOT NULL DEFAULT 0",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_command_runs_job_chain_seq ON job_command_runs(job_id, chain_seq)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_file_changes_job_chain_seq ON job_file_changes(job_id, chain_seq)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username))",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_steps_job_id ON pipeline_steps(job_id)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 11 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 11, "0011_security_integrity_indexes").await?;
+        info!(version = 11, name = "0011_security_integrity_indexes", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

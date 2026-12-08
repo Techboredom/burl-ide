@@ -1,9 +1,10 @@
 use crate::redact::SecretRedactor;
 use crate::webpush::{PushEventKind, WebPushNotificationPayload, WebPushService};
-use burl_core::{Job, JobStatus};
+use burl_core::{is_blocked_ssrf_hostname, is_blocked_ssrf_ip, Job, JobStatus};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -26,7 +27,6 @@ impl NotificationConfig {
 pub struct Notifier {
     config: NotificationConfig,
     redactor: Arc<SecretRedactor>,
-    client: reqwest::Client,
     webpush: Option<Arc<WebPushService>>,
 }
 
@@ -41,16 +41,61 @@ struct WebhookEnvelope<'a> {
     url: Option<String>,
 }
 
+fn allow_local_webhooks() -> bool {
+    std::env::var("BURL_ALLOW_LOCAL_FETCH")
+        .or_else(|_| std::env::var("BURL_ALLOW_LOCAL_WEBHOOKS"))
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn build_pinned_webhook_client(url_str: &str) -> Result<reqwest::Client, String> {
+    let parsed = reqwest::Url::parse(url_str).map_err(|e| format!("invalid webhook URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("webhook URL must use http:// or https://".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "webhook URL missing host".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+
+    if !allow_local_webhooks() {
+        if is_blocked_ssrf_hostname(host) {
+            return Err(format!(
+                "webhook target host '{host}' is blocked (private/internal)"
+            ));
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for webhook host '{host}': {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("webhook host '{host}' resolved to no addresses"));
+        }
+        for addr in &addrs {
+            if is_blocked_ssrf_ip(addr.ip()) {
+                return Err(format!(
+                    "webhook host '{host}' resolved to blocked private/internal IP {}",
+                    addr.ip()
+                ));
+            }
+        }
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to build webhook HTTP client: {e}"))
+}
+
 impl Notifier {
     pub fn new(config: NotificationConfig, redactor: Arc<SecretRedactor>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config,
             redactor,
-            client,
             webpush: None,
         }
     }
@@ -214,7 +259,8 @@ impl Notifier {
 
         let mut delivered = Vec::new();
         if let Some(url) = &self.config.webhook_url {
-            let mut req = self.client.post(url).json(&json!({
+            let client = build_pinned_webhook_client(url).await?;
+            let mut req = client.post(url).json(&json!({
                 "event": "burl.test",
                 "timestamp": Utc::now().to_rfc3339(),
                 "message": "Burl webhook connectivity check succeeded",
@@ -233,8 +279,8 @@ impl Notifier {
         }
 
         if let Some(slack_url) = &self.config.slack_webhook_url {
-            let resp = self
-                .client
+            let client = build_pinned_webhook_client(slack_url).await?;
+            let resp = client
                 .post(slack_url)
                 .json(&json!({
                     "text": ":bell: *Burl* notification test succeeded."
@@ -259,42 +305,56 @@ impl Notifier {
         slack_text: String,
     ) {
         if let Some(url) = &self.config.webhook_url {
-            let payload = WebhookEnvelope {
-                event,
-                timestamp: Utc::now().to_rfc3339(),
-                job,
-                detail: detail.clone(),
-                url: self.job_link(job),
-            };
-            let mut req = self.client.post(url).json(&payload);
-            if let Some(secret) = &self.config.webhook_secret {
-                req = req.header("X-Burl-Webhook-Secret", secret);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    info!(event, job_id = %job.id, "delivered webhook notification");
-                }
-                Ok(resp) => {
-                    warn!(event, job_id = %job.id, status = %resp.status(), "webhook returned non-2xx");
+            match build_pinned_webhook_client(url).await {
+                Ok(client) => {
+                    let payload = WebhookEnvelope {
+                        event,
+                        timestamp: Utc::now().to_rfc3339(),
+                        job,
+                        detail: detail.clone(),
+                        url: self.job_link(job),
+                    };
+                    let mut req = client.post(url).json(&payload);
+                    if let Some(secret) = &self.config.webhook_secret {
+                        req = req.header("X-Burl-Webhook-Secret", secret);
+                    }
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            info!(event, job_id = %job.id, "delivered webhook notification");
+                        }
+                        Ok(resp) => {
+                            warn!(event, job_id = %job.id, status = %resp.status(), "webhook returned non-2xx");
+                        }
+                        Err(e) => {
+                            warn!(event, job_id = %job.id, error = %e, "webhook delivery failed");
+                        }
+                    }
                 }
                 Err(e) => {
-                    warn!(event, job_id = %job.id, error = %e, "webhook delivery failed");
+                    warn!(event, job_id = %job.id, error = %e, "blocked unsafe webhook URL");
                 }
             }
         }
 
         if let Some(slack_url) = &self.config.slack_webhook_url {
-            let safe_slack = self.redactor.redact_str(&slack_text);
-            let body = json!({ "text": safe_slack });
-            match self.client.post(slack_url).json(&body).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    info!(event, job_id = %job.id, "delivered Slack notification");
-                }
-                Ok(resp) => {
-                    warn!(event, job_id = %job.id, status = %resp.status(), "Slack webhook returned non-2xx");
+            match build_pinned_webhook_client(slack_url).await {
+                Ok(client) => {
+                    let safe_slack = self.redactor.redact_str(&slack_text);
+                    let body = json!({ "text": safe_slack });
+                    match client.post(slack_url).json(&body).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            info!(event, job_id = %job.id, "delivered Slack notification");
+                        }
+                        Ok(resp) => {
+                            warn!(event, job_id = %job.id, status = %resp.status(), "Slack webhook returned non-2xx");
+                        }
+                        Err(e) => {
+                            warn!(event, job_id = %job.id, error = %e, "Slack webhook delivery failed");
+                        }
+                    }
                 }
                 Err(e) => {
-                    warn!(event, job_id = %job.id, error = %e, "Slack webhook delivery failed");
+                    warn!(event, job_id = %job.id, error = %e, "blocked unsafe Slack webhook URL");
                 }
             }
         }

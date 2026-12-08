@@ -38,6 +38,7 @@ import type {
   MeResponse,
   ModelProviderPublic,
   PolicyRule,
+  PreviewTicketResponse,
   PromoteWinnerRequest,
   ProviderTestResult,
   PushSubscriptionPublic,
@@ -79,18 +80,16 @@ import type {
   WorkspaceSearchResponse,
 } from "./types";
 
-const TOKEN_STORAGE_KEY = "burl_auth_token";
-
-export function getStoredToken(): string {
-  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
+// Security: browser sessions rely strictly on the HttpOnly `burl_session` cookie.
+// Purge any legacy token left in localStorage from pre-1.1 builds.
+try {
+  localStorage.removeItem("burl_auth_token");
+} catch {
+  // ignore storage access errors
 }
 
-export function setStoredToken(token: string): void {
-  if (token.trim()) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
-  } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-  }
+function enc(segment: string): string {
+  return encodeURIComponent(segment);
 }
 
 async function authedFetch(
@@ -98,13 +97,9 @@ async function authedFetch(
   init: RequestInit | undefined,
   errorPrefix: string
 ): Promise<Response> {
-  const token = getStoredToken();
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
-  }
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
   }
 
   const res = await fetch(path, { ...init, headers, credentials: "include" });
@@ -175,9 +170,22 @@ export class UnauthorizedError extends Error {
 }
 
 export function buildPreviewUrl(jobId: string, port: number, rawPath = "/"): string {
+  const basePath = `/api/v1/jobs/${enc(jobId)}/preview/${Math.trunc(port)}/`;
   const trimmed = rawPath.trim();
-  const normalized = !trimmed || trimmed === "/" ? "/" : trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return `/api/v1/jobs/${jobId}/preview/${port}${normalized}`;
+  if (!trimmed || trimmed === "/") {
+    return basePath;
+  }
+  const rel = trimmed.replace(/^\/+/, "");
+  try {
+    const base = new URL(basePath, "https://burl.invalid");
+    const resolved = new URL(rel, base);
+    if (resolved.origin !== base.origin || !resolved.pathname.startsWith(basePath)) {
+      return basePath;
+    }
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+  } catch {
+    return basePath;
+  }
 }
 
 export function buildWsUrl(path: string, params?: Record<string, string | number>): string {
@@ -187,10 +195,6 @@ export function buildWsUrl(path: string, params?: Record<string, string | number
     for (const [k, v] of Object.entries(params)) {
       url.searchParams.set(k, String(v));
     }
-  }
-  const token = getStoredToken();
-  if (token) {
-    url.searchParams.set("token", token);
   }
   return url.toString();
 }
@@ -214,19 +218,19 @@ export const api = {
     return res.job;
   },
   cancelJob: async (id: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/cancel`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/cancel`, {
       method: "POST",
     });
     return res.job;
   },
   retryJob: async (id: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/retry`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/retry`, {
       method: "POST",
     });
     return res.job;
   },
   resumeJob: async (id: string, prompt?: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/resume`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/resume`, {
       method: "POST",
       body: JSON.stringify({ prompt: prompt?.trim() || null }),
     });
@@ -234,12 +238,12 @@ export const api = {
   },
   listJobCheckpoints: async (id: string): Promise<TurnCheckpointInfo[]> => {
     const res = await apiFetch<{ checkpoints: TurnCheckpointInfo[] }>(
-      `/api/v1/jobs/${id}/checkpoints`
+      `/api/v1/jobs/${enc(id)}/checkpoints`
     );
     return res.checkpoints;
   },
   rewindJob: async (id: string, req: RewindJobRequest): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/rewind`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/rewind`, {
       method: "POST",
       body: JSON.stringify({
         turn: req.turn,
@@ -250,19 +254,19 @@ export const api = {
     return res.job;
   },
   pauseJob: async (id: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/pause`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/pause`, {
       method: "POST",
     });
     return res.job;
   },
   unpauseJob: async (id: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/unpause`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/unpause`, {
       method: "POST",
     });
     return res.job;
   },
   steerJob: async (id: string, message: string): Promise<Job> => {
-    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${id}/steer`, {
+    const res = await apiFetch<{ job: Job }>(`/api/v1/jobs/${enc(id)}/steer`, {
       method: "POST",
       body: JSON.stringify({ message }),
     });
@@ -275,7 +279,7 @@ export const api = {
     note?: string
   ): Promise<Job> => {
     const res = await apiFetch<{ job: Job }>(
-      `/api/v1/jobs/${id}/approvals/${encodeURIComponent(requestId)}`,
+      `/api/v1/jobs/${enc(id)}/approvals/${enc(requestId)}`,
       {
         method: "POST",
         body: JSON.stringify({ approved, note: note?.trim() || null }),
@@ -284,103 +288,107 @@ export const api = {
     return res.job;
   },
   deleteJob: (id: string) =>
-    apiFetch<void>(`/api/v1/jobs/${id}`, {
+    apiFetch<void>(`/api/v1/jobs/${enc(id)}`, {
       method: "DELETE",
     }),
-  listJobPorts: (id: string) => apiFetch<JobPortsResponse>(`/api/v1/jobs/${id}/ports`),
+  listJobPorts: (id: string) => apiFetch<JobPortsResponse>(`/api/v1/jobs/${enc(id)}/ports`),
+  createPreviewTicket: (id: string, port: number): Promise<PreviewTicketResponse> =>
+    apiFetch<PreviewTicketResponse>(`/api/v1/jobs/${enc(id)}/preview/${Math.trunc(port)}/ticket`, {
+      method: "POST",
+    }),
 
   // --- Workspace Files & Search ---
   listFiles: async (id: string, path = "."): Promise<FileEntry[]> => {
     const q = new URLSearchParams({ path });
-    const res = await apiFetch<{ entries: FileEntry[] }>(`/api/v1/jobs/${id}/files?${q}`);
+    const res = await apiFetch<{ entries: FileEntry[] }>(`/api/v1/jobs/${enc(id)}/files?${q}`);
     return res.entries;
   },
   fileIndex: async (id: string): Promise<string[]> => {
-    const res = await apiFetch<{ files: string[] }>(`/api/v1/jobs/${id}/files/index`);
+    const res = await apiFetch<{ files: string[] }>(`/api/v1/jobs/${enc(id)}/files/index`);
     return res.files;
   },
   searchFiles: (id: string, query: string, limit = 200): Promise<WorkspaceSearchResponse> => {
     const q = new URLSearchParams({ q: query, limit: String(limit) });
-    return apiFetch<WorkspaceSearchResponse>(`/api/v1/jobs/${id}/files/search?${q}`);
+    return apiFetch<WorkspaceSearchResponse>(`/api/v1/jobs/${enc(id)}/files/search?${q}`);
   },
   readFile: (id: string, path: string): Promise<FileContentResponse> => {
     const q = new URLSearchParams({ path });
-    return apiFetch<FileContentResponse>(`/api/v1/jobs/${id}/file?${q}`);
+    return apiFetch<FileContentResponse>(`/api/v1/jobs/${enc(id)}/file?${q}`);
   },
   writeFile: (id: string, path: string, content: string): Promise<{ ok: boolean }> =>
-    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${id}/file`, {
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/file`, {
       method: "PUT",
       body: JSON.stringify({ path, content }),
     }),
   createDirectory: (id: string, path: string): Promise<{ ok: boolean; path: string }> =>
-    apiFetch<{ ok: boolean; path: string }>(`/api/v1/jobs/${id}/files/mkdir`, {
+    apiFetch<{ ok: boolean; path: string }>(`/api/v1/jobs/${enc(id)}/files/mkdir`, {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
   renamePath: (id: string, from: string, to: string): Promise<{ ok: boolean }> =>
-    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${id}/files/rename`, {
+    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/files/rename`, {
       method: "POST",
       body: JSON.stringify({ from, to }),
     }),
   deletePath: (id: string, path: string): Promise<{ ok: boolean }> => {
     const q = new URLSearchParams({ path });
-    return apiFetch<{ ok: boolean }>(`/api/v1/jobs/${id}/file?${q}`, {
+    return apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/file?${q}`, {
       method: "DELETE",
     });
   },
 
   // --- Git Operations ---
   gitStatus: (id: string): Promise<GitStatusResponse> =>
-    apiFetch<GitStatusResponse>(`/api/v1/jobs/${id}/git/status`),
+    apiFetch<GitStatusResponse>(`/api/v1/jobs/${enc(id)}/git/status`),
   gitDiff: (id: string, path?: string): Promise<GitDiffResponse> => {
     const q = path ? `?${new URLSearchParams({ path })}` : "";
-    return apiFetch<GitDiffResponse>(`/api/v1/jobs/${id}/git/diff${q}`);
+    return apiFetch<GitDiffResponse>(`/api/v1/jobs/${enc(id)}/git/diff${q}`);
   },
   gitStage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/stage`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/stage`, {
       method: "POST",
       body: JSON.stringify({ path: path ?? null, all }),
     }),
   gitUnstage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/unstage`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/unstage`, {
       method: "POST",
       body: JSON.stringify({ path: path ?? null, all }),
     }),
   gitDiscard: (id: string, path: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/discard`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/discard`, {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
   gitBranches: (id: string): Promise<GitBranchesResponse> =>
-    apiFetch<GitBranchesResponse>(`/api/v1/jobs/${id}/git/branches`),
+    apiFetch<GitBranchesResponse>(`/api/v1/jobs/${enc(id)}/git/branches`),
   gitCheckout: (id: string, branch: string, create = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/checkout`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/checkout`, {
       method: "POST",
       body: JSON.stringify({ branch, create }),
     }),
   gitFetch: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/fetch`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/fetch`, {
       method: "POST",
     }),
   gitPull: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/pull`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/pull`, {
       method: "POST",
     }),
   gitLog: (id: string, limit = 30): Promise<GitLogResponse> => {
     const q = new URLSearchParams({ limit: String(limit) });
-    return apiFetch<GitLogResponse>(`/api/v1/jobs/${id}/git/log?${q}`);
+    return apiFetch<GitLogResponse>(`/api/v1/jobs/${enc(id)}/git/log?${q}`);
   },
   gitCommit: (id: string, message: string, stageAll = true): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/commit`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/commit`, {
       method: "POST",
       body: JSON.stringify({ message, stage_all: stageAll }),
     }),
   gitPush: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${id}/git/push`, {
+    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/push`, {
       method: "POST",
     }),
   gitForgeInfo: (id: string): Promise<ForgeRemoteInfo> =>
-    apiFetch<ForgeRemoteInfo>(`/api/v1/jobs/${id}/git/forge`),
+    apiFetch<ForgeRemoteInfo>(`/api/v1/jobs/${enc(id)}/git/forge`),
   gitCreatePr: (
     id: string,
     payload: {
@@ -391,7 +399,7 @@ export const api = {
       forge_kind?: ForgeKind;
     }
   ): Promise<GitCreatePrResponse> =>
-    apiFetch<GitCreatePrResponse>(`/api/v1/jobs/${id}/git/pr`, {
+    apiFetch<GitCreatePrResponse>(`/api/v1/jobs/${enc(id)}/git/pr`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -551,10 +559,10 @@ export const api = {
 
   // --- Phase 8: Audit Trail & Compliance Export ---
   jobAudit: (id: string): Promise<JobAuditSummary> =>
-    apiFetch<JobAuditSummary>(`/api/v1/jobs/${id}/audit`),
+    apiFetch<JobAuditSummary>(`/api/v1/jobs/${enc(id)}/audit`),
   downloadJobAuditExport: (id: string, format: "json" | "jsonl" | "csv"): Promise<void> =>
     apiDownload(
-      `/api/v1/jobs/${id}/audit/export?format=${format}`,
+      `/api/v1/jobs/${enc(id)}/audit/export?format=${enc(format)}`,
       `burl-audit-job-${id.slice(0, 8)}.${format}`
     ),
   listAuditCommands: async (params?: AuditQueryParams): Promise<JobCommandRun[]> => {
@@ -708,12 +716,12 @@ export const api = {
       body: JSON.stringify(req),
     }),
   updatePipeline: (id: string, req: UpsertPipelineRequest): Promise<UpsertPipelineResponse> =>
-    apiFetch<UpsertPipelineResponse>(`/api/v1/pipelines/${id}`, {
+    apiFetch<UpsertPipelineResponse>(`/api/v1/pipelines/${enc(id)}`, {
       method: "PUT",
       body: JSON.stringify(req),
     }),
   deletePipeline: (id: string): Promise<{ deleted: boolean }> =>
-    apiFetch<{ deleted: boolean }>(`/api/v1/pipelines/${id}`, {
+    apiFetch<{ deleted: boolean }>(`/api/v1/pipelines/${enc(id)}`, {
       method: "DELETE",
     }),
   importRepoPipelines: async (repoPath: string): Promise<Pipeline[]> => {
@@ -725,25 +733,25 @@ export const api = {
   },
   rotatePipelineWebhook: (id: string): Promise<{ pipeline: Pipeline; webhook_secret: string }> =>
     apiFetch<{ pipeline: Pipeline; webhook_secret: string }>(
-      `/api/v1/pipelines/${id}/webhook/rotate`,
+      `/api/v1/pipelines/${enc(id)}/webhook/rotate`,
       { method: "POST" }
     ),
   listRunsForPipeline: async (pipelineId: string): Promise<PipelineRun[]> => {
-    const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipelines/${pipelineId}/runs`);
+    const res = await apiFetch<{ runs: PipelineRun[] }>(`/api/v1/pipelines/${enc(pipelineId)}/runs`);
     return res.runs;
   },
   triggerPipelineRun: (
     pipelineId: string,
     inputs?: Record<string, string>
   ): Promise<PipelineRunDetail> =>
-    apiFetch<PipelineRunDetail>(`/api/v1/pipelines/${pipelineId}/runs`, {
+    apiFetch<PipelineRunDetail>(`/api/v1/pipelines/${enc(pipelineId)}/runs`, {
       method: "POST",
       body: JSON.stringify({ inputs: inputs ?? {} }),
     }),
   getPipelineRunDetail: (runId: string): Promise<PipelineRunDetail> =>
-    apiFetch<PipelineRunDetail>(`/api/v1/pipeline-runs/${runId}`),
+    apiFetch<PipelineRunDetail>(`/api/v1/pipeline-runs/${enc(runId)}`),
   cancelPipelineRun: async (runId: string): Promise<PipelineRun> => {
-    const res = await apiFetch<{ run: PipelineRun }>(`/api/v1/pipeline-runs/${runId}/cancel`, {
+    const res = await apiFetch<{ run: PipelineRun }>(`/api/v1/pipeline-runs/${enc(runId)}/cancel`, {
       method: "POST",
     });
     return res.run;
@@ -755,7 +763,7 @@ export const api = {
     note?: string
   ): Promise<PipelineStepRun> => {
     const res = await apiFetch<{ step: PipelineStepRun }>(
-      `/api/v1/pipeline-runs/${runId}/steps/${encodeURIComponent(stepKey)}/approve`,
+      `/api/v1/pipeline-runs/${enc(runId)}/steps/${enc(stepKey)}/approve`,
       {
         method: "POST",
         body: JSON.stringify({ approved, note: note?.trim() || null }),
@@ -764,7 +772,7 @@ export const api = {
     return res.step;
   },
   downloadPipelineArtifact: (artifactId: string, fallbackName: string): Promise<void> =>
-    apiDownload(`/api/v1/artifacts/${artifactId}/download`, fallbackName),
+    apiDownload(`/api/v1/artifacts/${enc(artifactId)}/download`, fallbackName),
 
   // --- Phase 17B: Per-Workspace LSP Status ---
   getLspStatus: (
@@ -777,7 +785,7 @@ export const api = {
       server_name: string;
       binary?: string;
     }>;
-  }> => apiFetch(`/api/v1/jobs/${jobId}/lsp/status`),
+  }> => apiFetch(`/api/v1/jobs/${enc(jobId)}/lsp/status`),
 
   // --- Phase 10C: MCP Servers & Knowledge Sources ---
   listMcpServers: async (): Promise<McpServerPublic[]> => {

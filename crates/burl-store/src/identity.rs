@@ -267,6 +267,7 @@ pub async fn sqlite_get_user_by_username(
     row.as_ref().map(sqlite_row_to_user).transpose()
 }
 
+#[allow(dead_code)]
 pub async fn sqlite_get_user_by_oidc(
     pool: &SqlitePool,
     issuer: &str,
@@ -326,7 +327,21 @@ pub async fn sqlite_upsert_oidc_user(
     default_role: Role,
 ) -> Result<User> {
     let now = Utc::now();
-    if let Some(existing) = sqlite_get_user_by_oidc(pool, issuer, subject).await? {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| BurlError::Store(format!("begin sqlite upsert_oidc_user failed: {e}")))?;
+
+    let existing_row =
+        sqlx::query("SELECT * FROM users WHERE oidc_issuer = ?1 AND oidc_subject = ?2")
+            .bind(issuer)
+            .bind(subject)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite lookup oidc user failed: {e}")))?;
+
+    if let Some(row) = existing_row {
+        let existing = sqlite_row_to_user(&row)?;
         let next_role = mapped_role.unwrap_or(existing.role);
         sqlx::query(
             r#"
@@ -345,19 +360,31 @@ pub async fn sqlite_upsert_oidc_user(
         .bind(avatar_url)
         .bind(next_role.as_str())
         .bind(now.to_rfc3339())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BurlError::Store(format!("sqlite update oidc user failed: {e}")))?;
-        return sqlite_get_user(pool, existing.id)
-            .await?
-            .ok_or_else(|| BurlError::Store("updated oidc user disappeared".into()));
+
+        let updated_row = sqlx::query("SELECT * FROM users WHERE id = ?1")
+            .bind(existing.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite refetch oidc user failed: {e}")))?
+            .ok_or_else(|| BurlError::Store("updated oidc user disappeared".into()))?;
+        let user = sqlite_row_to_user(&updated_row)?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite upsert_oidc_user failed: {e}")))?;
+        return Ok(user);
     }
 
     let mut username = sanitize_username(preferred_username);
-    if sqlite_get_user_by_username(pool, &username)
-        .await?
-        .is_some()
-    {
+    let name_taken = sqlx::query("SELECT id FROM users WHERE lower(username) = lower(?1)")
+        .bind(&username)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite check oidc username failed: {e}")))?
+        .is_some();
+    if name_taken {
         username = format!("{username}-{}", &Uuid::new_v4().to_string()[..6]);
     }
     let user = User {
@@ -377,7 +404,32 @@ pub async fn sqlite_upsert_oidc_user(
         created_at: now,
         last_login_at: Some(now),
     };
-    sqlite_create_user(pool, &user).await?;
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, display_name, email, avatar_url, role,
+            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "#,
+    )
+    .bind(user.id.to_string())
+    .bind(&user.username)
+    .bind(&user.display_name)
+    .bind(&user.email)
+    .bind(&user.avatar_url)
+    .bind(user.role.as_str())
+    .bind(&user.oidc_subject)
+    .bind(&user.oidc_issuer)
+    .bind(if user.disabled { 1i64 } else { 0i64 })
+    .bind(user.created_at.to_rfc3339())
+    .bind(user.last_login_at.map(|t| t.to_rfc3339()))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("sqlite insert oidc user failed: {e}")))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit sqlite upsert_oidc_user failed: {e}")))?;
     Ok(user)
 }
 
@@ -483,11 +535,14 @@ pub async fn sqlite_resolve_session_by_hash(
         return Ok(None);
     }
 
-    let _ = sqlx::query("UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1")
-        .bind(&s_id)
-        .bind(now.to_rfc3339())
-        .execute(pool)
-        .await;
+    let last_seen_at = parse_dt(&s_seen)?;
+    if (now - last_seen_at).num_seconds() >= 60 {
+        let _ = sqlx::query("UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1")
+            .bind(&s_id)
+            .bind(now.to_rfc3339())
+            .execute(pool)
+            .await;
+    }
 
     let session = SessionRecord {
         id: parse_uuid(&s_id, "session")?,
@@ -495,7 +550,7 @@ pub async fn sqlite_resolve_session_by_hash(
         token_hash: row.get("s_token_hash"),
         created_at: parse_dt(&s_created)?,
         expires_at,
-        last_seen_at: parse_dt(&s_seen)?,
+        last_seen_at,
         user_agent: row.get("s_user_agent"),
         ip_address: row.get("s_ip_address"),
     };
@@ -631,16 +686,19 @@ pub async fn sqlite_resolve_api_token_by_hash(
     }
 
     let t_id: String = row.get("t_id");
-    let _ = sqlx::query("UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1")
-        .bind(&t_id)
-        .bind(now.to_rfc3339())
-        .execute(pool)
-        .await;
-
     let t_uid: String = row.get("t_user_id");
     let scopes_json: String = row.get("t_scopes_json");
     let created_str: String = row.get("t_created_at");
     let last_used_str: Option<String> = row.get("t_last_used_at");
+    let last_used_at = last_used_str.as_deref().map(parse_dt).transpose()?;
+
+    if last_used_at.is_none_or(|prev| (now - prev).num_seconds() >= 60) {
+        let _ = sqlx::query("UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1")
+            .bind(&t_id)
+            .bind(now.to_rfc3339())
+            .execute(pool)
+            .await;
+    }
 
     let tok = ApiTokenPublic {
         id: parse_uuid(&t_id, "api_token")?,
@@ -650,7 +708,7 @@ pub async fn sqlite_resolve_api_token_by_hash(
         scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         expires_at,
-        last_used_at: last_used_str.as_deref().map(parse_dt).transpose()?,
+        last_used_at,
         revoked_at: None,
     };
     Ok(Some((tok, user)))
@@ -733,7 +791,20 @@ pub async fn sqlite_list_audit_events(
     actor: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ControlPlaneAuditEvent>> {
-    let rows = sqlx::query("SELECT * FROM audit_events ORDER BY ts DESC LIMIT 2000")
+    let capped = limit.clamp(1, 2000);
+    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+        sqlx::QueryBuilder::new("SELECT * FROM audit_events WHERE 1=1");
+    if let Some(a) = action.map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(action) LIKE ")
+            .push_bind(format!("%{}%", a.to_ascii_lowercase()));
+    }
+    if let Some(ac) = actor.map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(COALESCE(actor_name, '')) LIKE ")
+            .push_bind(format!("%{}%", ac.to_ascii_lowercase()));
+    }
+    qb.push(" ORDER BY ts DESC LIMIT ").push_bind(capped);
+    let rows = qb
+        .build()
         .fetch_all(pool)
         .await
         .map_err(|e| BurlError::Store(format!("sqlite list_audit_events failed: {e}")))?;
@@ -742,7 +813,7 @@ pub async fn sqlite_list_audit_events(
     for r in &rows {
         out.push(sqlite_row_to_audit_event(r)?);
     }
-    filter_audit_events(out, action, actor, limit)
+    Ok(out)
 }
 
 pub async fn sqlite_list_user_templates(
@@ -862,6 +933,7 @@ pub async fn pg_get_user_by_username(pool: &PgPool, username: &str) -> Result<Op
     row.as_ref().map(pg_row_to_user).transpose()
 }
 
+#[allow(dead_code)]
 pub async fn pg_get_user_by_oidc(
     pool: &PgPool,
     issuer: &str,
@@ -907,6 +979,15 @@ pub async fn pg_update_user_role_and_status(
         .ok_or_else(|| BurlError::InvalidRequest(format!("user '{id}' not found")))
 }
 
+fn pg_oidc_lock_key(issuer: &str, subject: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in issuer.as_bytes().iter().chain(b"|").chain(subject.as_bytes()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as i64) ^ 0x4F49_4443_5553_4552_i64
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn pg_upsert_oidc_user(
     pool: &PgPool,
@@ -920,7 +1001,27 @@ pub async fn pg_upsert_oidc_user(
     default_role: Role,
 ) -> Result<User> {
     let now = Utc::now();
-    if let Some(existing) = pg_get_user_by_oidc(pool, issuer, subject).await? {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| BurlError::Store(format!("begin pg upsert_oidc_user failed: {e}")))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(pg_oidc_lock_key(issuer, subject))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg oidc advisory lock failed: {e}")))?;
+
+    let existing_row =
+        sqlx::query("SELECT * FROM users WHERE oidc_issuer = $1 AND oidc_subject = $2")
+            .bind(issuer)
+            .bind(subject)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg lookup oidc user failed: {e}")))?;
+
+    if let Some(row) = existing_row {
+        let existing = pg_row_to_user(&row)?;
         let next_role = mapped_role.unwrap_or(existing.role);
         sqlx::query(
             r#"
@@ -939,16 +1040,31 @@ pub async fn pg_upsert_oidc_user(
         .bind(avatar_url)
         .bind(next_role.as_str())
         .bind(now.to_rfc3339())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BurlError::Store(format!("pg update oidc user failed: {e}")))?;
-        return pg_get_user(pool, existing.id)
-            .await?
-            .ok_or_else(|| BurlError::Store("updated oidc user disappeared".into()));
+
+        let updated_row = sqlx::query("SELECT * FROM users WHERE id = $1")
+            .bind(existing.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg refetch oidc user failed: {e}")))?
+            .ok_or_else(|| BurlError::Store("updated oidc user disappeared".into()))?;
+        let user = pg_row_to_user(&updated_row)?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit pg upsert_oidc_user failed: {e}")))?;
+        return Ok(user);
     }
 
     let mut username = sanitize_username(preferred_username);
-    if pg_get_user_by_username(pool, &username).await?.is_some() {
+    let name_taken = sqlx::query("SELECT id FROM users WHERE lower(username) = lower($1)")
+        .bind(&username)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg check oidc username failed: {e}")))?
+        .is_some();
+    if name_taken {
         username = format!("{username}-{}", &Uuid::new_v4().to_string()[..6]);
     }
     let user = User {
@@ -968,7 +1084,32 @@ pub async fn pg_upsert_oidc_user(
         created_at: now,
         last_login_at: Some(now),
     };
-    pg_create_user(pool, &user).await?;
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, display_name, email, avatar_url, role,
+            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "#,
+    )
+    .bind(user.id.to_string())
+    .bind(&user.username)
+    .bind(&user.display_name)
+    .bind(&user.email)
+    .bind(&user.avatar_url)
+    .bind(user.role.as_str())
+    .bind(&user.oidc_subject)
+    .bind(&user.oidc_issuer)
+    .bind(user.disabled)
+    .bind(user.created_at.to_rfc3339())
+    .bind(user.last_login_at.map(|t| t.to_rfc3339()))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg insert oidc user failed: {e}")))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit pg upsert_oidc_user failed: {e}")))?;
     Ok(user)
 }
 
@@ -1074,11 +1215,14 @@ pub async fn pg_resolve_session_by_hash(
         return Ok(None);
     }
 
-    let _ = sqlx::query("UPDATE sessions SET last_seen_at = $2 WHERE id = $1")
-        .bind(&s_id)
-        .bind(now.to_rfc3339())
-        .execute(pool)
-        .await;
+    let last_seen_at = parse_dt(&s_seen)?;
+    if (now - last_seen_at).num_seconds() >= 60 {
+        let _ = sqlx::query("UPDATE sessions SET last_seen_at = $2 WHERE id = $1")
+            .bind(&s_id)
+            .bind(now.to_rfc3339())
+            .execute(pool)
+            .await;
+    }
 
     let session = SessionRecord {
         id: parse_uuid(&s_id, "session")?,
@@ -1086,7 +1230,7 @@ pub async fn pg_resolve_session_by_hash(
         token_hash: row.get("s_token_hash"),
         created_at: parse_dt(&s_created)?,
         expires_at,
-        last_seen_at: parse_dt(&s_seen)?,
+        last_seen_at,
         user_agent: row.get("s_user_agent"),
         ip_address: row.get("s_ip_address"),
     };
@@ -1219,16 +1363,19 @@ pub async fn pg_resolve_api_token_by_hash(
     }
 
     let t_id: String = row.get("t_id");
-    let _ = sqlx::query("UPDATE api_tokens SET last_used_at = $2 WHERE id = $1")
-        .bind(&t_id)
-        .bind(now.to_rfc3339())
-        .execute(pool)
-        .await;
-
     let t_uid: String = row.get("t_user_id");
     let scopes_json: String = row.get("t_scopes_json");
     let created_str: String = row.get("t_created_at");
     let last_used_str: Option<String> = row.get("t_last_used_at");
+    let last_used_at = last_used_str.as_deref().map(parse_dt).transpose()?;
+
+    if last_used_at.is_none_or(|prev| (now - prev).num_seconds() >= 60) {
+        let _ = sqlx::query("UPDATE api_tokens SET last_used_at = $2 WHERE id = $1")
+            .bind(&t_id)
+            .bind(now.to_rfc3339())
+            .execute(pool)
+            .await;
+    }
 
     let tok = ApiTokenPublic {
         id: parse_uuid(&t_id, "api_token")?,
@@ -1238,7 +1385,7 @@ pub async fn pg_resolve_api_token_by_hash(
         scopes: serde_json::from_str(&scopes_json).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         expires_at,
-        last_used_at: last_used_str.as_deref().map(parse_dt).transpose()?,
+        last_used_at,
         revoked_at: None,
     };
     Ok(Some((tok, user)))
@@ -1319,7 +1466,20 @@ pub async fn pg_list_audit_events(
     actor: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ControlPlaneAuditEvent>> {
-    let rows = sqlx::query("SELECT * FROM audit_events ORDER BY ts DESC LIMIT 2000")
+    let capped = limit.clamp(1, 2000);
+    let mut qb: sqlx::QueryBuilder<sqlx::Postgres> =
+        sqlx::QueryBuilder::new("SELECT * FROM audit_events WHERE 1=1");
+    if let Some(a) = action.map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(action) LIKE ")
+            .push_bind(format!("%{}%", a.to_ascii_lowercase()));
+    }
+    if let Some(ac) = actor.map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND lower(COALESCE(actor_name, '')) LIKE ")
+            .push_bind(format!("%{}%", ac.to_ascii_lowercase()));
+    }
+    qb.push(" ORDER BY ts DESC LIMIT ").push_bind(capped);
+    let rows = qb
+        .build()
         .fetch_all(pool)
         .await
         .map_err(|e| BurlError::Store(format!("pg list_audit_events failed: {e}")))?;
@@ -1328,7 +1488,7 @@ pub async fn pg_list_audit_events(
     for r in &rows {
         out.push(pg_row_to_audit_event(r)?);
     }
-    filter_audit_events(out, action, actor, limit)
+    Ok(out)
 }
 
 pub async fn pg_list_user_templates(pool: &PgPool, user_id: Uuid) -> Result<Vec<UserJobTemplate>> {
@@ -1397,24 +1557,3 @@ pub async fn pg_delete_user_template(
     Ok(res.rows_affected() > 0)
 }
 
-fn filter_audit_events(
-    mut rows: Vec<ControlPlaneAuditEvent>,
-    action: Option<&str>,
-    actor: Option<&str>,
-    limit: i64,
-) -> Result<Vec<ControlPlaneAuditEvent>> {
-    if let Some(a) = action.map(str::trim).filter(|s| !s.is_empty()) {
-        let needle = a.to_ascii_lowercase();
-        rows.retain(|r| r.action.to_ascii_lowercase().contains(&needle));
-    }
-    if let Some(u) = actor.map(str::trim).filter(|s| !s.is_empty()) {
-        let needle = u.to_ascii_lowercase();
-        rows.retain(|r| {
-            r.actor_name
-                .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
-        });
-    }
-    rows.truncate(limit.clamp(1, 2000) as usize);
-    Ok(rows)
-}

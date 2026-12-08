@@ -10,8 +10,9 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::process::Stdio;
-use std::sync::OnceLock;
-use std::time::Duration;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -19,7 +20,13 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const MAX_PROXY_REQ_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROXY_RESP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTML_REWRITE_BYTES: usize = 4 * 1024 * 1024;
+pub const PREVIEW_SESSION_COOKIE: &str = "burl_preview_session";
+const PREVIEW_TICKET_TTL: Duration = Duration::from_secs(60);
+const PREVIEW_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_PREVIEW_TICKETS: usize = 4096;
+const MAX_PREVIEW_SESSIONS: usize = 4096;
 
 /// Local infrastructure / database / kubelet ports blocked from default preview proxying
 /// unless explicitly listed in `--preview-allow-ports`.
@@ -59,6 +66,8 @@ pub struct PreviewPolicy {
     pub enabled: bool,
     pub control_plane_port: u16,
     pub allow_ranges: Vec<(u16, u16)>,
+    pub preview_domain: Option<String>,
+    pub preview_port: Option<u16>,
 }
 
 impl PreviewPolicy {
@@ -67,6 +76,34 @@ impl PreviewPolicy {
             enabled,
             control_plane_port,
             allow_ranges,
+            preview_domain: None,
+            preview_port: None,
+        }
+    }
+
+    pub fn with_isolation(
+        mut self,
+        preview_domain: Option<String>,
+        preview_port: Option<u16>,
+    ) -> Self {
+        self.preview_domain = preview_domain
+            .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        self.preview_port = preview_port.filter(|&p| p != 0 && p != self.control_plane_port);
+        self
+    }
+
+    /// Returns the active live-preview origin isolation mode:
+    /// - `"domain"`: dedicated wildcard preview domain (`<job_id>-<port>.<preview_domain>`)
+    /// - `"port"`: dedicated preview HTTP port on the same host
+    /// - `"sandboxed"`: strict opaque-origin iframe sandbox fallback (no `allow-same-origin`)
+    pub fn isolation_mode(&self) -> &'static str {
+        if self.preview_domain.is_some() {
+            "domain"
+        } else if self.preview_port.is_some() {
+            "port"
+        } else {
+            "sandboxed"
         }
     }
 
@@ -115,9 +152,9 @@ impl PreviewPolicy {
         if port == 0 {
             return Err(BurlError::InvalidRequest("invalid port 0".to_string()));
         }
-        if port == self.control_plane_port {
+        if port == self.control_plane_port || self.preview_port == Some(port) {
             return Err(BurlError::InvalidRequest(format!(
-                "port {port} is reserved by Burl's own control plane"
+                "port {port} is reserved by Burl's own server"
             )));
         }
         if !self.allow_ranges.is_empty() {
@@ -146,8 +183,184 @@ impl PreviewPolicy {
     }
 }
 
-/// Validates that a Kubernetes Pod IP cannot be abused to reach loopback or cloud metadata endpoints.
+#[derive(Debug, Clone)]
+struct PreviewTicketEntry {
+    job_id: Uuid,
+    port: u16,
+    user_id: Uuid,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewSessionEntry {
+    job_id: Uuid,
+    port: u16,
+    user_id: Uuid,
+    expires_at: Instant,
+}
+
+/// Manages short-lived one-time preview tickets and single-job/port scoped preview sessions
+/// used to authenticate requests on isolated preview origins (`--preview-domain` / `--preview-port`)
+/// without ever exposing the control-plane `burl_session` cookie.
+pub struct PreviewTicketStore {
+    rng: SystemRandom,
+    tickets: Mutex<HashMap<String, PreviewTicketEntry>>,
+    sessions: Mutex<HashMap<String, PreviewSessionEntry>>,
+}
+
+impl Default for PreviewTicketStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewTicketStore {
+    pub fn new() -> Self {
+        Self {
+            rng: SystemRandom::new(),
+            tickets: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn random_token(&self) -> String {
+        let mut bytes = [0u8; 32];
+        self.rng
+            .fill(&mut bytes)
+            .expect("OS CSPRNG unavailable for preview ticket");
+        burl_core::hex_encode(&bytes)
+    }
+
+    pub fn mint_ticket(&self, job_id: Uuid, port: u16, user_id: Uuid) -> String {
+        let token = self.random_token();
+        let now = Instant::now();
+        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= MAX_PREVIEW_TICKETS {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            token.clone(),
+            PreviewTicketEntry {
+                job_id,
+                port,
+                user_id,
+                expires_at: now + PREVIEW_TICKET_TTL,
+            },
+        );
+        token
+    }
+
+    /// Consumes a one-time preview ticket for `(job_id, port)` and issues a scoped
+    /// `burl_preview_session` cookie value valid for 15 minutes.
+    pub fn exchange_ticket(&self, ticket: &str, job_id: Uuid, port: u16) -> Option<String> {
+        let now = Instant::now();
+        let entry = {
+            let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, v| v.expires_at > now);
+            let e = guard.remove(ticket)?;
+            if e.job_id != job_id || e.port != port || e.expires_at <= now {
+                return None;
+            }
+            e
+        };
+        let session_token = self.random_token();
+        let mut sguard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sguard.retain(|_, v| v.expires_at > now);
+        if sguard.len() >= MAX_PREVIEW_SESSIONS {
+            if let Some(oldest) = sguard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                sguard.remove(&oldest);
+            }
+        }
+        sguard.insert(
+            session_token.clone(),
+            PreviewSessionEntry {
+                job_id: entry.job_id,
+                port: entry.port,
+                user_id: entry.user_id,
+                expires_at: now + PREVIEW_SESSION_TTL,
+            },
+        );
+        Some(session_token)
+    }
+
+    /// Verifies a scoped `burl_preview_session` cookie for `(job_id, port)`, returning the owning `user_id`.
+    pub fn verify_session(&self, session_token: &str, job_id: Uuid, port: u16) -> Option<Uuid> {
+        let now = Instant::now();
+        let mut sguard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = sguard.get(session_token)?;
+        if entry.expires_at <= now {
+            sguard.remove(session_token);
+            return None;
+        }
+        if entry.job_id == job_id && entry.port == port {
+            Some(entry.user_id)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts a named cookie value from the HTTP `Cookie` header(s).
+pub fn extract_cookie_value(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for pair in raw.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(cookie_name) {
+                let cleaned = v.trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses a dedicated preview subdomain host of the form `<job_uuid>-<port>.<preview_domain>`.
+pub fn parse_preview_host(host_header: &str, preview_domain: &str) -> Option<(Uuid, u16)> {
+    let host_no_port = host_header
+        .trim()
+        .rsplit_once(':')
+        .map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host_header.trim() })
+        .unwrap_or(host_header.trim())
+        .to_ascii_lowercase();
+    let domain = preview_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let suffix = format!(".{domain}");
+    let label = host_no_port.strip_suffix(&suffix)?;
+    if label.contains('.') {
+        return None;
+    }
+    let (uuid_str, port_str) = label.rsplit_once('-')?;
+    let job_id = Uuid::parse_str(uuid_str).ok()?;
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((job_id, port))
+}
+
+/// Validates that a Kubernetes Pod IP cannot be abused to reach loopback, link-local,
+/// IPv4-mapped/NAT64-embedded restricted ranges, or cloud metadata endpoints.
 pub fn validate_pod_ip(ip: IpAddr) -> Result<IpAddr> {
+    if burl_core::is_cloud_metadata_ip(ip) {
+        return Err(BurlError::InvalidRequest(format!(
+            "refusing to proxy preview traffic to cloud metadata IP '{ip}'"
+        )));
+    }
     match ip {
         IpAddr::V4(v4) => {
             if v4.is_unspecified()
@@ -162,8 +375,27 @@ pub fn validate_pod_ip(ip: IpAddr) -> Result<IpAddr> {
             }
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                validate_pod_ip(IpAddr::V4(v4))?;
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the final 32 bits
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                validate_pod_ip(IpAddr::V4(embedded))?;
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || is_link_local {
                 return Err(BurlError::InvalidRequest(format!(
                     "refusing to proxy preview traffic to restricted IPv6 '{v6}'"
@@ -181,7 +413,7 @@ pub fn build_preview_http_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("failed to build hardened preview HTTP client")
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +740,10 @@ pub struct ProxyContext<'a> {
     pub port: u16,
     pub subpath: String,
     pub query: Option<String>,
+    /// Optional explicit URL path prefix (e.g. `""` on dedicated preview subdomain,
+    /// `"/preview/{job_id}/{port}"` on dedicated preview port, or `None` for the default
+    /// `"/api/v1/jobs/{job_id}/preview/{port}"` path).
+    pub base_prefix: Option<String>,
 }
 
 fn preview_base_prefix(job_id: Uuid, port: u16) -> String {
@@ -522,6 +758,13 @@ fn is_hop_by_hop(name: &str) -> bool {
 
 /// Strips Burl control-plane session cookies from forwarded `Cookie` headers so untrusted apps
 /// inside a preview iframe can never read a user's Burl authentication cookie.
+fn is_reserved_burl_cookie(name: &str) -> bool {
+    let key = name.trim();
+    key.eq_ignore_ascii_case("burl_session")
+        || key.eq_ignore_ascii_case("burl_oidc_state")
+        || key.eq_ignore_ascii_case(PREVIEW_SESSION_COOKIE)
+}
+
 pub fn sanitize_cookie_header(raw: &str) -> Option<String> {
     let kept: Vec<&str> = raw
         .split(';')
@@ -530,9 +773,7 @@ pub fn sanitize_cookie_header(raw: &str) -> Option<String> {
             let Some((k, _)) = pair.split_once('=') else {
                 return !pair.is_empty();
             };
-            let key = k.trim();
-            !key.eq_ignore_ascii_case("burl_session")
-                && !key.eq_ignore_ascii_case("burl_oidc_state")
+            !is_reserved_burl_cookie(k)
         })
         .filter(|s| !s.is_empty())
         .collect();
@@ -546,7 +787,7 @@ pub fn sanitize_cookie_header(raw: &str) -> Option<String> {
 fn rewrite_location_header(raw: &str, base_prefix: &str, port: u16) -> String {
     let trimmed = raw.trim();
     // Already prefixed with our preview route
-    if trimmed.starts_with(base_prefix) {
+    if !base_prefix.is_empty() && trimmed.starts_with(base_prefix) {
         return trimmed.to_string();
     }
     // Root-relative redirect (e.g. `/login`) — avoid `//external.com`
@@ -568,31 +809,40 @@ fn rewrite_location_header(raw: &str, base_prefix: &str, port: u16) -> String {
     trimmed.to_string()
 }
 
-fn rewrite_set_cookie_header(raw: &str, base_prefix: &str) -> String {
+fn rewrite_set_cookie_header(raw: &str, base_prefix: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut saw_path = false;
+    let cookie_path = if base_prefix.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{base_prefix}/")
+    };
     for (idx, seg) in raw.split(';').enumerate() {
         let trimmed = seg.trim();
         if idx == 0 {
+            let name = trimmed.split_once('=').map(|(k, _)| k).unwrap_or(trimmed);
+            if is_reserved_burl_cookie(name) {
+                return None;
+            }
             parts.push(trimmed.to_string());
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("domain=") {
+        if lower.starts_with("domain=") || lower.starts_with("domain ") {
             // Strip upstream Domain so cookie binds only to the preview origin/path
             continue;
         }
-        if lower.starts_with("path=") {
+        if lower.starts_with("path=") || lower.starts_with("path ") {
             saw_path = true;
-            parts.push(format!("Path={base_prefix}/"));
+            parts.push(format!("Path={cookie_path}"));
             continue;
         }
         parts.push(trimmed.to_string());
     }
     if !saw_path {
-        parts.push(format!("Path={base_prefix}/"));
+        parts.push(format!("Path={cookie_path}"));
     }
-    parts.join("; ")
+    Some(parts.join("; "))
 }
 
 /// Rewrites root-relative HTML `href="/..."`, `src="/..."`, and `action="/..."` attributes
@@ -678,7 +928,9 @@ pub async fn proxy_http_request(
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|_| BurlError::InvalidRequest(format!("unsupported HTTP method '{method}'")))?;
 
-    let base_prefix = preview_base_prefix(ctx.job_id, ctx.port);
+    let base_prefix = ctx
+        .base_prefix
+        .unwrap_or_else(|| preview_base_prefix(ctx.job_id, ctx.port));
     let mut last_err: Option<reqwest::Error> = None;
     let mut upstream_resp: Option<reqwest::Response> = None;
 
@@ -694,6 +946,11 @@ pub async fn proxy_http_request(
                 || n.eq_ignore_ascii_case("host")
                 || n.eq_ignore_ascii_case("authorization")
                 || n.eq_ignore_ascii_case("x-forwarded-user")
+                || n.eq_ignore_ascii_case("x-forwarded-for")
+                || n.eq_ignore_ascii_case("x-forwarded-host")
+                || n.eq_ignore_ascii_case("x-forwarded-proto")
+                || n.eq_ignore_ascii_case("x-real-ip")
+                || n.eq_ignore_ascii_case("forwarded")
                 || n.eq_ignore_ascii_case("content-length")
                 || n.eq_ignore_ascii_case("accept-encoding")
                 || ctx
@@ -716,8 +973,10 @@ pub async fn proxy_http_request(
         // Request uncompressed content when HTML rewriting may apply so we don't corrupt gzip
         builder = builder
             .header(header::HOST, host_header.as_str())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header("X-Forwarded-Prefix", base_prefix.as_str());
+            .header(header::ACCEPT_ENCODING, "identity");
+        if !base_prefix.is_empty() {
+            builder = builder.header("X-Forwarded-Prefix", base_prefix.as_str());
+        }
 
         match builder.send().await {
             Ok(resp) => {
@@ -734,7 +993,7 @@ pub async fn proxy_http_request(
         }
     }
 
-    let Some(resp) = upstream_resp else {
+    let Some(mut resp) = upstream_resp else {
         let detail = last_err
             .map(|e| e.to_string())
             .unwrap_or_else(|| "connection refused".to_string());
@@ -778,29 +1037,63 @@ pub async fn proxy_http_request(
         }
         if n.eq_ignore_ascii_case("set-cookie") {
             if let Ok(raw_sc) = value.to_str() {
-                let rewritten = rewrite_set_cookie_header(raw_sc, &base_prefix);
-                if let Ok(hv) = HeaderValue::from_str(&rewritten) {
-                    out_headers.append(header::SET_COOKIE, hv);
-                    continue;
+                if let Some(rewritten) = rewrite_set_cookie_header(raw_sc, &base_prefix) {
+                    if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                        out_headers.append(header::SET_COOKIE, hv);
+                    }
                 }
             }
+            continue;
         }
         out_headers.append(name.clone(), value.clone());
     }
 
-    // Ensure preview iframe always sends same-origin Referer so Burl's API guard blocks
-    // any previewed app script from calling control-plane APIs outside its own preview prefix.
+    // Ensure preview responses cannot MIME-sniff and always send same-origin Referer
     out_headers.insert(
         HeaderName::from_static("referrer-policy"),
         HeaderValue::from_static("same-origin"),
     );
+    out_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
 
-    let bytes = resp
-        .bytes()
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_PROXY_RESP_BODY_BYTES {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({
+                    "error": format!(
+                        "Preview upstream response exceeds maximum allowed size ({MAX_PROXY_RESP_BODY_BYTES} bytes)"
+                    ),
+                })),
+            )
+                .into_response());
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| BurlError::Runner(format!("failed reading preview upstream body: {e}")))?;
+        .map_err(|e| BurlError::Runner(format!("failed reading preview upstream body: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESP_BODY_BYTES {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({
+                    "error": format!(
+                        "Preview upstream response exceeds maximum allowed size ({MAX_PROXY_RESP_BODY_BYTES} bytes)"
+                    ),
+                })),
+            )
+                .into_response());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
-    let final_body = if is_html && bytes.len() <= MAX_HTML_REWRITE_BYTES {
+    let final_body = if is_html && !base_prefix.is_empty() && bytes.len() <= MAX_HTML_REWRITE_BYTES
+    {
         let html = String::from_utf8_lossy(&bytes);
         Body::from(rewrite_html_root_paths(&html, &base_prefix))
     } else {
@@ -1095,5 +1388,44 @@ mod tests {
             extract_preview_referer_prefix(&headers).as_deref(),
             Some("/api/v1/jobs/11111111-1111-1111-1111-111111111111/preview/")
         );
+
+        // Upstream Set-Cookie attempting to overwrite Burl session cookies is dropped
+        assert!(rewrite_set_cookie_header("burl_session=evil; Path=/", prefix).is_none());
+        assert!(rewrite_set_cookie_header("burl_preview_session=evil; Path=/", prefix).is_none());
+        assert!(rewrite_set_cookie_header("app_sid=ok; Domain=evil.com; Path=/", prefix).is_some());
+    }
+
+    #[test]
+    fn preview_ticket_store_and_host_routing_enforce_job_port_scope() {
+        let store = PreviewTicketStore::new();
+        let job_a = Uuid::new_v4();
+        let job_b = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+
+        let ticket = store.mint_ticket(job_a, 5173, user_id);
+        // Wrong port or wrong job cannot exchange ticket
+        assert!(store.exchange_ticket(&ticket, job_a, 3000).is_none());
+        // Ticket was consumed on first attempt (fail-closed single-use)
+        assert!(store.exchange_ticket(&ticket, job_a, 5173).is_none());
+
+        let ticket2 = store.mint_ticket(job_a, 5173, user_id);
+        let session = store.exchange_ticket(&ticket2, job_a, 5173).unwrap();
+        assert_eq!(store.verify_session(&session, job_a, 5173), Some(user_id));
+        assert_eq!(store.verify_session(&session, job_a, 3000), None);
+        assert_eq!(store.verify_session(&session, job_b, 5173), None);
+
+        let host = format!("{job_a}-5173.preview.burl.local:8443");
+        assert_eq!(
+            parse_preview_host(&host, "preview.burl.local"),
+            Some((job_a, 5173))
+        );
+        assert_eq!(
+            parse_preview_host("nested.sub.preview.burl.local", "preview.burl.local"),
+            None
+        );
+
+        // IPv4-mapped metadata IPv6 is blocked
+        let mapped_meta: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(validate_pod_ip(mapped_meta).is_err());
     }
 }

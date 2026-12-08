@@ -1,6 +1,6 @@
 use crate::{parse_dt, parse_uuid};
 use burl_core::{
-    ArtifactStorageKind, BurlError, JobVisibility, Pipeline, PipelineArtifact, PipelineDefinition,
+    ArtifactStorageKind, BurlError, CronSchedule, JobVisibility, Pipeline, PipelineArtifact, PipelineDefinition,
     PipelineRun, PipelineRunStatus, PipelineStepKind, PipelineStepRun, PipelineStepStatus,
     PipelineTriggerKind, Result,
 };
@@ -322,14 +322,9 @@ pub async fn sqlite_upsert_pipeline(
     let def_json = serde_json::to_string(&pipeline.definition)
         .map_err(|e| BurlError::Store(format!("serialize pipeline definition failed: {e}")))?;
 
-    let effective_secret: Option<String> = match webhook_secret_enc {
-        Some(explicit) => explicit.map(ToString::to_string),
-        None => sqlx::query("SELECT webhook_secret_enc FROM pipelines WHERE id = ?1")
-            .bind(pipeline.id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| BurlError::Store(format!("lookup pipeline webhook secret failed: {e}")))?
-            .and_then(|r| r.get::<Option<String>, _>("webhook_secret_enc")),
+    let (update_secret_flag, secret_val): (i64, Option<String>) = match webhook_secret_enc {
+        Some(explicit) => (1, explicit.map(ToString::to_string)),
+        None => (0, None),
     };
 
     sqlx::query(
@@ -357,7 +352,7 @@ pub async fn sqlite_upsert_pipeline(
             schedule_enabled = excluded.schedule_enabled,
             next_run_at = excluded.next_run_at,
             webhook_enabled = excluded.webhook_enabled,
-            webhook_secret_enc = excluded.webhook_secret_enc,
+            webhook_secret_enc = CASE WHEN ?20 = 1 THEN excluded.webhook_secret_enc ELSE pipelines.webhook_secret_enc END,
             visibility = excluded.visibility,
             updated_at = excluded.updated_at,
             last_run_at = COALESCE(excluded.last_run_at, pipelines.last_run_at)
@@ -379,13 +374,14 @@ pub async fn sqlite_upsert_pipeline(
     })
     .bind(pipeline.next_run_at.map(|d| d.to_rfc3339()))
     .bind(if pipeline.webhook_enabled { 1i64 } else { 0i64 })
-    .bind(effective_secret)
+    .bind(secret_val)
     .bind(pipeline.visibility.as_str())
     .bind(pipeline.created_by.map(|u| u.to_string()))
     .bind(&pipeline.created_by_name)
     .bind(pipeline.created_at.to_rfc3339())
     .bind(pipeline.updated_at.to_rfc3339())
     .bind(pipeline.last_run_at.map(|d| d.to_rfc3339()))
+    .bind(update_secret_flag)
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("upsert pipeline failed: {e}")))?;
@@ -451,6 +447,51 @@ pub async fn sqlite_list_due_scheduled_pipelines(
     for r in &rows {
         out.push(sqlite_row_to_pipeline(r)?.0);
     }
+    Ok(out)
+}
+
+/// Atomically claims due scheduled pipelines in a single `BEGIN IMMEDIATE` transaction
+/// and advances each pipeline's `next_run_at` before releasing the lock.
+pub async fn sqlite_claim_due_scheduled_pipelines(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<Vec<Pipeline>> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| BurlError::Store(format!("begin claim due pipelines failed: {e}")))?;
+    let now_str = now.to_rfc3339();
+    let rows = sqlx::query(
+        "SELECT * FROM pipelines WHERE schedule_enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1 ORDER BY next_run_at ASC",
+    )
+    .bind(&now_str)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("claim due pipelines select failed: {e}")))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let mut p = sqlite_row_to_pipeline(r)?.0;
+        let next_run = p
+            .schedule_cron
+            .as_deref()
+            .and_then(|expr| CronSchedule::parse(expr).ok())
+            .and_then(|sched| sched.next_after(now));
+        sqlx::query("UPDATE pipelines SET last_run_at = ?1, next_run_at = ?2 WHERE id = ?3")
+            .bind(&now_str)
+            .bind(next_run.map(|d| d.to_rfc3339()))
+            .bind(p.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("claim due pipeline update failed: {e}")))?;
+        p.last_run_at = Some(now);
+        p.next_run_at = next_run;
+        out.push(p);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit claim due pipelines failed: {e}")))?;
     Ok(out)
 }
 
@@ -523,7 +564,7 @@ pub async fn sqlite_create_pipeline_run(
     .await
     .map_err(|e| BurlError::Store(format!("insert pipeline_run failed: {e}")))?;
 
-    for step in steps {
+    for (step_order, step) in steps.iter().enumerate() {
         let outputs_json =
             serde_json::to_string(&step.outputs).unwrap_or_else(|_| "{}".to_string());
         sqlx::query(
@@ -531,8 +572,8 @@ pub async fn sqlite_create_pipeline_run(
             INSERT INTO pipeline_steps (
                 id, run_id, step_key, step_name, kind, status, job_id,
                 attempt, max_retries, outputs_json, approval_note,
-                approved_by_id, approved_by_name, started_at, finished_at, error_message
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                approved_by_id, approved_by_name, started_at, finished_at, error_message, step_order
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             "#,
         )
         .bind(step.id.to_string())
@@ -551,6 +592,7 @@ pub async fn sqlite_create_pipeline_run(
         .bind(step.started_at.map(|d| d.to_rfc3339()))
         .bind(step.finished_at.map(|d| d.to_rfc3339()))
         .bind(&step.error_message)
+        .bind(step_order as i64)
         .execute(&mut *tx)
         .await
         .map_err(|e| BurlError::Store(format!("insert pipeline_step failed: {e}")))?;
@@ -640,6 +682,10 @@ pub async fn sqlite_mark_interrupted_pipeline_runs(
     message: &str,
 ) -> Result<u64> {
     let now = Utc::now().to_rfc3339();
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| BurlError::Store(format!("begin mark interrupted pipeline_runs failed: {e}")))?;
     let res = sqlx::query(
         r#"
         UPDATE pipeline_runs
@@ -649,10 +695,10 @@ pub async fn sqlite_mark_interrupted_pipeline_runs(
     )
     .bind(&now)
     .bind(message)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BurlError::Store(format!("mark interrupted pipeline_runs failed: {e}")))?;
-    let _ = sqlx::query(
+    sqlx::query(
         r#"
         UPDATE pipeline_steps
         SET status = 'cancelled', finished_at = ?1, error_message = ?2
@@ -661,8 +707,12 @@ pub async fn sqlite_mark_interrupted_pipeline_runs(
     )
     .bind(&now)
     .bind(message)
-    .execute(pool)
-    .await;
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("mark interrupted pipeline_steps failed: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit mark interrupted pipeline_runs failed: {e}")))?;
     Ok(res.rows_affected())
 }
 
@@ -670,7 +720,7 @@ pub async fn sqlite_list_pipeline_steps(
     pool: &SqlitePool,
     run_id: Uuid,
 ) -> Result<Vec<PipelineStepRun>> {
-    let rows = sqlx::query("SELECT * FROM pipeline_steps WHERE run_id = ?1 ORDER BY rowid ASC")
+    let rows = sqlx::query("SELECT * FROM pipeline_steps WHERE run_id = ?1 ORDER BY step_order ASC, id ASC")
         .bind(run_id.to_string())
         .fetch_all(pool)
         .await
@@ -791,14 +841,9 @@ pub async fn pg_upsert_pipeline(
     let def_json = serde_json::to_string(&pipeline.definition)
         .map_err(|e| BurlError::Store(format!("serialize pipeline definition failed: {e}")))?;
 
-    let effective_secret: Option<String> = match webhook_secret_enc {
-        Some(explicit) => explicit.map(ToString::to_string),
-        None => sqlx::query("SELECT webhook_secret_enc FROM pipelines WHERE id = $1")
-            .bind(pipeline.id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| BurlError::Store(format!("lookup pipeline webhook secret failed: {e}")))?
-            .and_then(|r| r.get::<Option<String>, _>("webhook_secret_enc")),
+    let (update_secret_flag, secret_val): (bool, Option<String>) = match webhook_secret_enc {
+        Some(explicit) => (true, explicit.map(ToString::to_string)),
+        None => (false, None),
     };
 
     sqlx::query(
@@ -826,7 +871,7 @@ pub async fn pg_upsert_pipeline(
             schedule_enabled = EXCLUDED.schedule_enabled,
             next_run_at = EXCLUDED.next_run_at,
             webhook_enabled = EXCLUDED.webhook_enabled,
-            webhook_secret_enc = EXCLUDED.webhook_secret_enc,
+            webhook_secret_enc = CASE WHEN $20 THEN EXCLUDED.webhook_secret_enc ELSE pipelines.webhook_secret_enc END,
             visibility = EXCLUDED.visibility,
             updated_at = EXCLUDED.updated_at,
             last_run_at = COALESCE(EXCLUDED.last_run_at, pipelines.last_run_at)
@@ -844,13 +889,14 @@ pub async fn pg_upsert_pipeline(
     .bind(pipeline.schedule_enabled)
     .bind(pipeline.next_run_at.map(|d| d.to_rfc3339()))
     .bind(pipeline.webhook_enabled)
-    .bind(effective_secret)
+    .bind(secret_val)
     .bind(pipeline.visibility.as_str())
     .bind(pipeline.created_by.map(|u| u.to_string()))
     .bind(&pipeline.created_by_name)
     .bind(pipeline.created_at.to_rfc3339())
     .bind(pipeline.updated_at.to_rfc3339())
     .bind(pipeline.last_run_at.map(|d| d.to_rfc3339()))
+    .bind(update_secret_flag)
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("pg upsert pipeline failed: {e}")))?;
@@ -916,6 +962,51 @@ pub async fn pg_list_due_scheduled_pipelines(
     for r in &rows {
         out.push(pg_row_to_pipeline(r)?.0);
     }
+    Ok(out)
+}
+
+/// Atomically claims due scheduled pipelines across HA replicas using `FOR UPDATE SKIP LOCKED`
+/// and advances `next_run_at` before committing so no cron schedule double-fires.
+pub async fn pg_claim_due_scheduled_pipelines(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<Vec<Pipeline>> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| BurlError::Store(format!("pg begin claim due pipelines failed: {e}")))?;
+    let now_str = now.to_rfc3339();
+    let rows = sqlx::query(
+        "SELECT * FROM pipelines WHERE schedule_enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= $1 ORDER BY next_run_at ASC FOR UPDATE SKIP LOCKED",
+    )
+    .bind(&now_str)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg claim due pipelines select failed: {e}")))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let mut p = pg_row_to_pipeline(r)?.0;
+        let next_run = p
+            .schedule_cron
+            .as_deref()
+            .and_then(|expr| CronSchedule::parse(expr).ok())
+            .and_then(|sched| sched.next_after(now));
+        sqlx::query("UPDATE pipelines SET last_run_at = $1, next_run_at = $2 WHERE id = $3")
+            .bind(&now_str)
+            .bind(next_run.map(|d| d.to_rfc3339()))
+            .bind(p.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg claim due pipeline update failed: {e}")))?;
+        p.last_run_at = Some(now);
+        p.next_run_at = next_run;
+        out.push(p);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("pg commit claim due pipelines failed: {e}")))?;
     Ok(out)
 }
 
@@ -988,7 +1079,7 @@ pub async fn pg_create_pipeline_run(
     .await
     .map_err(|e| BurlError::Store(format!("pg insert pipeline_run failed: {e}")))?;
 
-    for step in steps {
+    for (step_order, step) in steps.iter().enumerate() {
         let outputs_json =
             serde_json::to_string(&step.outputs).unwrap_or_else(|_| "{}".to_string());
         sqlx::query(
@@ -996,8 +1087,8 @@ pub async fn pg_create_pipeline_run(
             INSERT INTO pipeline_steps (
                 id, run_id, step_key, step_name, kind, status, job_id,
                 attempt, max_retries, outputs_json, approval_note,
-                approved_by_id, approved_by_name, started_at, finished_at, error_message
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                approved_by_id, approved_by_name, started_at, finished_at, error_message, step_order
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
             "#,
         )
         .bind(step.id.to_string())
@@ -1016,6 +1107,7 @@ pub async fn pg_create_pipeline_run(
         .bind(step.started_at.map(|d| d.to_rfc3339()))
         .bind(step.finished_at.map(|d| d.to_rfc3339()))
         .bind(&step.error_message)
+        .bind(step_order as i32)
         .execute(&mut *tx)
         .await
         .map_err(|e| BurlError::Store(format!("pg insert pipeline_step failed: {e}")))?;
@@ -1099,6 +1191,10 @@ pub async fn pg_update_pipeline_run_status(
 
 pub async fn pg_mark_interrupted_pipeline_runs(pool: &PgPool, message: &str) -> Result<u64> {
     let now = Utc::now().to_rfc3339();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| BurlError::Store(format!("pg begin mark interrupted pipeline_runs failed: {e}")))?;
     let res = sqlx::query(
         r#"
         UPDATE pipeline_runs
@@ -1108,10 +1204,10 @@ pub async fn pg_mark_interrupted_pipeline_runs(pool: &PgPool, message: &str) -> 
     )
     .bind(&now)
     .bind(message)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BurlError::Store(format!("pg mark interrupted pipeline_runs failed: {e}")))?;
-    let _ = sqlx::query(
+    sqlx::query(
         r#"
         UPDATE pipeline_steps
         SET status = 'cancelled', finished_at = $1, error_message = $2
@@ -1120,13 +1216,17 @@ pub async fn pg_mark_interrupted_pipeline_runs(pool: &PgPool, message: &str) -> 
     )
     .bind(&now)
     .bind(message)
-    .execute(pool)
-    .await;
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg mark interrupted pipeline_steps failed: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("pg commit mark interrupted pipeline_runs failed: {e}")))?;
     Ok(res.rows_affected())
 }
 
 pub async fn pg_list_pipeline_steps(pool: &PgPool, run_id: Uuid) -> Result<Vec<PipelineStepRun>> {
-    let rows = sqlx::query("SELECT * FROM pipeline_steps WHERE run_id = $1 ORDER BY id ASC")
+    let rows = sqlx::query("SELECT * FROM pipeline_steps WHERE run_id = $1 ORDER BY step_order ASC, id ASC")
         .bind(run_id.to_string())
         .fetch_all(pool)
         .await

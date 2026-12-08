@@ -5,11 +5,11 @@ use burl_agent::native::{detect_native_provider, LlmProvider, NativeProviderConf
 use burl_agent::plugin::resolve_plugin_binary;
 use burl_agent::resolve_binary;
 use burl_core::{
-    default_policy_rules, validate_runtime_plugin, validate_runtime_plugin_id, ActorContext,
-    AgentKind, BurlError, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
-    McpServerRuntimeConfig,
+    default_policy_rules, is_blocked_child_env, is_cloud_metadata_ip, scrub_std_command_env,
+    validate_runtime_plugin, validate_runtime_plugin_id, ActorContext, AgentKind, BurlError,
+    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpServerRuntimeConfig,
     McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
-    RuntimePluginPublic, SpendLimitsConfig, CONTROL_PLANE_SECRET_ENVS,
+    RuntimePluginPublic, SpendLimitsConfig,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -42,20 +42,33 @@ pub struct SecretBox {
     key: LessSafeKey,
     rng: SystemRandom,
     source_label: &'static str,
+    raw_secret_for_redactor: String,
 }
 
 impl SecretBox {
     pub fn from_env_or_data_dir(explicit_key: Option<&str>, data_dir: &Path) -> Result<Self> {
-        let (key_bytes, source_label) = if let Some(raw) =
+        let (key_bytes, source_label, raw_secret) = if let Some(raw) =
             explicit_key.map(str::trim).filter(|s| !s.is_empty())
         {
             let d = digest(&SHA256, raw.as_bytes());
             let mut arr = [0u8; 32];
             arr.copy_from_slice(d.as_ref());
-            (arr, "env")
+            (arr, "env", raw.to_string())
         } else {
             let key_path = data_dir.join(".burl-master.key");
+            warn!(
+                key_file = %key_path.display(),
+                "BURL_ENCRYPTION_KEY is not set; using local data-dir master key file. Set BURL_ENCRYPTION_KEY in production!"
+            );
             let raw = if key_path.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &key_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
                 std::fs::read_to_string(&key_path)
                     .map_err(|e| BurlError::Store(format!("failed to read master key: {e}")))?
             } else {
@@ -69,10 +82,11 @@ impl SecretBox {
                 write_restricted_file(&key_path, encoded.as_bytes(), 0o600)?;
                 encoded
             };
-            let d = digest(&SHA256, raw.trim().as_bytes());
+            let trimmed = raw.trim().to_string();
+            let d = digest(&SHA256, trimmed.as_bytes());
             let mut arr = [0u8; 32];
             arr.copy_from_slice(d.as_ref());
-            (arr, "data-dir-keyfile")
+            (arr, "data-dir-keyfile", trimmed)
         };
 
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
@@ -81,6 +95,7 @@ impl SecretBox {
             key: LessSafeKey::new(unbound),
             rng: SystemRandom::new(),
             source_label,
+            raw_secret_for_redactor: raw_secret,
         })
     }
 
@@ -89,6 +104,17 @@ impl SecretBox {
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<String> {
+        self.encrypt_raw(plaintext, "v1:", Aad::from(&[][..]))
+    }
+
+    /// Encrypts `plaintext` bound to explicit `(namespace, record_key)` Associated Authenticated Data
+    /// (`v2:` format) so ciphertexts cannot be transplanted between settings records.
+    pub fn encrypt_with_aad(&self, plaintext: &str, namespace: &str, key: &str) -> Result<String> {
+        let aad_bytes = format!("{namespace}:{key}");
+        self.encrypt_raw(plaintext, "v2:", Aad::from(aad_bytes.as_bytes()))
+    }
+
+    fn encrypt_raw(&self, plaintext: &str, prefix: &str, aad: Aad<&[u8]>) -> Result<String> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
@@ -96,21 +122,38 @@ impl SecretBox {
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = plaintext.as_bytes().to_vec();
         self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+            .seal_in_place_append_tag(nonce, aad, &mut in_out)
             .map_err(|_| BurlError::Store("failed to encrypt secret".to_string()))?;
 
         let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
         combined.extend_from_slice(&nonce_bytes);
         combined.extend_from_slice(&in_out);
-        Ok(format!("v1:{}", BASE64.encode(combined)))
+        Ok(format!("{prefix}{}", BASE64.encode(combined)))
     }
 
     pub fn decrypt(&self, encoded: &str) -> Result<String> {
         let rest = encoded.strip_prefix("v1:").ok_or_else(|| {
             BurlError::Store("unsupported encrypted secret format".to_string())
         })?;
+        self.decrypt_raw(rest, Aad::from(&[][..]))
+    }
+
+    pub fn decrypt_with_aad(&self, encoded: &str, namespace: &str, key: &str) -> Result<String> {
+        if let Some(rest) = encoded.strip_prefix("v2:") {
+            let aad_bytes = format!("{namespace}:{key}");
+            self.decrypt_raw(rest, Aad::from(aad_bytes.as_bytes()))
+        } else if let Some(rest) = encoded.strip_prefix("v1:") {
+            self.decrypt_raw(rest, Aad::from(&[][..]))
+        } else {
+            Err(BurlError::Store(
+                "unsupported encrypted secret format".to_string(),
+            ))
+        }
+    }
+
+    fn decrypt_raw(&self, b64: &str, aad: Aad<&[u8]>) -> Result<String> {
         let mut raw = BASE64
-            .decode(rest)
+            .decode(b64)
             .map_err(|e| BurlError::Store(format!("corrupt base64 secret: {e}")))?;
         if raw.len() <= NONCE_LEN {
             return Err(BurlError::Store(
@@ -123,7 +166,7 @@ impl SecretBox {
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let plaintext = self
             .key
-            .open_in_place(nonce, Aad::empty(), &mut raw[NONCE_LEN..])
+            .open_in_place(nonce, aad, &mut raw[NONCE_LEN..])
             .map_err(|_| {
                 BurlError::Store(
                     "failed to decrypt stored secret (check BURL_ENCRYPTION_KEY)".to_string(),
@@ -138,7 +181,7 @@ fn write_restricted_file(path: &Path, content: &[u8], _mode: u32) -> Result<()> 
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -147,6 +190,7 @@ fn write_restricted_file(path: &Path, content: &[u8], _mode: u32) -> Result<()> 
             .open(path)?;
         file.write_all(content)?;
         file.flush()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(_mode))?;
     }
     #[cfg(not(unix))]
     {
@@ -455,6 +499,7 @@ pub struct SettingsService {
     redactor: Arc<SecretRedactor>,
     http: reqwest::Client,
     plugins_dir: Option<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
 }
 
 impl SettingsService {
@@ -465,8 +510,11 @@ impl SettingsService {
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| BurlError::Store(format!("settings http client failed: {e}")))?;
+
+        redactor.register_secret(&secret_box.raw_secret_for_redactor);
 
         let svc = Self {
             store,
@@ -474,6 +522,7 @@ impl SettingsService {
             redactor,
             http,
             plugins_dir: None,
+            allowed_roots: Vec::new(),
         };
         svc.register_all_secrets_into_redactor().await;
         Ok(svc)
@@ -482,6 +531,15 @@ impl SettingsService {
     pub fn with_plugins_dir(mut self, dir: PathBuf) -> Self {
         self.plugins_dir = Some(dir);
         self
+    }
+
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_roots = roots;
+        self
+    }
+
+    pub fn redact_str(&self, input: &str) -> String {
+        self.redactor.redact_str(input)
     }
 
     pub fn encryption_source(&self) -> &'static str {
@@ -499,23 +557,44 @@ impl SettingsService {
         Ok(plain)
     }
 
+    pub fn encrypt_secret_with_aad(
+        &self,
+        plaintext: &str,
+        namespace: &str,
+        key: &str,
+    ) -> Result<String> {
+        self.redactor.register_secret(plaintext);
+        self.secret_box.encrypt_with_aad(plaintext, namespace, key)
+    }
+
+    pub fn decrypt_secret_with_aad(
+        &self,
+        ciphertext: &str,
+        namespace: &str,
+        key: &str,
+    ) -> Result<String> {
+        let plain = self.secret_box.decrypt_with_aad(ciphertext, namespace, key)?;
+        self.redactor.register_secret(&plain);
+        Ok(plain)
+    }
+
     /// Loads all stored secrets on startup and registers them into `SecretRedactor`
     /// so they can never leak into logs, timelines, checkpoints, or webhooks.
     async fn register_all_secrets_into_redactor(&self) {
         if let Ok(rows) = self.store.list_settings(NS_GIT_CREDENTIALS).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&json_str) {
-                    if let Ok(plain) = self.secret_box.decrypt(&rec.secret_enc) {
+                    if let Ok(plain) = self.secret_box.decrypt_with_aad(&rec.secret_enc, NS_GIT_CREDENTIALS, &key) {
                         self.redactor.register_secret(&plain);
                     }
                 }
             }
         }
         if let Ok(rows) = self.store.list_settings(NS_MODEL_PROVIDERS).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<ModelProviderStored>(&json_str) {
                     if let Some(enc) = rec.api_key_enc.as_deref() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &key) {
                             self.redactor.register_secret(&plain);
                         }
                     }
@@ -523,10 +602,10 @@ impl SettingsService {
             }
         }
         if let Ok(rows) = self.store.list_settings(NS_RUNTIME_CONFIGS).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<RuntimeConfigStored>(&json_str) {
                     for enc in rec.secret_env_enc.values() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_RUNTIME_CONFIGS, &key) {
                             self.redactor.register_secret(&plain);
                         }
                     }
@@ -534,15 +613,15 @@ impl SettingsService {
             }
         }
         if let Ok(rows) = self.store.list_settings(NS_MCP_SERVERS).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<McpServerStored>(&json_str) {
                     if let Some(enc) = rec.auth_header_enc.as_deref() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_MCP_SERVERS, &key) {
                             self.redactor.register_secret(&plain);
                         }
                     }
                     for enc in rec.secret_env_enc.values() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_MCP_SERVERS, &key) {
                             self.redactor.register_secret(&plain);
                         }
                     }
@@ -550,10 +629,10 @@ impl SettingsService {
             }
         }
         if let Ok(rows) = self.store.list_settings(NS_KNOWLEDGE_SOURCES).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<KnowledgeSourceStored>(&json_str) {
                     if let Some(enc) = rec.api_key_enc.as_deref() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_KNOWLEDGE_SOURCES, &key) {
                             self.redactor.register_secret(&plain);
                         }
                     }
@@ -561,12 +640,41 @@ impl SettingsService {
             }
         }
         if let Ok(rows) = self.store.list_settings(NS_RUNTIME_PLUGINS).await {
-            for (_, json_str) in rows {
+            for (key, json_str) in rows {
                 if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&json_str) {
                     for enc in rec.secret_env_enc.values() {
-                        if let Ok(plain) = self.secret_box.decrypt(enc) {
+                        if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_RUNTIME_PLUGINS, &key) {
                             self.redactor.register_secret(&plain);
                         }
+                    }
+                }
+            }
+        }
+        // Also register Forge webhook secrets, WebPush VAPID/subscription secrets, and Pipeline webhook secrets
+        for (ns, fields) in [
+            ("forge_integrations", &["secret_enc"][..]),
+            ("webpush_vapid", &["private_pkcs8_enc"][..]),
+            ("push_subscriptions", &["p256dh_enc", "auth_enc"][..]),
+        ] {
+            if let Ok(rows) = self.store.list_settings(ns).await {
+                for (key, json_str) in rows {
+                    if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
+                        for field in fields {
+                            if let Some(enc) = val.get(*field).and_then(Value::as_str) {
+                                if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, ns, &key) {
+                                    self.redactor.register_secret(&plain);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(pipes) = self.store.list_pipelines().await {
+            for pipe in pipes {
+                if let Ok(Some((_, Some(enc)))) = self.store.get_pipeline(pipe.id).await {
+                    if let Ok(plain) = self.secret_box.decrypt(&enc) {
+                        self.redactor.register_secret(&plain);
                     }
                 }
             }
@@ -691,7 +799,7 @@ impl SettingsService {
         {
             Some(plain) => {
                 self.redactor.register_secret(plain);
-                self.secret_box.encrypt(plain)?
+                self.secret_box.encrypt_with_aad(plain, NS_GIT_CREDENTIALS, &id)?
             }
             None => existing
                 .as_ref()
@@ -812,7 +920,7 @@ impl SettingsService {
             return Ok(None);
         };
 
-        let secret = self.secret_box.decrypt(&cred.secret_enc)?;
+        let secret = self.secret_box.decrypt_with_aad(&cred.secret_enc, NS_GIT_CREDENTIALS, &cred.id)?;
         self.redactor.register_secret(&secret);
         let nonce = Uuid::new_v4();
 
@@ -902,14 +1010,13 @@ impl SettingsService {
             list.iter()
                 .copied()
                 .find(|c| c.host == host_clean)
-                .or_else(|| list.iter().copied().find(|c| c.host == "*"))
                 .cloned()
         };
 
         let Some(cred) = find_match(&personal).or_else(|| find_match(&global)) else {
             return Ok(None);
         };
-        let token = self.secret_box.decrypt(&cred.secret_enc)?;
+        let token = self.secret_box.decrypt_with_aad(&cred.secret_enc, NS_GIT_CREDENTIALS, &cred.id)?;
         self.redactor.register_secret(&token);
         Ok(Some((token, cred.username.clone())))
     }
@@ -975,7 +1082,7 @@ impl SettingsService {
             Some("") => existing.as_ref().and_then(|e| e.api_key_enc.clone()),
             Some(plain) => {
                 self.redactor.register_secret(plain);
-                Some(self.secret_box.encrypt(plain)?)
+                Some(self.secret_box.encrypt_with_aad(plain, NS_MODEL_PROVIDERS, &id)?)
             }
             None => existing.as_ref().and_then(|e| e.api_key_enc.clone()),
         };
@@ -1042,8 +1149,26 @@ impl SettingsService {
         &self,
         rec: &ModelProviderStored,
     ) -> std::result::Result<Vec<String>, String> {
+        if let Ok(parsed) = reqwest::Url::parse(&rec.base_url) {
+            if let Some(host) = parsed.host_str() {
+                if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                    if is_cloud_metadata_ip(ip) {
+                        return Err("refusing to contact cloud metadata IP".to_string());
+                    }
+                } else if let Ok(addrs) = tokio::net::lookup_host((
+                    host,
+                    parsed.port_or_known_default().unwrap_or(443),
+                ))
+                .await
+                {
+                    if addrs.into_iter().any(|a| is_cloud_metadata_ip(a.ip())) {
+                        return Err("provider host resolved to cloud metadata IP".to_string());
+                    }
+                }
+            }
+        }
         let api_key = match rec.api_key_enc.as_deref() {
-            Some(enc) => self.secret_box.decrypt(enc).ok(),
+            Some(enc) => self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &rec.id).ok(),
             None => None,
         };
 
@@ -1264,7 +1389,7 @@ impl SettingsService {
         let api_key = rec
             .api_key_enc
             .as_deref()
-            .and_then(|enc| self.secret_box.decrypt(enc).ok())
+            .and_then(|enc| self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &rec.id).ok())
             .unwrap_or_else(|| {
                 if rec.kind == ModelProviderKind::Ollama {
                     "ollama".to_string()
@@ -1453,19 +1578,19 @@ impl SettingsService {
             if clean_k.is_empty() || clean_v.is_empty() {
                 continue;
             }
-            if CONTROL_PLANE_SECRET_ENVS.contains(&clean_k.as_str()) {
+            if is_blocked_child_env(&clean_k) {
                 return Err(BurlError::InvalidRequest(format!(
                     "cannot override control-plane secret '{clean_k}'"
                 )));
             }
             self.redactor.register_secret(&clean_v);
-            secret_env_enc.insert(clean_k, self.secret_box.encrypt(&clean_v)?);
+            secret_env_enc.insert(clean_k, self.secret_box.encrypt_with_aad(&clean_v, NS_RUNTIME_CONFIGS, key)?);
         }
 
         let mut clean_env = BTreeMap::new();
         for (k, v) in req.env_vars {
             let ck = k.trim().to_string();
-            if ck.is_empty() || CONTROL_PLANE_SECRET_ENVS.contains(&ck.as_str()) {
+            if ck.is_empty() || is_blocked_child_env(&ck) {
                 continue;
             }
             clean_env.insert(ck, v);
@@ -1522,7 +1647,7 @@ impl SettingsService {
         let rec: RuntimeConfigStored = serde_json::from_str(&raw).ok()?;
         let mut env_vars = rec.env_vars;
         for (k, enc) in rec.secret_env_enc {
-            match self.secret_box.decrypt(&enc) {
+            match self.secret_box.decrypt_with_aad(&enc, NS_RUNTIME_CONFIGS, kind.as_str()) {
                 Ok(plain) => {
                     self.redactor.register_secret(&plain);
                     env_vars.insert(k, plain);
@@ -1568,9 +1693,7 @@ impl SettingsService {
             });
         };
         let mut cmd = Command::new(&program);
-        for k in CONTROL_PLANE_SECRET_ENVS {
-            cmd.env_remove(k);
-        }
+        scrub_std_command_env(cmd.as_std_mut());
         if let Some(c) = &cfg {
             for (k, v) in &c.env_vars {
                 cmd.env(k, v);
@@ -1752,6 +1875,7 @@ impl SettingsService {
         &self,
         plugin_id: &str,
         repo_root: Option<&Path>,
+        allow_repo_local: bool,
     ) -> Option<ResolvedRuntimePlugin> {
         let normalized = validate_runtime_plugin_id(plugin_id).ok()?;
 
@@ -1763,7 +1887,7 @@ impl SettingsService {
             if let Ok(rec) = serde_json::from_str::<RuntimePluginStored>(&raw) {
                 let mut secret_env_vars = BTreeMap::new();
                 for (k, enc) in rec.secret_env_enc {
-                    match self.secret_box.decrypt(&enc) {
+                    match self.secret_box.decrypt_with_aad(&enc, NS_RUNTIME_PLUGINS, &normalized) {
                         Ok(plain) => {
                             self.redactor.register_secret(&plain);
                             secret_env_vars.insert(k, plain);
@@ -1792,16 +1916,18 @@ impl SettingsService {
             }
         }
 
-        if let Some(repo) = repo_root {
-            let repo_plugins = repo.join(".burl").join("runtimes");
-            if let Some(def) = Self::load_runtime_plugins_from_dir(&repo_plugins)
-                .into_iter()
-                .find(|d| d.id == normalized)
-            {
-                return Some(ResolvedRuntimePlugin {
-                    def,
-                    secret_env_vars: BTreeMap::new(),
-                });
+        if allow_repo_local {
+            if let Some(repo) = repo_root {
+                let repo_plugins = repo.join(".burl").join("runtimes");
+                if let Some(def) = Self::load_runtime_plugins_from_dir(&repo_plugins)
+                    .into_iter()
+                    .find(|d| d.id == normalized)
+                {
+                    return Some(ResolvedRuntimePlugin {
+                        def,
+                        secret_env_vars: BTreeMap::new(),
+                    });
+                }
             }
         }
 
@@ -1858,9 +1984,7 @@ impl SettingsService {
             .filter(|(k, _)| {
                 let key = k.trim();
                 !key.is_empty()
-                    && !CONTROL_PLANE_SECRET_ENVS
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(key))
+                    && !is_blocked_child_env(key)
             })
             .map(|(k, v)| (k.trim().to_string(), v))
             .collect();
@@ -1883,15 +2007,13 @@ impl SettingsService {
             if key.is_empty() || val.is_empty() {
                 continue;
             }
-            if CONTROL_PLANE_SECRET_ENVS
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(&key))
+            if is_blocked_child_env(&key)
             {
                 return Err(BurlError::InvalidRequest(format!(
                     "environment variable '{key}' is reserved for control-plane security"
                 )));
             }
-            secret_env_enc.insert(key, self.secret_box.encrypt(val)?);
+            secret_env_enc.insert(key, self.secret_box.encrypt_with_aad(val, NS_RUNTIME_PLUGINS, &def.id)?);
             self.redactor.register_secret(val);
         }
 
@@ -1984,7 +2106,7 @@ impl SettingsService {
 
     pub async fn test_runtime_plugin(&self, id: &str) -> Result<RuntimePluginTestResult> {
         let normalized = validate_runtime_plugin_id(id)?;
-        let Some(resolved) = self.resolve_runtime_plugin(&normalized, None).await else {
+        let Some(resolved) = self.resolve_runtime_plugin(&normalized, None, false).await else {
             return Err(BurlError::InvalidRequest(format!(
                 "runtime plugin '{normalized}' not found"
             )));
@@ -2005,9 +2127,7 @@ impl SettingsService {
         let bin_str = bin_path.display().to_string();
 
         let mut cmd = Command::new(&bin_path);
-        for k in CONTROL_PLANE_SECRET_ENVS {
-            cmd.env_remove(k);
-        }
+        scrub_std_command_env(cmd.as_std_mut());
         for (k, v) in &resolved.def.env_vars {
             cmd.env(k, v);
         }
@@ -2147,7 +2267,7 @@ impl SettingsService {
                 let slug = slugify_id(&p.name);
                 let mut opts = json!({ "baseURL": ensure_v1_url(&p.base_url, p.kind) });
                 if let Some(enc) = p.api_key_enc.as_deref() {
-                    if let Ok(plain) = self.secret_box.decrypt(enc) {
+                    if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &p.id) {
                         opts["apiKey"] = json!(plain);
                     }
                 }
@@ -2182,7 +2302,7 @@ impl SettingsService {
                 let api_key = p
                     .api_key_enc
                     .as_deref()
-                    .and_then(|enc| self.secret_box.decrypt(enc).ok())
+                    .and_then(|enc| self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &p.id).ok())
                     .unwrap_or_else(|| "local".to_string());
                 let models = match p.default_model.as_deref() {
                     Some(dm) => json!([{ "id": dm }]),
@@ -2379,18 +2499,18 @@ impl SettingsService {
         }
         for (k, v) in &req.secret_env {
             let key = k.trim();
-            if key.is_empty() || CONTROL_PLANE_SECRET_ENVS.contains(&key) {
+            if key.is_empty() || is_blocked_child_env(key) {
                 continue;
             }
             if !v.is_empty() {
-                secret_env_enc.insert(key.to_string(), self.encrypt_secret(v)?);
+                secret_env_enc.insert(key.to_string(), self.encrypt_secret_with_aad(v, NS_MCP_SERVERS, &id)?);
             }
         }
 
         let auth_header_enc = if req.clear_auth_header {
             None
         } else if let Some(val) = req.auth_header.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(self.encrypt_secret(val)?)
+            Some(self.encrypt_secret_with_aad(val, NS_MCP_SERVERS, &id)?)
         } else {
             existing.as_ref().and_then(|e| e.auth_header_enc.clone())
         };
@@ -2398,7 +2518,7 @@ impl SettingsService {
         let env: std::collections::HashMap<String, String> = req
             .env
             .into_iter()
-            .filter(|(k, _)| !k.trim().is_empty() && !CONTROL_PLANE_SECRET_ENVS.contains(&k.trim()))
+            .filter(|(k, _)| !k.trim().is_empty() && !is_blocked_child_env(k.trim()))
             .map(|(k, v)| (k.trim().to_string(), v))
             .collect();
 
@@ -2431,14 +2551,14 @@ impl SettingsService {
     fn mcp_stored_to_runtime(&self, rec: &McpServerStored) -> McpServerRuntimeConfig {
         let mut env = rec.env.clone();
         for (k, enc) in &rec.secret_env_enc {
-            if let Ok(plain) = self.decrypt_secret(enc) {
+            if let Ok(plain) = self.decrypt_secret_with_aad(enc, NS_MCP_SERVERS, &rec.id) {
                 env.insert(k.clone(), plain);
             }
         }
         let auth_header = rec
             .auth_header_enc
             .as_deref()
-            .and_then(|enc| self.decrypt_secret(enc).ok());
+            .and_then(|enc| self.decrypt_secret_with_aad(enc, NS_MCP_SERVERS, &rec.id).ok());
         McpServerRuntimeConfig {
             id: rec.id.clone(),
             name: rec.name.clone(),
@@ -2557,7 +2677,7 @@ impl SettingsService {
         let api_key_enc = if req.clear_api_key {
             None
         } else if let Some(val) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(self.encrypt_secret(val)?)
+            Some(self.encrypt_secret_with_aad(val, NS_KNOWLEDGE_SOURCES, &id)?)
         } else {
             existing.as_ref().and_then(|e| e.api_key_enc.clone())
         };
@@ -2622,13 +2742,33 @@ impl SettingsService {
                 })
             }
             KnowledgeSourceKind::LocalDocs => {
-                let p = rec.endpoint.as_deref().unwrap_or("");
-                let exists = !p.is_empty() && Path::new(p).exists();
+                let p = rec.endpoint.as_deref().unwrap_or("").trim();
+                let canon = if p.is_empty() {
+                    None
+                } else {
+                    std::fs::canonicalize(p).ok()
+                };
+                let allowed = match (&canon, self.allowed_roots.is_empty()) {
+                    (Some(c), false) => self.allowed_roots.iter().any(|root| {
+                        let r = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                        c.starts_with(&r)
+                    }),
+                    (Some(c), true) => {
+                        let s = c.to_string_lossy();
+                        !["/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/run"]
+                            .iter()
+                            .any(|f| s == *f || s.starts_with(&format!("{f}/")))
+                    }
+                    (None, _) => false,
+                };
+                let ok = canon.is_some() && allowed;
                 Ok(IntegrationTestResult {
-                    ok: exists,
+                    ok,
                     latency_ms: started.elapsed().as_millis() as u64,
-                    message: if exists {
+                    message: if ok {
                         format!("Local docs path '{}' is accessible", p)
+                    } else if canon.is_some() {
+                        "Local docs path is outside allowed roots".to_string()
                     } else {
                         format!("Local docs path '{}' does not exist", p)
                     },
@@ -2659,6 +2799,31 @@ impl SettingsService {
                         message: "Endpoint must start with http:// or https://".to_string(),
                     });
                 }
+                if let Ok(parsed) = reqwest::Url::parse(base) {
+                    if let Some(host) = parsed.host_str() {
+                        let blocked = if let Ok(ip) =
+                            host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+                        {
+                            is_cloud_metadata_ip(ip)
+                        } else if let Ok(addrs) = tokio::net::lookup_host((
+                            host,
+                            parsed.port_or_known_default().unwrap_or(443),
+                        ))
+                        .await
+                        {
+                            addrs.into_iter().any(|a| is_cloud_metadata_ip(a.ip()))
+                        } else {
+                            false
+                        };
+                        if blocked {
+                            return Ok(IntegrationTestResult {
+                                ok: false,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                message: "Refusing to probe cloud metadata endpoint".to_string(),
+                            });
+                        }
+                    }
+                }
                 let probe_url = match rec.kind {
                     KnowledgeSourceKind::Qdrant => format!("{base}/collections"),
                     KnowledgeSourceKind::Weaviate => format!("{base}/v1/.well-known/ready"),
@@ -2666,7 +2831,7 @@ impl SettingsService {
                 };
                 let mut req = self.http.get(&probe_url);
                 if let Some(enc) = rec.api_key_enc.as_deref() {
-                    if let Ok(key) = self.decrypt_secret(enc) {
+                    if let Ok(key) = self.decrypt_secret_with_aad(enc, NS_KNOWLEDGE_SOURCES, &rec.id) {
                         match rec.kind {
                             KnowledgeSourceKind::Qdrant => req = req.header("api-key", key),
                             _ => req = req.header("Authorization", format!("Bearer {key}")),
@@ -2746,7 +2911,7 @@ impl SettingsService {
                 env.insert(format!("{env_prefix}_EMBEDDING_MODEL"), emb.clone());
             }
             if let Some(enc) = ks.api_key_enc.as_deref() {
-                if let Ok(plain) = self.decrypt_secret(enc) {
+                if let Ok(plain) = self.decrypt_secret_with_aad(enc, NS_KNOWLEDGE_SOURCES, &ks.id) {
                     env.insert(format!("{env_prefix}_API_KEY"), plain);
                 }
             }
@@ -2778,7 +2943,7 @@ impl SettingsService {
                 env.insert(format!("{env_prefix}_URL"), url.clone());
             }
             if let Some(enc) = mcp.auth_header_enc.as_deref() {
-                if let Ok(plain) = self.decrypt_secret(enc) {
+                if let Ok(plain) = self.decrypt_secret_with_aad(enc, NS_MCP_SERVERS, &mcp.id) {
                     env.insert(format!("{env_prefix}_AUTH_HEADER"), plain);
                 }
             }
@@ -2786,7 +2951,7 @@ impl SettingsService {
                 env.insert(k.clone(), v.clone());
             }
             for (k, enc) in &mcp.secret_env_enc {
-                if let Ok(plain) = self.decrypt_secret(enc) {
+                if let Ok(plain) = self.decrypt_secret_with_aad(enc, NS_MCP_SERVERS, &mcp.id) {
                     env.insert(k.clone(), plain);
                 }
             }
@@ -3188,7 +3353,7 @@ version_args: ["v1.0.0"]
             .unwrap();
         assert!(!raw_db.contains("sk-plugin-secret-999888777"));
 
-        let resolved = svc.resolve_runtime_plugin("my-codex", None).await.unwrap();
+        let resolved = svc.resolve_runtime_plugin("my-codex", None, false).await.unwrap();
         assert_eq!(
             resolved.secret_env_vars.get("OPENAI_API_KEY").map(String::as_str),
             Some("sk-plugin-secret-999888777")
@@ -3199,6 +3364,35 @@ version_args: ["v1.0.0"]
         assert_eq!(test_res.version_output.as_deref(), Some("v1.0.0"));
 
         assert!(svc.delete_runtime_plugin("my-codex").await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_box_aad_rejects_cross_record_transplantation() {
+        let dir = std::env::temp_dir().join(format!("burl-aad-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sb = SecretBox::from_env_or_data_dir(None, &dir).unwrap();
+
+        let ct_v2 = sb
+            .encrypt_with_aad("super-secret-value", NS_GIT_CREDENTIALS, "cred-1")
+            .unwrap();
+        assert!(ct_v2.starts_with("v2:"));
+        assert_eq!(
+            sb.decrypt_with_aad(&ct_v2, NS_GIT_CREDENTIALS, "cred-1").unwrap(),
+            "super-secret-value"
+        );
+        // Transplanting to another key or namespace must fail authentication
+        assert!(sb.decrypt_with_aad(&ct_v2, NS_GIT_CREDENTIALS, "cred-2").is_err());
+        assert!(sb.decrypt_with_aad(&ct_v2, NS_MODEL_PROVIDERS, "cred-1").is_err());
+
+        // Legacy v1 ciphertexts remain readable through decrypt_with_aad
+        let ct_v1 = sb.encrypt("legacy-secret").unwrap();
+        assert!(ct_v1.starts_with("v1:"));
+        assert_eq!(
+            sb.decrypt_with_aad(&ct_v1, NS_GIT_CREDENTIALS, "any-key").unwrap(),
+            "legacy-secret"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

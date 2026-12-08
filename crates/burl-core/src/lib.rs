@@ -36,12 +36,13 @@ pub use job::{
     RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
 };
 pub use pipeline::{
-    render_step_prompt, starter_pipeline_templates, topological_layers,
-    validate_pipeline_definition, ArtifactStorageKind, CronSchedule, EdgeCondition,
-    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpServerRuntimeConfig, McpTransport, Pipeline,
-    PipelineArtifact, PipelineDefinition, PipelineRun, PipelineRunDetail, PipelineRunStatus,
-    PipelineStarterTemplate, PipelineStepDef, PipelineStepKind, PipelineStepRun,
-    PipelineStepStatus, PipelineTriggerKind, StepDependency, StepResources,
+    render_step_prompt, render_step_prompt_for_agent, starter_pipeline_templates,
+    topological_layers, validate_pipeline_definition, ArtifactStorageKind, CronSchedule,
+    EdgeCondition, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
+    McpServerRuntimeConfig, McpTransport, Pipeline, PipelineArtifact, PipelineDefinition,
+    PipelineRun, PipelineRunDetail, PipelineRunStatus, PipelineStarterTemplate, PipelineStepDef,
+    PipelineStepKind, PipelineStepRun, PipelineStepStatus, PipelineTriggerKind, StepDependency,
+    StepResources,
 };
 pub use plugin::{
     starter_runtime_plugins, validate_runtime_plugin, validate_runtime_plugin_id, RuntimePluginDef,
@@ -52,7 +53,12 @@ pub use runner::{
     RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess, WorkspaceHandle,
 };
 pub use security::{
-    constant_time_eq, validate_git_ref_name, validate_model_name, CONTROL_PLANE_SECRET_ENVS,
+    constant_time_eq, csv_escape_safe, hex_encode, is_blocked_child_env, is_blocked_ssrf_hostname,
+    is_blocked_ssrf_ip, is_blocked_ssrf_v4, is_blocked_ssrf_v6, is_cloud_metadata_ip,
+    is_control_plane_secret_env, normalize_lexical_rel_path, path_contains_git_component,
+    percent_encode_component, scrub_std_command_env, shell_single_quote,
+    validate_container_image_ref, validate_env_key, validate_git_ref_name, validate_model_name,
+    CONTROL_PLANE_SECRET_ENVS, DANGEROUS_CHILD_ENV_VARS,
 };
 pub use webpush::{
     CreatePushSubscriptionRequest, PushSubscriptionKeys, PushSubscriptionPublic,

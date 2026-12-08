@@ -244,7 +244,10 @@ impl PostgresStore {
                             .await
                         {
                             warn!(error = %e, "failed to subscribe to PostgreSQL LISTEN channels");
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
                             backoff_ms = (backoff_ms * 2).min(5_000);
                             continue;
                         }
@@ -256,7 +259,11 @@ impl PostgresStore {
                         );
 
                         loop {
-                            match listener.recv().await {
+                            let recv_res = tokio::select! {
+                                _ = tx.closed() => return,
+                                res = listener.recv() => res,
+                            };
+                            match recv_res {
                                 Ok(notif) => {
                                     let Some(parsed) =
                                         parse_pg_notification(notif.channel(), notif.payload())
@@ -565,6 +572,64 @@ impl PostgresStore {
         self.get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))
+    }
+
+    pub async fn reset_job_telemetry(
+        &self,
+        job_id: Uuid,
+        turns: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        estimated_cost_usd: Option<f64>,
+    ) -> Result<Job> {
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET turns = $2,
+                input_tokens = $3,
+                output_tokens = $4,
+                estimated_cost_usd = $5
+            WHERE id = $1
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(turns as i32)
+        .bind(input_tokens as i64)
+        .bind(output_tokens as i64)
+        .bind(estimated_cost_usd)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres reset_job_telemetry failed: {e}")))?;
+
+        self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+            .await;
+        self.get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))
+    }
+
+    pub async fn transition_terminal_job_to_queued(&self, job_id: Uuid) -> Result<Option<Job>> {
+        let res = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'queued',
+                finished_at = NULL,
+                exit_code = NULL,
+                error_message = NULL
+            WHERE id = $1 AND status IN ('succeeded', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(job_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres transition_terminal_job_to_queued failed: {e}")))?;
+
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+            .await;
+        self.get_job(job_id).await
     }
 
     pub async fn save_checkpoint(&self, job_id: Uuid, checkpoint_json: &str) -> Result<()> {

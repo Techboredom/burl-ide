@@ -57,13 +57,22 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-pub fn is_https_request(headers: &HeaderMap, public_url: Option<&str>) -> bool {
-    if let Some(proto) = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-    {
-        if proto.trim().eq_ignore_ascii_case("https") {
-            return true;
+/// Determines whether the incoming request arrived over HTTPS.
+/// Only trusts `X-Forwarded-Proto` when the immediate socket peer is a configured trusted proxy.
+pub fn is_https_request(
+    headers: &HeaderMap,
+    public_url: Option<&str>,
+    peer_is_trusted_proxy: bool,
+) -> bool {
+    if peer_is_trusted_proxy {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        {
+            let first = proto.split(',').next().unwrap_or(proto).trim();
+            if first.eq_ignore_ascii_case("https") {
+                return true;
+            }
         }
     }
     if let Some(url) = public_url {

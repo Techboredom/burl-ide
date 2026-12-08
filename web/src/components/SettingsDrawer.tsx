@@ -715,6 +715,9 @@ export function SettingsDrawer({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings and Configuration"
         className="flex h-full w-full max-w-xl flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -1330,6 +1333,8 @@ export function SettingsDrawer({
                   </span>
                   <input
                     type="password"
+                    autoComplete="off"
+                    spellCheck={false}
                     value={provKey}
                     onChange={(e) => setProvKey(e.target.value)}
                     placeholder={
@@ -1915,6 +1920,8 @@ export function SettingsDrawer({
                   {credKind === "https_token" ? (
                     <input
                       type="password"
+                      autoComplete="off"
+                      spellCheck={false}
                       required
                       value={credSecret}
                       onChange={(e) => setCredSecret(e.target.value)}
@@ -1925,6 +1932,8 @@ export function SettingsDrawer({
                     <textarea
                       rows={5}
                       required
+                      autoComplete="off"
+                      spellCheck={false}
                       value={credSecret}
                       onChange={(e) => setCredSecret(e.target.value)}
                       placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}

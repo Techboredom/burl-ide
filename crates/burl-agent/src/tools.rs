@@ -1,15 +1,24 @@
-use burl_core::{path_glob_match, BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::{
+    is_blocked_ssrf_hostname, is_blocked_ssrf_ip as core_is_blocked_ssrf_ip,
+    is_control_plane_secret_env, path_contains_git_component, path_glob_match, BurlError, Result,
+    CONTROL_PLANE_SECRET_ENVS,
+};
 use serde_json::{json, Value};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const MAX_OUTPUT_BYTES: usize = 32_768;
+const MAX_COMMAND_CAPTURE_BYTES: usize = MAX_OUTPUT_BYTES * 2;
 const MAX_GREP_MATCHES: usize = 100;
 const MAX_FIND_RESULTS: usize = 500;
 const DEFAULT_FIND_RESULTS: usize = 200;
+const MAX_WALK_DEPTH: usize = 64;
+const MAX_SYMLINK_DEPTH: usize = 40;
 const COMMAND_TIMEOUT_SECS: u64 = 120;
 const WEB_FETCH_TIMEOUT_SECS: u64 = 25;
 const DEFAULT_WEB_FETCH_BYTES: usize = 24_576;
@@ -34,7 +43,7 @@ fn canonical_root(workspace_root: &Path) -> PathBuf {
 }
 
 /// Resolves `rel_or_abs` ensuring the resulting path is strictly contained
-/// within `workspace_root` (preventing path traversal outside the worktree).
+/// within `workspace_root` (preventing path traversal and dangling symlink escapes).
 pub fn resolve_jailed_path(workspace_root: &Path, input: &str) -> Result<PathBuf> {
     let canonical_root = canonical_root(workspace_root);
 
@@ -45,11 +54,9 @@ pub fn resolve_jailed_path(workspace_root: &Path, input: &str) -> Result<PathBuf
         canonical_root.join(candidate)
     };
 
-    // Normalize lexical components (`..` and `.`) without requiring the file to exist yet
-    let normalized = normalize_lexical(&combined);
-
-    // If an ancestor exists, canonicalize it to catch symlinks escaping the worktree
-    let resolved = canonicalize_nearest(&normalized)?;
+    // Walk component-by-component following symlinks (including dangling symlinks!)
+    // so a dangling symlink targeting an outside path cannot bypass jail checks.
+    let resolved = resolve_with_symlinks(&combined)?;
 
     if !resolved.starts_with(&canonical_root) {
         return Err(BurlError::Agent(format!(
@@ -62,44 +69,115 @@ pub fn resolve_jailed_path(workspace_root: &Path, input: &str) -> Result<PathBuf
     Ok(resolved)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+/// Resolves a writable workspace path, enforcing both workspace containment and
+/// denying any write into `.git` metadata/hooks.
+pub fn ensure_writable_jailed_path(workspace_root: &Path, input: &str) -> Result<PathBuf> {
+    let canonical_root = canonical_root(workspace_root);
+    let resolved = resolve_jailed_path(workspace_root, input)?;
+    ensure_not_git_path(&canonical_root, &resolved)?;
+    Ok(resolved)
 }
 
-fn canonicalize_nearest(path: &Path) -> Result<PathBuf> {
-    if path.exists() {
-        return Ok(std::fs::canonicalize(path)?);
-    }
-    let mut suffix = Vec::new();
-    let mut current = path.to_path_buf();
-    while !current.exists() {
-        let Some(name) = current.file_name() else {
-            return Ok(path.to_path_buf());
-        };
-        suffix.push(name.to_os_string());
-        if !current.pop() {
-            return Ok(path.to_path_buf());
+/// Returns a canonicalized relative path (forward slashes) for policy evaluation.
+pub fn canonical_rel_path_for_policy(workspace_root: &Path, input: &str) -> String {
+    let root = canonical_root(workspace_root);
+    if let Ok(resolved) = resolve_jailed_path(workspace_root, input) {
+        if let Ok(rel) = resolved.strip_prefix(&root) {
+            return rel.to_string_lossy().replace('\\', "/");
         }
     }
-    let mut base = std::fs::canonicalize(&current)?;
-    for part in suffix.into_iter().rev() {
-        base.push(part);
+    burl_core::normalize_lexical_rel_path(input).unwrap_or_else(|_| input.replace('\\', "/"))
+}
+
+fn ensure_not_git_path(canonical_root: &Path, resolved: &Path) -> Result<()> {
+    if let Ok(rel) = resolved.strip_prefix(canonical_root) {
+        if path_contains_git_component(&rel.to_string_lossy()) {
+            return Err(BurlError::Agent(
+                "refusing to modify files inside '.git'".into(),
+            ));
+        }
     }
-    Ok(base)
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+enum PendingComp {
+    Root,
+    Prefix(OsString),
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PendingComp>, path: &Path) {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => comps.push(PendingComp::Prefix(p.as_os_str().to_os_string())),
+            Component::RootDir => comps.push(PendingComp::Root),
+            Component::CurDir => {}
+            Component::ParentDir => comps.push(PendingComp::Parent),
+            Component::Normal(s) => comps.push(PendingComp::Normal(s.to_os_string())),
+        }
+    }
+    for c in comps.into_iter().rev() {
+        queue.push_front(c);
+    }
+}
+
+fn resolve_with_symlinks(path: &Path) -> Result<PathBuf> {
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, path);
+
+    let mut cur = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            PendingComp::Prefix(p) => cur.push(p),
+            PendingComp::Root => cur.push(std::path::MAIN_SEPARATOR_STR),
+            PendingComp::Parent => {
+                cur.pop();
+            }
+            PendingComp::Normal(seg) => {
+                let next = cur.join(&seg);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_SYMLINK_DEPTH {
+                            return Err(BurlError::Agent(format!(
+                                "too many symlink levels while resolving '{}'",
+                                path.display()
+                            )));
+                        }
+                        let target = std::fs::read_link(&next)?;
+                        if target.is_absolute() {
+                            cur = PathBuf::new();
+                        }
+                        push_components_front(&mut queue, &target);
+                    }
+                    Ok(_) => {
+                        cur = next;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        cur = next;
+                    }
+                    Err(e) => {
+                        return Err(BurlError::Io(e));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(cur)
 }
 
 /// Checks whether a directory entry stays strictly inside `canonical_root` (blocking external symlinks).
-fn entry_stays_in_root(canonical_root: &Path, entry: &std::fs::DirEntry) -> Option<(bool, bool)> {
+/// Returns `(is_dir, is_file, is_symlink)`.
+fn entry_stays_in_root(
+    canonical_root: &Path,
+    entry: &std::fs::DirEntry,
+) -> Option<(bool, bool, bool)> {
     let ft = entry.file_type().ok()?;
     if ft.is_symlink() {
         let target = std::fs::canonicalize(entry.path()).ok()?;
@@ -107,13 +185,14 @@ fn entry_stays_in_root(canonical_root: &Path, entry: &std::fs::DirEntry) -> Opti
             return None;
         }
         let meta = std::fs::metadata(&target).ok()?;
-        Some((meta.is_dir(), meta.is_file()))
+        Some((meta.is_dir(), meta.is_file(), true))
     } else {
-        Some((ft.is_dir(), ft.is_file()))
+        Some((ft.is_dir(), ft.is_file(), false))
     }
 }
 
 /// Returns `true` if a tool is strictly read-only and permitted inside delegated sub-agents.
+/// Excludes `web_fetch` (network/policy-gated) and `get_diagnostics` (spawns external compilers).
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
@@ -123,15 +202,13 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "grep_search"
             | "git_status"
             | "git_diff"
-            | "get_diagnostics"
-            | "web_fetch"
     )
 }
 
 /// Returns `true` if a tool is strictly read-only and safe to execute concurrently
-/// in parallel batches within a turn (excluding policy-gated `web_fetch`).
+/// in parallel batches within a turn.
 pub fn is_parallel_read_only_tool(name: &str) -> bool {
-    (is_read_only_tool(name) && name != "web_fetch") || name == "spawn_subagent"
+    is_read_only_tool(name) || name == "spawn_subagent"
 }
 
 /// Returns `true` if a tool mutates workspace files and should be policy-checked and file-audited.
@@ -215,6 +292,13 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+    ]
+}
+
+/// JSON Schema definitions for the full built-in Rust agent toolset.
+pub fn tool_definitions() -> Vec<Value> {
+    let mut defs = read_only_tool_definitions();
+    defs.extend([
         json!({
             "name": "get_diagnostics",
             "description": "Run compiler and type-checker diagnostics (Rust cargo check, TypeScript tsc, Python pyright/ruff, Go vet) across the workspace or for a specific file/directory. Use after editing code to catch compile or type errors immediately.",
@@ -238,13 +322,6 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
                 "required": ["url"]
             }
         }),
-    ]
-}
-
-/// JSON Schema definitions for the full built-in Rust agent toolset.
-pub fn tool_definitions() -> Vec<Value> {
-    let mut defs = read_only_tool_definitions();
-    defs.extend([
         json!({
             "name": "write_file",
             "description": "Create or overwrite a file inside the workspace.",
@@ -337,6 +414,18 @@ pub fn tool_definitions() -> Vec<Value> {
 }
 
 pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value) -> (String, bool) {
+    static EMPTY_ENV: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+        std::sync::OnceLock::new();
+    let empty = EMPTY_ENV.get_or_init(std::collections::HashMap::new);
+    execute_tool_with_env(workspace_root, tool_name, input, empty).await
+}
+
+pub async fn execute_tool_with_env(
+    workspace_root: &Path,
+    tool_name: &str,
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> (String, bool) {
     let result = match tool_name {
         "list_dir" => tool_list_dir(workspace_root, input),
         "find_files" => tool_find_files(workspace_root, input),
@@ -353,7 +442,7 @@ pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value)
             return (truncate_utf8(&out, MAX_OUTPUT_BYTES, "\n… [truncated]"), is_err);
         }
         "web_fetch" => tool_web_fetch(input).await,
-        "run_command" => tool_run_command(workspace_root, input).await,
+        "run_command" => tool_run_command(workspace_root, input, extra_env).await,
         other => Err(BurlError::Agent(format!("unknown tool: {other}"))),
     };
 
@@ -370,7 +459,7 @@ fn tool_list_dir(workspace_root: &Path, input: &Value) -> Result<String> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
-        let Some((is_dir, _)) = entry_stays_in_root(&canonical_root, &entry) else {
+        let Some((is_dir, _, _)) = entry_stays_in_root(&canonical_root, &entry) else {
             continue;
         };
         let name = entry.file_name().to_string_lossy().to_string();
@@ -401,7 +490,7 @@ fn tool_find_files(workspace_root: &Path, input: &Value) -> Result<String> {
     let pattern_lower = pattern.to_ascii_lowercase();
     let match_against_path = pattern.contains('/');
     let mut found = Vec::new();
-    walk_jailed_files(&root, &start_dir, &mut |_path, name, rel_path| {
+    walk_jailed_files(&root, &start_dir, 0, &mut |_path, name, rel_path| {
         if found.len() >= max_results {
             return false;
         }
@@ -435,13 +524,17 @@ fn tool_find_files(workspace_root: &Path, input: &Value) -> Result<String> {
     }
 }
 
-/// Walks files strictly inside `root` (skipping `IGNORED_DIRS` and escaping symlinks).
+/// Walks files strictly inside `root` (skipping `IGNORED_DIRS`, symlinked directories, and escaping symlinks).
 /// Return `false` from `on_file` to stop traversal early.
 fn walk_jailed_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
     on_file: &mut impl FnMut(&Path, &str, &str) -> bool,
 ) -> bool {
+    if depth >= MAX_WALK_DEPTH {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return true;
     };
@@ -452,11 +545,15 @@ fn walk_jailed_files(
         if IGNORED_DIRS.contains(&name_str.as_ref()) {
             continue;
         }
-        let Some((is_dir, is_file)) = entry_stays_in_root(root, &entry) else {
+        let Some((is_dir, is_file, is_symlink)) = entry_stays_in_root(root, &entry) else {
             continue;
         };
         if is_dir {
-            if !walk_jailed_files(root, &path, on_file) {
+            if is_symlink {
+                // Never recurse into symlinked directories to prevent cycles.
+                continue;
+            }
+            if !walk_jailed_files(root, &path, depth + 1, on_file) {
                 return false;
             }
         } else if is_file {
@@ -517,7 +614,7 @@ fn tool_write_file(workspace_root: &Path, input: &Value) -> Result<String> {
         .and_then(Value::as_str)
         .ok_or_else(|| BurlError::InvalidRequest("write_file requires 'content'".into()))?;
 
-    let path = resolve_jailed_path(workspace_root, rel)?;
+    let path = ensure_writable_jailed_path(workspace_root, rel)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -567,7 +664,7 @@ fn tool_edit_file(workspace_root: &Path, input: &Value) -> Result<String> {
         .and_then(Value::as_str)
         .ok_or_else(|| BurlError::InvalidRequest("edit_file requires 'new_text'".into()))?;
 
-    let path = resolve_jailed_path(workspace_root, rel)?;
+    let path = ensure_writable_jailed_path(workspace_root, rel)?;
     let content = std::fs::read_to_string(&path)?;
     let updated = apply_exact_edit(&content, old_text, new_text, rel, None)?;
     std::fs::write(&path, updated)?;
@@ -579,7 +676,7 @@ fn tool_apply_patch(workspace_root: &Path, input: &Value) -> Result<String> {
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| BurlError::InvalidRequest("apply_patch requires 'path'".into()))?;
-    let path = resolve_jailed_path(workspace_root, rel)?;
+    let path = ensure_writable_jailed_path(workspace_root, rel)?;
     let original = std::fs::read_to_string(&path)?;
 
     if let Some(edits) = input.get("edits").and_then(Value::as_array) {
@@ -705,11 +802,15 @@ fn find_hunk_position(lines: &[String], expected: &[String], hint: usize) -> Opt
     if expected.is_empty() {
         return Some(hint.min(lines.len()));
     }
-    if hint + expected.len() <= lines.len() && lines[hint..hint + expected.len()] == *expected {
-        return Some(hint);
+    if expected.len() > lines.len() {
+        return None;
     }
-    // Search nearby within ±40 lines before scanning full file
-    let max_start = lines.len().saturating_sub(expected.len());
+    if let Some(end) = hint.checked_add(expected.len()) {
+        if end <= lines.len() && lines[hint..end] == *expected {
+            return Some(hint);
+        }
+    }
+    let max_start = lines.len() - expected.len();
     let mut best: Option<(usize, usize)> = None;
     for pos in 0..=max_start {
         if lines[pos..pos + expected.len()] == *expected {
@@ -729,29 +830,54 @@ fn tool_delete_file(workspace_root: &Path, input: &Value) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| BurlError::InvalidRequest("delete_file requires 'path'".into()))?;
-    let path = resolve_jailed_path(workspace_root, rel)?;
-    let canonical_root = canonical_root(workspace_root);
-    if path == canonical_root {
+    let root = canonical_root(workspace_root);
+
+    // Resolve the parent directory (catching symlink escapes), then inspect the leaf
+    // using `symlink_metadata` so deleting a symlink removes the link itself, not its target.
+    let candidate = Path::new(rel);
+    let combined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let leaf_name = combined
+        .file_name()
+        .ok_or_else(|| BurlError::Agent("cannot delete workspace root".into()))?
+        .to_os_string();
+    let parent_raw = combined.parent().unwrap_or(&root);
+    let resolved_parent = resolve_with_symlinks(parent_raw)?;
+    if !resolved_parent.starts_with(&root) {
+        return Err(BurlError::Agent(format!(
+            "path '{rel}' escapes job workspace '{}'",
+            root.display()
+        )));
+    }
+    let leaf_path = resolved_parent.join(&leaf_name);
+    if leaf_path == root {
         return Err(BurlError::Agent("cannot delete workspace root".into()));
     }
-    if path
-        .strip_prefix(&canonical_root)
-        .ok()
-        .is_some_and(|p| p.components().any(|c| c.as_os_str() == ".git"))
-    {
-        return Err(BurlError::Agent(
-            "refusing to delete files inside '.git'".into(),
-        ));
-    }
-    if !path.exists() {
-        return Err(BurlError::Agent(format!("file '{rel}' does not exist")));
-    }
-    if path.is_dir() {
+    ensure_not_git_path(&root, &leaf_path)?;
+
+    let meta = std::fs::symlink_metadata(&leaf_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BurlError::Agent(format!("file '{rel}' does not exist"))
+        } else {
+            BurlError::Io(e)
+        }
+    })?;
+    if meta.file_type().is_dir() {
         return Err(BurlError::Agent(format!(
             "'{rel}' is a directory; delete_file only removes files"
         )));
     }
-    std::fs::remove_file(&path)?;
+    // If it's a non-symlink file, also verify canonical resolution stays inside root & outside .git
+    if !meta.file_type().is_symlink() {
+        let resolved = ensure_writable_jailed_path(workspace_root, rel)?;
+        if resolved == root {
+            return Err(BurlError::Agent("cannot delete workspace root".into()));
+        }
+    }
+    std::fs::remove_file(&leaf_path)?;
     Ok(format!("Deleted {rel}"))
 }
 
@@ -769,7 +895,7 @@ fn tool_grep_search(workspace_root: &Path, input: &Value) -> Result<String> {
 
     let query_lower = query.to_lowercase();
     let mut matches = Vec::new();
-    walk_jailed_files(&root, &start_dir, &mut |path, _name, rel_path| {
+    walk_jailed_files(&root, &start_dir, 0, &mut |path, _name, rel_path| {
         if matches.len() >= MAX_GREP_MATCHES {
             return false;
         }
@@ -808,10 +934,16 @@ fn sanitized_command(program: &str, workspace_root: &Path) -> Command {
     for secret_key in WORKER_SECRET_ENVS {
         cmd.env_remove(secret_key);
     }
+    for (k, _) in std::env::vars_os() {
+        if is_control_plane_secret_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
     cmd.current_dir(workspace_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     cmd
 }
 
@@ -902,23 +1034,24 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
 
-    let mut current_url = validate_fetch_url(raw_url, allow_local).await?;
-
-    static WEB_FETCH_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> =
-        OnceLock::new();
-    let client = WEB_FETCH_CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("Burl-Agent/0.1")
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| BurlError::Agent(format!("web_fetch client error: {e}")))?;
+    let (mut current_url, mut current_addrs) =
+        validate_fetch_url_resolved(raw_url, allow_local).await?;
 
     for hop in 0..=MAX_WEB_FETCH_REDIRECTS {
+        // Pin DNS resolution to the validated socket addresses to prevent DNS rebinding (TOCTOU).
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Burl-Agent/0.1");
+        if let Some(host) = current_url.host_str() {
+            if !current_addrs.is_empty() && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(host, &current_addrs);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| BurlError::Agent(format!("web_fetch client error: {e}")))?;
+
         let resp = client
             .get(current_url.clone())
             .send()
@@ -940,7 +1073,8 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
             let next = current_url
                 .join(location)
                 .map_err(|e| BurlError::Agent(format!("invalid redirect URL: {e}")))?;
-            current_url = validate_fetch_url(next.as_str(), allow_local).await?;
+            (current_url, current_addrs) =
+                validate_fetch_url_resolved(next.as_str(), allow_local).await?;
             continue;
         }
 
@@ -981,9 +1115,12 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
     Err(BurlError::Agent("web_fetch failed unexpectedly".into()))
 }
 
-/// Validates a URL for `web_fetch` and blocks SSRF targets (loopback, private,
-/// link-local / cloud metadata, CGNAT, multicast, unspecified) unless `allow_local` is true.
-pub async fn validate_fetch_url(raw_url: &str, allow_local: bool) -> Result<reqwest::Url> {
+/// Validates a URL for `web_fetch` and returns both the parsed URL and validated
+/// socket addresses for DNS pinning (preventing DNS rebinding).
+pub async fn validate_fetch_url_resolved(
+    raw_url: &str,
+    allow_local: bool,
+) -> Result<(reqwest::Url, Vec<SocketAddr>)> {
     let url = reqwest::Url::parse(raw_url)
         .map_err(|e| BurlError::InvalidRequest(format!("invalid URL '{raw_url}': {e}")))?;
 
@@ -1003,39 +1140,35 @@ pub async fn validate_fetch_url(raw_url: &str, allow_local: bool) -> Result<reqw
         .ok_or_else(|| BurlError::InvalidRequest("web_fetch URL missing host".into()))?;
     let port = url.port_or_known_default().unwrap_or(80);
 
+    let mut pinned = Vec::new();
     if !allow_local {
-        let host_lower = host.to_lowercase();
-        if host_lower == "localhost"
-            || host_lower.ends_with(".localhost")
-            || host_lower == "metadata.google.internal"
-            || host_lower.ends_with(".internal")
-        {
+        if is_blocked_ssrf_hostname(host) {
             return Err(BurlError::Agent(format!(
                 "web_fetch blocked private/local host '{host}' (SSRF protection)"
             )));
         }
 
         if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            if is_blocked_ssrf_ip(ip) {
+            if core_is_blocked_ssrf_ip(ip) {
                 return Err(BurlError::Agent(format!(
                     "web_fetch blocked non-public IP '{ip}' (SSRF protection)"
                 )));
             }
+            pinned.push(SocketAddr::new(ip, port));
         } else {
             let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
                 BurlError::Agent(format!("DNS resolution failed for '{host}': {e}"))
             })?;
-            let mut resolved_any = false;
             for sock in addrs {
-                resolved_any = true;
-                if is_blocked_ssrf_ip(sock.ip()) {
+                if core_is_blocked_ssrf_ip(sock.ip()) {
                     return Err(BurlError::Agent(format!(
                         "web_fetch blocked host '{host}' resolving to non-public IP '{}' (SSRF protection)",
                         sock.ip()
                     )));
                 }
+                pinned.push(sock);
             }
-            if !resolved_any {
+            if pinned.is_empty() {
                 return Err(BurlError::Agent(format!(
                     "DNS resolution returned no addresses for '{host}'"
                 )));
@@ -1043,39 +1176,18 @@ pub async fn validate_fetch_url(raw_url: &str, allow_local: bool) -> Result<reqw
         }
     }
 
+    Ok((url, pinned))
+}
+
+/// Validates a URL for `web_fetch` and blocks SSRF targets (loopback, private,
+/// link-local / cloud metadata, CGNAT, multicast, unspecified) unless `allow_local` is true.
+pub async fn validate_fetch_url(raw_url: &str, allow_local: bool) -> Result<reqwest::Url> {
+    let (url, _) = validate_fetch_url_resolved(raw_url, allow_local).await?;
     Ok(url)
 }
 
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ssrf_v4(v4),
-        IpAddr::V6(v6) => is_blocked_ssrf_v6(v6),
-    }
-}
-
-fn is_blocked_ssrf_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local() // covers 169.254.169.254 cloud metadata
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-}
-
-fn is_blocked_ssrf_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ssrf_v4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
-        || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+    core_is_blocked_ssrf_ip(ip)
 }
 
 fn strip_html_to_text(html: &str) -> String {
@@ -1122,29 +1234,116 @@ fn strip_html_to_text(html: &str) -> String {
     lines.join("\n")
 }
 
-async fn tool_run_command(workspace_root: &Path, input: &Value) -> Result<String> {
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    out.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+async fn tool_run_command(
+    workspace_root: &Path,
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
     let command = input
         .get("command")
         .and_then(Value::as_str)
         .ok_or_else(|| BurlError::InvalidRequest("run_command requires 'command'".into()))?;
 
     let mut cmd = sanitized_command("/bin/sh", workspace_root);
-    let fut = cmd.args(["-lc", command]).output();
+    for (k, v) in extra_env {
+        let key = k.trim();
+        if !key.is_empty() && !burl_core::is_blocked_child_env(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd.args(["-c", command]);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
-    let out = tokio::time::timeout(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS), fut)
-        .await
-        .map_err(|_| {
-            BurlError::Agent(format!("command timed out after {COMMAND_TIMEOUT_SECS}s"))
-        })??;
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let code = out.status.code().unwrap_or(-1);
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(s) => read_bounded_stream(s, MAX_COMMAND_CAPTURE_BYTES).await,
+            None => (Vec::new(), false),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(s) => read_bounded_stream(s, MAX_COMMAND_CAPTURE_BYTES).await,
+            None => (Vec::new(), false),
+        }
+    });
+
+    let status = match tokio::time::timeout(
+        std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+        child.wait(),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = pid {
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{pgid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(BurlError::Agent(format!(
+                "command timed out after {COMMAND_TIMEOUT_SECS}s"
+            )));
+        }
+    };
+
+    let (stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let code = status.code().unwrap_or(-1);
 
     let mut combined = format!("exit_code: {code}\n");
     if !stdout.is_empty() {
         combined.push_str("--- stdout ---\n");
         combined.push_str(&stdout);
+        if stdout_trunc {
+            combined.push_str("\n… [stdout capped]");
+        }
         if !combined.ends_with('\n') {
             combined.push('\n');
         }
@@ -1152,6 +1351,9 @@ async fn tool_run_command(workspace_root: &Path, input: &Value) -> Result<String
     if !stderr.is_empty() {
         combined.push_str("--- stderr ---\n");
         combined.push_str(&stderr);
+        if stderr_trunc {
+            combined.push_str("\n… [stderr capped]");
+        }
     }
     Ok(combined)
 }
@@ -1336,5 +1538,73 @@ mod tests {
         assert!(text.contains("OK"));
         assert!(!text.contains("bad()"));
         assert!(!text.contains("color:red"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_dangling_symlink_escape_and_git_writes() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("burl-dangling-sym-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Dangling symlink pointing to non-existent file outside workspace
+        let escape_target = outside.join("pwned.txt");
+        symlink(&escape_target, ws.join("dangling.txt")).unwrap();
+        assert!(resolve_jailed_path(&ws, "dangling.txt").is_err());
+        assert!(
+            tool_write_file(&ws, &json!({ "path": "dangling.txt", "content": "bad" })).is_err()
+        );
+        assert!(!escape_target.exists());
+
+        // Writing into .git/hooks must be blocked
+        assert!(tool_write_file(
+            &ws,
+            &json!({ "path": ".git/hooks/post-checkout", "content": "#!/bin/sh\nid\n" })
+        )
+        .is_err());
+
+        // Deleting a symlink inside workspace removes only the link, not the target
+        let target_file = ws.join("keep.txt");
+        std::fs::write(&target_file, "important").unwrap();
+        symlink(&target_file, ws.join("link_to_keep.txt")).unwrap();
+        assert!(tool_delete_file(&ws, &json!({ "path": "link_to_keep.txt" })).is_ok());
+        assert!(target_file.exists());
+        assert!(std::fs::symlink_metadata(ws.join("link_to_keep.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_hunk_position_does_not_panic_when_expected_exceeds_lines() {
+        let lines = vec!["a".to_string(), "b".to_string()];
+        let expected = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(find_hunk_position(&lines, &expected, 0), None);
+        assert_eq!(find_hunk_position(&lines, &expected, usize::MAX), None);
+    }
+
+    #[test]
+    fn subagent_read_only_tools_exclude_web_fetch_and_diagnostics() {
+        assert!(!is_read_only_tool("web_fetch"));
+        assert!(!is_read_only_tool("get_diagnostics"));
+        assert!(!is_parallel_read_only_tool("web_fetch"));
+        assert!(!is_parallel_read_only_tool("get_diagnostics"));
+        let ro_defs = read_only_tool_definitions();
+        let ro_names: Vec<&str> = ro_defs
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(!ro_names.contains(&"web_fetch"));
+        assert!(!ro_names.contains(&"get_diagnostics"));
+        let all_defs = tool_definitions();
+        let all_names: Vec<&str> = all_defs
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(all_names.contains(&"web_fetch"));
+        assert!(all_names.contains(&"get_diagnostics"));
     }
 }

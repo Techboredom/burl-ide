@@ -21,6 +21,11 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  formatRelativeTime as formatRelativeTimeShared,
+  formatSecondsDuration,
+  formatTokens as formatTokenCount,
+} from "../utils/format";
 import type {
   AgentKind,
   AgentPresetInfo,
@@ -60,27 +65,15 @@ function isJobActive(status: JobStatus): boolean {
 }
 
 function formatDuration(secs?: number | null): string {
-  if (secs == null) return "—";
-  if (secs < 60) return `${secs}s`;
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return `${m}m ${s}s`;
+  return formatSecondsDuration(secs);
 }
 
 function formatTokens(input: number, output: number): string {
-  const total = input + output;
-  if (total === 0) return "0";
-  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(1)}M`;
-  if (total >= 1_000) return `${(total / 1_000).toFixed(1)}k`;
-  return String(total);
+  return formatTokenCount(input + output);
 }
 
 function formatRelativeTime(iso: string): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+  return formatRelativeTimeShared(iso, Date.now());
 }
 
 function statusPillClasses(status: JobStatus): string {

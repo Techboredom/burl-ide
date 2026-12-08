@@ -8,7 +8,7 @@ COPY crates/ ./crates/
 # `burl worker` does not serve web UI assets; provide an empty dist dir for rust-embed
 RUN mkdir -p web/dist && cargo build --release --locked -p burl-server
 
-# Stage 2: Hardened non-root Kubernetes worker image for Burl Native Rust Agent Pods
+# Stage 2: Hardened non-root Kubernetes/OCI worker image for Burl Native Rust Agent Pods
 # Zero Node/Python external CLI dependencies required for `AgentKind::Native`.
 # Teams can optionally layer external CLIs (Claude Code, OpenCode, Pi, Antigravity) on top.
 FROM debian:bookworm-slim AS runtime
@@ -35,4 +35,4 @@ ENV HOME=/home/agent \
     TERM=dumb \
     BURL_WORKSPACE_DIR=/workspace
 
-ENTRYPOINT ["/usr/local/bin/burl", "worker"]
+CMD ["/usr/local/bin/burl", "worker"]

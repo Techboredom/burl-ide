@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use burl_core::{
-    validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
-    OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result,
-    RunSpec, RunningProcess,
-    WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_blocked_child_env, is_control_plane_secret_env, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec,
+    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
+    Result, RunSpec, RunningProcess, WorkspaceHandle,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
@@ -251,11 +251,25 @@ fn hardened_container_security_context() -> SecurityContext {
     SecurityContext {
         allow_privilege_escalation: Some(false),
         run_as_non_root: Some(true),
+        read_only_root_filesystem: Some(true),
         capabilities: Some(Capabilities {
             drop: Some(vec!["ALL".to_string()]),
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+fn validate_k8s_quantity(raw: &str, fallback: &str) -> String {
+    let s = raw.trim();
+    if !s.is_empty()
+        && s.len() <= 24
+        && !s.starts_with('-')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        s.to_string()
+    } else {
+        fallback.to_string()
     }
 }
 
@@ -272,7 +286,7 @@ fn build_pod_spec(
     config: &K8sRunnerConfig,
     handle: &WorkspaceHandle,
     launch: &LaunchSpec,
-) -> Pod {
+) -> Result<Pod> {
     let pod_name = pod_name_for_job(handle.job_id);
 
     let mut labels = BTreeMap::new();
@@ -291,17 +305,45 @@ fn build_pod_spec(
         "BURL_K8S_STEP_MEMORY_LIMIT",
     ];
     let step_image = env_or(&launch.env, "BURL_K8S_STEP_IMAGE", &config.image);
-    let cpu_req = env_or(&launch.env, "BURL_K8S_STEP_CPU_REQUEST", &config.cpu_request);
-    let cpu_lim = env_or(&launch.env, "BURL_K8S_STEP_CPU_LIMIT", &config.cpu_limit);
-    let mem_req = env_or(&launch.env, "BURL_K8S_STEP_MEMORY_REQUEST", &config.memory_request);
-    let mem_lim = env_or(&launch.env, "BURL_K8S_STEP_MEMORY_LIMIT", &config.memory_limit);
+    validate_container_image_ref(&step_image)?;
+    validate_container_image_ref(&config.git_clone_image)?;
+
+    let cpu_req = validate_k8s_quantity(
+        &env_or(&launch.env, "BURL_K8S_STEP_CPU_REQUEST", &config.cpu_request),
+        &config.cpu_request,
+    );
+    let cpu_lim = validate_k8s_quantity(
+        &env_or(&launch.env, "BURL_K8S_STEP_CPU_LIMIT", &config.cpu_limit),
+        &config.cpu_limit,
+    );
+    let mem_req = validate_k8s_quantity(
+        &env_or(
+            &launch.env,
+            "BURL_K8S_STEP_MEMORY_REQUEST",
+            &config.memory_request,
+        ),
+        &config.memory_request,
+    );
+    let mem_lim = validate_k8s_quantity(
+        &env_or(
+            &launch.env,
+            "BURL_K8S_STEP_MEMORY_LIMIT",
+            &config.memory_limit,
+        ),
+        &config.memory_limit,
+    );
 
     let mut env_vars: Vec<EnvVar> = launch
         .env
         .iter()
-        .filter(|(k, _)| {
-            !CONTROL_PLANE_SECRET_ENVS.contains(&k.as_str())
-                && !INTERNAL_K8S_OVERRIDE_ENVS.contains(&k.as_str())
+        .filter(|(k, v)| {
+            validate_env_key(k).is_ok()
+                && !is_control_plane_secret_env(k)
+                && !is_blocked_child_env(k)
+                && !INTERNAL_K8S_OVERRIDE_ENVS
+                    .iter()
+                    .any(|ik| ik.eq_ignore_ascii_case(k))
+                && !v.contains('\0')
         })
         .map(|(k, v)| EnvVar {
             name: k.clone(),
@@ -339,7 +381,12 @@ fn build_pod_spec(
         sub_path: workspace_subpath,
         ..Default::default()
     };
-    let mut agent_volume_mounts = vec![volume_mount.clone()];
+    let tmp_mount = VolumeMount {
+        name: "tmp".to_string(),
+        mount_path: "/tmp".to_string(),
+        ..Default::default()
+    };
+    let mut agent_volume_mounts = vec![volume_mount.clone(), tmp_mount.clone()];
     if config.pvc_name.is_some() {
         if let Some(run_id) = launch
             .env
@@ -379,7 +426,7 @@ fn build_pod_spec(
     if let Some(repo_root) = &handle.repo_root {
         let repo_str = repo_root.to_string_lossy().to_string();
         if is_remote_git_url(&repo_str) {
-            let mut clone_script = String::from("set -euo pipefail; ");
+            let mut clone_script = String::from("set -eu; ");
             let mut init_env = vec![EnvVar {
                 name: "BURL_GIT_REPO".to_string(),
                 value: Some(repo_str),
@@ -418,15 +465,28 @@ fn build_pod_spec(
                 clone_script.push_str(&clone_cmd);
             }
 
+            let mut init_req = BTreeMap::new();
+            init_req.insert("cpu".to_string(), Quantity("100m".to_string()));
+            init_req.insert("memory".to_string(), Quantity("128Mi".to_string()));
+            let mut init_lim = BTreeMap::new();
+            init_lim.insert("cpu".to_string(), Quantity("500m".to_string()));
+            init_lim.insert("memory".to_string(), Quantity("512Mi".to_string()));
+
             init_containers.push(Container {
                 name: "git-clone".to_string(),
                 image: Some(config.git_clone_image.clone()),
                 image_pull_policy: Some(config.image_pull_policy.clone()),
                 command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), clone_script]),
                 env: Some(init_env),
-                env_from: env_from.clone(),
+                // Do NOT mount LLM/agent secrets into git-clone initContainer
+                env_from: None,
                 security_context: Some(container_sec_ctx.clone()),
-                volume_mounts: Some(vec![volume_mount.clone()]),
+                resources: Some(ResourceRequirements {
+                    requests: Some(init_req),
+                    limits: Some(init_lim),
+                    ..Default::default()
+                }),
+                volume_mounts: Some(vec![volume_mount.clone(), tmp_mount.clone()]),
                 ..Default::default()
             });
         }
@@ -455,7 +515,16 @@ fn build_pod_spec(
         ..Default::default()
     };
 
-    Pod {
+    let tmp_volume = Volume {
+        name: "tmp".to_string(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity("1Gi".to_string())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    Ok(Pod {
         metadata: ObjectMeta {
             name: Some(pod_name),
             namespace: Some(config.namespace.clone()),
@@ -465,7 +534,7 @@ fn build_pod_spec(
         spec: Some(PodSpec {
             restart_policy: Some("Never".to_string()),
             service_account_name: config.service_account.clone(),
-            automount_service_account_token: Some(config.service_account.is_some()),
+            automount_service_account_token: Some(false),
             security_context: Some(PodSecurityContext {
                 run_as_non_root: Some(true),
                 run_as_user: Some(10001),
@@ -483,11 +552,11 @@ fn build_pod_spec(
                 Some(init_containers)
             },
             containers: vec![agent_container],
-            volumes: Some(vec![workspace_volume]),
+            volumes: Some(vec![workspace_volume, tmp_volume]),
             ..Default::default()
         }),
         ..Default::default()
-    }
+    })
 }
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
@@ -565,7 +634,7 @@ impl JobRunner for K8sPodRunner {
 
     async fn start(&self, handle: &WorkspaceHandle, launch: LaunchSpec) -> Result<RunningProcess> {
         let pods = self.pods_api();
-        let pod = build_pod_spec(&self.config, handle, &launch);
+        let pod = build_pod_spec(&self.config, handle, &launch)?;
         let pod_name = pod
             .metadata
             .name
@@ -1022,7 +1091,7 @@ mod tests {
             cwd: PathBuf::from("/workspace"),
         };
 
-        let pod = build_pod_spec(&cfg, &handle, &launch);
+        let pod = build_pod_spec(&cfg, &handle, &launch).unwrap();
         assert_eq!(pod.metadata.namespace.as_deref(), Some("burl-jobs"));
         assert_eq!(
             pod.metadata.name.as_deref(),
@@ -1041,13 +1110,23 @@ mod tests {
 
         let spec = pod.spec.as_ref().unwrap();
         assert_eq!(spec.service_account_name.as_deref(), Some("burl-agent-sa"));
-        assert_eq!(spec.automount_service_account_token, Some(true));
+        assert_eq!(spec.automount_service_account_token, Some(false));
         assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
 
         // Verify git-clone init container was created for remote URL with base_branch
         let inits = spec.init_containers.as_ref().unwrap();
         assert_eq!(inits.len(), 1);
         assert_eq!(inits[0].name, "git-clone");
+        assert!(inits[0].env_from.is_none());
+        assert!(inits[0].resources.is_some());
+        assert_eq!(
+            inits[0]
+                .security_context
+                .as_ref()
+                .unwrap()
+                .read_only_root_filesystem,
+            Some(true)
+        );
         let init_cmd = inits[0].command.as_ref().unwrap().join(" ");
         assert!(init_cmd.contains("--branch \"$BURL_GIT_BASE_BRANCH\""));
         let init_envs = inits[0].env.as_ref().unwrap();
@@ -1117,7 +1196,7 @@ mod tests {
             cwd: PathBuf::from("/workspace"),
         };
 
-        let pod = build_pod_spec(&cfg, &handle, &launch);
+        let pod = build_pod_spec(&cfg, &handle, &launch).unwrap();
         let spec = pod.spec.as_ref().unwrap();
         assert!(spec.init_containers.is_none());
         assert_eq!(spec.automount_service_account_token, Some(false));
@@ -1264,7 +1343,7 @@ mod tests {
             env,
             cwd: PathBuf::from("/workspace"),
         };
-        let pod = build_pod_spec(&config, &handle, &launch);
+        let pod = build_pod_spec(&config, &handle, &launch).unwrap();
         let container = &pod.spec.unwrap().containers[0];
         assert_eq!(container.image.as_deref(), Some("python:3.12-slim"));
         let res = container.resources.as_ref().unwrap();

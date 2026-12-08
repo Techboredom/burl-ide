@@ -339,6 +339,45 @@ impl JobStore {
         }
     }
 
+    pub async fn reset_job_telemetry(
+        &self,
+        job_id: Uuid,
+        turns: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        estimated_cost_usd: Option<f64>,
+    ) -> Result<Job> {
+        match self {
+            Self::Sqlite(s) => {
+                s.reset_job_telemetry(
+                    job_id,
+                    turns,
+                    input_tokens,
+                    output_tokens,
+                    estimated_cost_usd,
+                )
+                .await
+            }
+            Self::Postgres(p) => {
+                p.reset_job_telemetry(
+                    job_id,
+                    turns,
+                    input_tokens,
+                    output_tokens,
+                    estimated_cost_usd,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn transition_terminal_job_to_queued(&self, job_id: Uuid) -> Result<Option<Job>> {
+        match self {
+            Self::Sqlite(s) => s.transition_terminal_job_to_queued(job_id).await,
+            Self::Postgres(p) => p.transition_terminal_job_to_queued(job_id).await,
+        }
+    }
+
     pub async fn save_checkpoint(&self, job_id: Uuid, checkpoint_json: &str) -> Result<()> {
         match self {
             Self::Sqlite(s) => s.save_checkpoint(job_id, checkpoint_json).await,
@@ -501,13 +540,16 @@ impl JobStore {
     }
 
     pub async fn get_job_audit(&self, job_id: Uuid) -> Result<JobAuditSummary> {
-        let filter = AuditQueryFilter {
-            job_id: Some(job_id),
-            limit: Some(5000),
-            ..Default::default()
+        let (commands, file_changes) = match self {
+            Self::Sqlite(s) => (
+                audit::sqlite_list_all_job_command_runs(&s.pool, job_id).await?,
+                audit::sqlite_list_all_job_file_changes(&s.pool, job_id).await?,
+            ),
+            Self::Postgres(p) => (
+                audit::pg_list_all_job_command_runs(p.pool(), job_id).await?,
+                audit::pg_list_all_job_file_changes(p.pool(), job_id).await?,
+            ),
         };
-        let commands = self.list_command_runs(&filter).await?;
-        let file_changes = self.list_file_changes(&filter).await?;
         let chain = verify_job_audit_chain(&commands, &file_changes);
         Ok(JobAuditSummary {
             job_id,
@@ -785,6 +827,13 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => pipelines::sqlite_list_due_scheduled_pipelines(&s.pool, now).await,
             Self::Postgres(p) => pipelines::pg_list_due_scheduled_pipelines(p.pool(), now).await,
+        }
+    }
+
+    pub async fn claim_due_scheduled_pipelines(&self, now: DateTime<Utc>) -> Result<Vec<Pipeline>> {
+        match self {
+            Self::Sqlite(s) => pipelines::sqlite_claim_due_scheduled_pipelines(&s.pool, now).await,
+            Self::Postgres(p) => pipelines::pg_claim_due_scheduled_pipelines(p.pool(), now).await,
         }
     }
 
@@ -1289,6 +1338,60 @@ impl SqliteStore {
         self.get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))
+    }
+
+    pub async fn reset_job_telemetry(
+        &self,
+        job_id: Uuid,
+        turns: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        estimated_cost_usd: Option<f64>,
+    ) -> Result<Job> {
+        sqlx::query(
+            r#"
+            UPDATE jobs
+            SET turns = ?2,
+                input_tokens = ?3,
+                output_tokens = ?4,
+                estimated_cost_usd = ?5
+            WHERE id = ?1
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(turns as i64)
+        .bind(input_tokens as i64)
+        .bind(output_tokens as i64)
+        .bind(estimated_cost_usd)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("reset_job_telemetry failed: {e}")))?;
+
+        self.get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))
+    }
+
+    pub async fn transition_terminal_job_to_queued(&self, job_id: Uuid) -> Result<Option<Job>> {
+        let res = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET status = 'queued',
+                finished_at = NULL,
+                exit_code = NULL,
+                error_message = NULL
+            WHERE id = ?1 AND status IN ('succeeded', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(job_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("transition_terminal_job_to_queued failed: {e}")))?;
+
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_job(job_id).await
     }
 
     pub async fn save_checkpoint(&self, job_id: Uuid, checkpoint_json: &str) -> Result<()> {
@@ -2013,12 +2116,21 @@ mod tests {
             .unwrap();
         assert_eq!(filtered_cmds.len(), 1);
 
-        // Independent audit retention prunes only entries older than cutoff
-        let pruned = store
+        // Whole-job audit retention must NOT prune a job mid-chain when it still has
+        // entries newer than the cutoff (otherwise seq 1 is deleted and chain breaks).
+        let pruned_partial = store
             .prune_audit_records_before(now - ChronoDuration::days(5))
             .await
             .unwrap();
-        assert_eq!(pruned, 1);
+        assert_eq!(pruned_partial, 0);
+        assert!(store.get_job_audit(job_id).await.unwrap().chain.valid);
+
+        // Once the entire job is older than the cutoff, all entries for that job are pruned together.
+        let pruned_whole = store
+            .prune_audit_records_before(now + ChronoDuration::seconds(60))
+            .await
+            .unwrap();
+        assert_eq!(pruned_whole, 2);
 
         let _ = std::fs::remove_file(&path);
     }

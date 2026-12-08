@@ -1,6 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
-# Isolate spawned Burl agent Pods: deny all inbound traffic, allow control-plane worker bridge
-# egress, and block cloud metadata egress.
+# Isolate spawned Burl agent Pods: deny all inbound traffic, allow DNS only to kube-system,
+# allow control-plane worker bridge egress, and block private/metadata CIDRs on outbound egress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -18,27 +18,48 @@ spec:
     - Egress
   ingress: []
   egress:
-    # Allow DNS resolution
-    - ports:
+    # Allow DNS resolution strictly to kube-system
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
     # Allow headless `burl worker` Pods to connect back to the Burl control-plane WebSocket bridge
     - to:
-        - podSelector:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
             matchLabels:
               {{- include "burl.selectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ .Values.service.targetPort }}
-    # Allow outbound HTTPS/SSH/Git while blocking cloud instance metadata IP
+    # Allow outbound HTTPS/SSH/Git while blocking private, CGNAT, link-local & cloud metadata networks
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             {{- if .Values.networkPolicy.blockMetadataIp }}
             except:
-              - 169.254.169.254/32
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+            {{- end }}
+        - ipBlock:
+            cidr: ::/0
+            {{- if .Values.networkPolicy.blockMetadataIp }}
+            except:
+              - ::1/128
+              - fc00::/7
+              - fe80::/10
+              - fd00:ec2::254/128
             {{- end }}
       ports:
         - protocol: TCP

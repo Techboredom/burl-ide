@@ -137,6 +137,10 @@ pub struct ActorContext {
     pub avatar_url: Option<String>,
     pub role: Role,
     pub auth_method: AuthMethod,
+    /// Optional PAT scopes restricting an `AuthMethod::ApiToken` actor.
+    /// `None` means full role permissions (sessions, loopback, static token, trusted proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
 }
 
 impl ActorContext {
@@ -149,6 +153,24 @@ impl ActorContext {
             avatar_url: user.avatar_url.clone(),
             role: user.role,
             auth_method,
+            scopes: None,
+        }
+    }
+
+    pub fn from_user_with_scopes(
+        user: &User,
+        auth_method: AuthMethod,
+        scopes: Vec<String>,
+    ) -> Self {
+        Self {
+            user_id: Some(user.id),
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            email: user.email.clone(),
+            avatar_url: user.avatar_url.clone(),
+            role: user.role,
+            auth_method,
+            scopes: Some(scopes),
         }
     }
 
@@ -161,17 +183,51 @@ impl ActorContext {
             avatar_url: None,
             role: Role::Admin,
             auth_method,
+            scopes: None,
         }
     }
 
+    /// Returns whether this actor has the required PAT scope (always `true` when not
+    /// restricted by PAT scopes, or when scopes contain `*` / `all` / `admin` or an
+    /// exact or resource-wildcard match like `jobs:*`).
+    pub fn has_scope(&self, required: &str) -> bool {
+        let Some(scopes) = self.scopes.as_ref() else {
+            return true;
+        };
+        if scopes.is_empty() {
+            return false;
+        }
+        let req = required.trim().to_ascii_lowercase();
+        let req_prefix = req.split(':').next().unwrap_or("");
+        scopes.iter().any(|raw| {
+            let s = raw.trim().to_ascii_lowercase();
+            if s == "*" || s == "all" || s == "full" || s == req {
+                return true;
+            }
+            if let Some(prefix) = s.strip_suffix(":*") {
+                if prefix == req_prefix {
+                    return true;
+                }
+            }
+            // Write scope on a domain implies read scope on the same domain (e.g. `jobs:write` implies `jobs:read`).
+            if let Some(domain) = req.strip_suffix(":read") {
+                if s == format!("{domain}:write") {
+                    return true;
+                }
+            }
+            // `admin` scope implies all scopes.
+            s == "admin"
+        })
+    }
+
     /// Returns whether this actor owns a resource attributed to `created_by`.
-    /// Legacy unowned jobs (`created_by == None`) are treated as owned by developers
-    /// so upgrading from single-user databases stays frictionless.
+    /// Unowned / system-created resources (`created_by == None`, e.g., static-token,
+    /// loopback, or Forge webhook jobs) are ONLY owned by Operator/Admin roles —
+    /// never by arbitrary `Developer` accounts.
     pub fn owns_job(&self, created_by: Option<Uuid>) -> bool {
         match (self.user_id, created_by) {
             (Some(uid), Some(owner)) => uid == owner,
-            (_, None) => true,
-            (None, Some(_)) => self.role.can_manage_system(),
+            (_, None) | (None, Some(_)) => self.role.can_manage_system(),
         }
     }
 }
@@ -285,26 +341,69 @@ mod tests {
 
     #[test]
     fn rbac_role_permissions_enforce_least_privilege() {
-        assert!(Role::Admin.can_manage_users());
-        assert!(Role::Admin.can_manage_system());
-        assert!(!Role::Operator.can_manage_users());
-        assert!(Role::Operator.can_manage_system());
+        assert!(Role::Viewer.can_view_job(JobVisibility::Shared, false));
+        assert!(!Role::Viewer.can_view_job(JobVisibility::Private, false));
+        assert!(!Role::Viewer.can_write_job(true));
+        assert!(!Role::Viewer.can_approve_or_halt_job(JobVisibility::Shared, false));
+        assert!(!Role::Viewer.can_create_jobs());
+
+        assert!(Role::Approver.can_approve_or_halt_job(JobVisibility::Shared, false));
+        assert!(!Role::Approver.can_approve_or_halt_job(JobVisibility::Private, false));
+        assert!(!Role::Approver.can_write_job(true));
+        assert!(!Role::Approver.can_create_jobs());
 
         assert!(Role::Developer.can_create_jobs());
         assert!(Role::Developer.can_write_job(true));
         assert!(!Role::Developer.can_write_job(false));
-        assert!(Role::Developer.can_view_job(JobVisibility::Shared, false));
-        assert!(!Role::Developer.can_view_job(JobVisibility::Private, false));
         assert!(Role::Developer.can_view_job(JobVisibility::Private, true));
+        assert!(!Role::Developer.can_view_job(JobVisibility::Private, false));
+        assert!(!Role::Developer.can_manage_system());
 
-        assert!(!Role::Approver.can_create_jobs());
-        assert!(!Role::Approver.can_write_job(true));
-        assert!(Role::Approver.can_approve_or_halt_job(JobVisibility::Shared, false));
-        assert!(!Role::Approver.can_approve_or_halt_job(JobVisibility::Private, false));
+        assert!(Role::Operator.can_manage_system());
+        assert!(!Role::Operator.can_manage_users());
+        assert!(Role::Operator.can_view_job(JobVisibility::Private, false));
+        assert!(Role::Operator.can_write_job(false));
 
-        assert!(!Role::Viewer.can_create_jobs());
-        assert!(!Role::Viewer.can_write_job(true));
-        assert!(!Role::Viewer.can_approve_or_halt_job(JobVisibility::Shared, true));
-        assert!(Role::Viewer.can_view_job(JobVisibility::Shared, false));
+        assert!(Role::Admin.can_manage_system());
+        assert!(Role::Admin.can_manage_users());
+    }
+
+    #[test]
+    fn owns_job_and_pat_scopes_enforce_boundaries() {
+        let dev_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let dev = User {
+            id: dev_id,
+            username: "dev".into(),
+            display_name: "Dev".into(),
+            email: None,
+            avatar_url: None,
+            role: Role::Developer,
+            oidc_subject: None,
+            oidc_issuer: None,
+            disabled: false,
+            created_at: Utc::now(),
+            last_login_at: None,
+        };
+        let actor = ActorContext::from_user_with_scopes(
+            &dev,
+            AuthMethod::ApiToken,
+            vec!["jobs:read".to_string()],
+        );
+        // Developer owns own jobs, NEVER unowned/system jobs or other users' jobs.
+        assert!(actor.owns_job(Some(dev_id)));
+        assert!(!actor.owns_job(Some(other_id)));
+        assert!(!actor.owns_job(None));
+
+        // Scopes enforced
+        assert!(actor.has_scope("jobs:read"));
+        assert!(!actor.has_scope("jobs:write"));
+        assert!(!actor.has_scope("terminal"));
+        assert!(!actor.has_scope("admin"));
+
+        // Operator/Admin still own unowned/system jobs
+        let admin = ActorContext::synthetic_admin(AuthMethod::Loopback);
+        assert!(admin.owns_job(None));
+        assert!(admin.has_scope("admin"));
     }
 }

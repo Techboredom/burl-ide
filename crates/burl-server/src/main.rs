@@ -31,7 +31,7 @@ use crate::manager::{JobManager, JobManagerConfig};
 use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
 use crate::oidc::{OidcConfig, OidcService};
-use crate::preview::{build_preview_http_client, PreviewPolicy};
+use crate::preview::{build_preview_http_client, PreviewPolicy, PreviewTicketStore};
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
@@ -217,6 +217,17 @@ struct ServeArgs {
     #[arg(long, env = "BURL_PREVIEW_ALLOW_PORTS")]
     preview_allow_ports: Option<String>,
 
+    /// Dedicated wildcard base domain for isolated live-preview origins
+    /// (e.g. `preview.burl.local` -> `<job_id>-<port>.preview.burl.local`).
+    /// When set, preview apps run on an isolated origin authenticated by short-lived single-job tickets.
+    #[arg(long, env = "BURL_PREVIEW_DOMAIN")]
+    preview_domain: Option<String>,
+
+    /// Dedicated HTTP port for isolated live-preview origins (e.g. `3081`).
+    /// Used when `--preview-domain` is not configured; isolates preview cookies/DOM from the control plane.
+    #[arg(long, env = "BURL_PREVIEW_PORT")]
+    preview_port: Option<u16>,
+
     // --- Docker & Podman Container Runner options (Phase 16) ---
     /// Default OCI container image for `--runner docker` / `--runner podman` jobs
     #[arg(
@@ -253,6 +264,11 @@ struct ServeArgs {
     /// Disable automatic `--userns=keep-id` when using `--runner podman`
     #[arg(long, env = "BURL_PODMAN_NO_USERNS_KEEP_ID", default_value_t = false)]
     podman_no_userns_keep_id: bool,
+
+    /// Opt-in to adding `--add-host=host.docker.internal:host-gateway` to agent containers.
+    /// Disabled by default to prevent containerized agents from reaching host loopback services.
+    #[arg(long, env = "BURL_CONTAINER_ADD_HOST_GATEWAY", default_value_t = false)]
+    container_add_host_gateway: bool,
 
     // --- Kubernetes Runner options ---
     /// Kubernetes namespace for spawned agent Pods
@@ -453,7 +469,11 @@ pub fn parse_duration_spec(raw: &str) -> Result<Duration> {
     Ok(Duration::from_secs(total_secs))
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+async fn security_headers_middleware(
+    axum::extract::State(csp_header): axum::extract::State<HeaderValue>,
+    req: Request,
+    next: Next,
+) -> Response {
     let is_preview = {
         let p = req.uri().path();
         p.starts_with("/api/v1/jobs/") && p.contains("/preview/")
@@ -461,6 +481,10 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     if is_preview {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
         headers.insert(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("SAMEORIGIN"),
@@ -484,12 +508,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-        ),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp_header);
     res
 }
 
@@ -748,7 +767,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                     .filter(|v| !v.is_empty())
                     .map(ToString::to_string),
                 podman_userns_keep_id: !args.podman_no_userns_keep_id,
-                add_host_gateway: true,
+                add_host_gateway: args.container_add_host_gateway,
                 artifacts_dir: Some(artifacts_base_dir.clone()),
             };
             let cr = Arc::new(ContainerRunner::new(cfg)?);
@@ -866,11 +885,18 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     .collect();
     let redactor = Arc::new(SecretRedactor::new(runtime_secrets));
 
+    let allowed_repo_roots: Vec<PathBuf> = args
+        .allowed_repo_roots
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+
     let secret_box = SecretBox::from_env_or_data_dir(encryption_key.as_deref(), &args.data_dir)?;
     let settings = Arc::new(
         SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor))
             .await?
-            .with_plugins_dir(args.data_dir.join("plugins").join("runtimes")),
+            .with_plugins_dir(args.data_dir.join("plugins").join("runtimes"))
+            .with_allowed_roots(allowed_repo_roots.clone()),
     );
     let repos_dir = args.data_dir.join("repos");
 
@@ -896,12 +922,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         },
     ));
 
-    let allowed_repo_roots: Vec<PathBuf> = args
-        .allowed_repo_roots
-        .into_iter()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-
     let mut allowed_origins: Vec<String> = args
         .cors_allowed_origins
         .into_iter()
@@ -919,6 +939,19 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let rate_limiter = Arc::new(IpRateLimiter::new(
         args.rate_limit_rps,
         args.rate_limit_burst,
+        args.trusted_proxy_ips.clone(),
+    ));
+    let auth_rate_limiter = Arc::new(IpRateLimiter::new(
+        if args.rate_limit_rps > 0.0 {
+            args.rate_limit_rps.min(5.0)
+        } else {
+            5.0
+        },
+        if args.rate_limit_rps > 0.0 {
+            args.rate_limit_burst.min(20).max(5)
+        } else {
+            20
+        },
         args.trusted_proxy_ips.clone(),
     ));
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -1038,8 +1071,27 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         Some(spec) => PreviewPolicy::parse_port_ranges(spec)?,
         None => Vec::new(),
     };
-    let preview_policy = PreviewPolicy::new(!args.disable_preview, args.port, preview_allow_ranges);
+    let preview_policy = PreviewPolicy::new(!args.disable_preview, args.port, preview_allow_ranges)
+        .with_isolation(args.preview_domain.clone(), args.preview_port);
     let preview_client = build_preview_http_client();
+    let preview_tickets = Arc::new(PreviewTicketStore::new());
+    let lsp_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+
+    let mut frame_src = String::from("'self'");
+    if let Some(ref dom) = preview_policy.preview_domain {
+        frame_src.push_str(&format!(" https://*.{dom} http://*.{dom}"));
+    }
+    if let Some(pport) = preview_policy.preview_port {
+        frame_src.push_str(&format!(" http://*:{pport} https://*:{pport}"));
+    }
+    let csp_str = format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-src {frame_src}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+    let csp_header = HeaderValue::from_str(&csp_str).unwrap_or_else(|_| {
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        )
+    });
 
     let forge = ForgeService::new(manager.store().clone(), Arc::clone(&settings), Arc::clone(&manager))?;
     let presence = PresenceTracker::new();
@@ -1049,6 +1101,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         pty: Arc::clone(&pty),
         metrics,
         rate_limiter,
+        auth_rate_limiter,
         shutting_down: Arc::clone(&shutting_down),
         shutdown_token: shutdown_token.clone(),
         metrics_public: args.metrics_public,
@@ -1064,8 +1117,10 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         default_user_role,
         pipelines,
         forge,
-        preview_policy,
+        preview_policy: preview_policy.clone(),
         preview_client,
+        preview_tickets,
+        lsp_semaphore,
         webpush,
     };
 
@@ -1080,9 +1135,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
 
     let mut app = Router::new()
         .merge(api::metrics_router(state.clone()))
-        .nest("/api/v1", api::router(state))
+        .nest("/api/v1", api::router(state.clone()))
         .fallback(assets::static_handler)
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            csp_header,
+            security_headers_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            api::preview_domain_dispatch_middleware,
+        ))
         .layer(trace_layer);
 
     // Only attach explicit CORS headers when `--cors-allowed-origins` is configured (no wildcard `*`).
@@ -1109,7 +1171,24 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let addr = SocketAddr::new(args.host, args.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
+    let preview_port_listener = if let Some(pport) = preview_policy.preview_port {
+        let paddr = SocketAddr::new(args.host, pport);
+        let plistener = tokio::net::TcpListener::bind(paddr).await?;
+        info!(
+            "Burl isolated live-preview server listening on http://{paddr}"
+        );
+        Some((plistener, api::preview_port_router(state.clone())))
+    } else {
+        None
+    };
+
     info!("Burl server listening on http://{addr}");
+    info!(
+        mode = preview_policy.isolation_mode(),
+        preview_domain = ?preview_policy.preview_domain,
+        preview_port = ?preview_policy.preview_port,
+        "Live app preview isolation configured"
+    );
     info!(
         "Runner: {runner_name} · Store: {store_backend} · Notifications: {notifications_enabled} · Max concurrency: {}",
         if args.max_concurrent_jobs == 0 {
@@ -1155,6 +1234,20 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         let _ = sig_tx.send(());
     });
 
+    let preview_shutdown = shutdown_token.clone();
+    let preview_handle = preview_port_listener.map(|(plistener, papp)| {
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                plistener,
+                papp.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                preview_shutdown.cancelled().await;
+            })
+            .await;
+        })
+    });
+
     let grace = Duration::from_secs(args.shutdown_grace_secs.max(1));
     let mut serve_handle = tokio::spawn(async move {
         axum::serve(
@@ -1187,6 +1280,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     }
 
+    if let Some(ph) = preview_handle {
+        let _ = tokio::time::timeout(grace, ph).await;
+    }
     info!("Draining PTY sessions and active local jobs…");
     let _ = tokio::time::timeout(grace, async {
         pty.close_all().await;

@@ -1,4 +1,4 @@
-use burl_core::CONTROL_PLANE_SECRET_ENVS;
+use burl_core::{is_control_plane_secret_env, CONTROL_PLANE_SECRET_ENVS};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -63,10 +63,17 @@ pub async fn run_get_diagnostics(workspace_root: &Path, input: &Value) -> (Strin
 
     // Validate path stays inside workspace when provided
     let normalized_filter = if let Some(rel) = target_path {
+        let cleaned = rel.trim_start_matches("./").replace('\\', "/");
+        if cleaned.starts_with('-') || rel.starts_with('-') {
+            return (
+                "Invalid path: diagnostic filter path cannot start with '-'".to_string(),
+                true,
+            );
+        }
         if let Err(e) = crate::tools::resolve_jailed_path(workspace_root, rel) {
             return (format!("Invalid path: {e}"), true);
         }
-        Some(rel.trim_start_matches("./").replace('\\', "/"))
+        Some(cleaned)
     } else {
         None
     };
@@ -224,6 +231,11 @@ fn scrubbed_command(program: &str, cwd: &Path) -> Command {
         cmd.env_remove(secret);
     }
     cmd.env_remove("BURL_WORKER_TOKEN");
+    for (k, _) in std::env::vars_os() {
+        if is_control_plane_secret_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
     cmd
 }
 
@@ -289,17 +301,9 @@ async fn check_typescript(
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .filter(|s| !s.is_empty());
 
-    let local_tsc = ts_dir.join("node_modules/.bin/tsc");
-    let root_tsc = workspace_root.join("node_modules/.bin/tsc");
-    let tsc_bin = if local_tsc.is_file() {
-        local_tsc.display().to_string()
-    } else if root_tsc.is_file() {
-        root_tsc.display().to_string()
-    } else {
-        "tsc".to_string()
-    };
-
-    let mut cmd = scrubbed_command(&tsc_bin, &ts_dir);
+    // Never execute untrusted workspace-local binaries (node_modules/.bin/tsc);
+    // always invoke trusted `tsc` from the host/container PATH.
+    let mut cmd = scrubbed_command("tsc", &ts_dir);
     cmd.args(["--noEmit", "--pretty", "false"]);
     let output = run_with_timeout(cmd).await?;
     let combined = format!(
@@ -318,7 +322,7 @@ async fn check_python(
     let mut pyright = scrubbed_command("pyright", workspace_root);
     pyright.arg("--outputjson");
     if let Some(rel) = filter_path {
-        pyright.arg(rel);
+        pyright.arg("--").arg(rel);
     }
     if let Ok(output) = run_with_timeout(pyright).await {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -331,7 +335,7 @@ async fn check_python(
     let mut ruff = scrubbed_command("ruff", workspace_root);
     ruff.args(["check", "--output-format=json"]);
     if let Some(rel) = filter_path {
-        ruff.arg(rel);
+        ruff.arg("--").arg(rel);
     }
     if let Ok(output) = run_with_timeout(ruff).await {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -343,7 +347,7 @@ async fn check_python(
     // 3. Fallback to python3 -m py_compile on a specific .py file
     if let Some(rel) = filter_path.filter(|p| p.ends_with(".py")) {
         let mut py = scrubbed_command("python3", workspace_root);
-        py.args(["-m", "py_compile", rel]);
+        py.args(["-m", "py_compile", "--", rel]);
         let output = run_with_timeout(py).await?;
         if output.status.success() {
             return Ok(Vec::new());

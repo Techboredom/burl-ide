@@ -10,7 +10,12 @@ export function useDashboardStream(enabled: boolean) {
   const retryAttempt = useRef(0);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setJobs([]);
+      retryAttempt.current = 0;
+      setConnectionState("connecting");
+      return;
+    }
 
     let cancelled = false;
     let ws: WebSocket | null = null;

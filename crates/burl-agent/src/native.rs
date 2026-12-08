@@ -1,8 +1,9 @@
 use crate::control::AgentControl;
 use crate::mcp::McpClientManager;
 use crate::tools::{
-    execute_tool, is_file_mutating_tool, is_parallel_read_only_tool, is_read_only_tool,
-    read_only_tool_definitions, resolve_jailed_path, tool_definitions, truncate_utf8,
+    execute_tool, execute_tool_with_env, is_file_mutating_tool, is_parallel_read_only_tool,
+    is_read_only_tool, read_only_tool_definitions, resolve_jailed_path, tool_definitions,
+    truncate_utf8,
 };
 use burl_core::{
     sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job,
@@ -392,8 +393,35 @@ pub async fn run_native_job_with_mcp(
     routing_override: Option<NativeRoutingConfig>,
     mcp_servers: Vec<McpServerRuntimeConfig>,
     update_tx: mpsc::Sender<NativeRuntimeUpdate>,
+    control: AgentControl,
+) -> Result<()> {
+    run_native_job_with_mcp_and_env(
+        job,
+        workspace_dir,
+        existing_checkpoint,
+        followup_prompt,
+        routing_override,
+        mcp_servers,
+        std::collections::HashMap::new(),
+        update_tx,
+        control,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_native_job_with_mcp_and_env(
+    job: &Job,
+    workspace_dir: PathBuf,
+    existing_checkpoint: Option<String>,
+    followup_prompt: Option<String>,
+    routing_override: Option<NativeRoutingConfig>,
+    mcp_servers: Vec<McpServerRuntimeConfig>,
+    extra_env: std::collections::HashMap<String, String>,
+    update_tx: mpsc::Sender<NativeRuntimeUpdate>,
     mut control: AgentControl,
 ) -> Result<()> {
+    let extra_env = std::sync::Arc::new(extra_env);
     let routing = match routing_override {
         Some(r) => r,
         None => detect_native_routing(job.model.as_deref()).ok_or_else(|| {
@@ -717,6 +745,7 @@ pub async fn run_native_job_with_mcp(
                     let client_clone = client.clone();
                     let routing_clone = routing.clone();
                     let cancel_clone = control.cancel.clone();
+                    let env_clone = std::sync::Arc::clone(&extra_env);
                     join_set.spawn(async move {
                         if call_clone.name == "spawn_subagent" {
                             match run_read_only_subagent(
@@ -732,8 +761,13 @@ pub async fn run_native_job_with_mcp(
                                 Err(e) => (offset, format!("Sub-agent error: {e}"), true, None),
                             }
                         } else {
-                            let (out, err) =
-                                execute_tool(&ws_clone, &call_clone.name, &call_clone.input).await;
+                            let (out, err) = execute_tool_with_env(
+                                &ws_clone,
+                                &call_clone.name,
+                                &call_clone.input,
+                                &env_clone,
+                            )
+                            .await;
                             (offset, out, err, None)
                         }
                     });
@@ -834,14 +868,15 @@ pub async fn run_native_job_with_mcp(
                 )
             } else if let Some(ref mdef) = mcp_tool_def {
                 let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
-                let args_preview: String = compact_args.chars().take(180).collect();
                 Some(control.policy.evaluate_command(&format!(
                     "mcp:{}:{} {}",
-                    mdef.server_name, mdef.tool_name, args_preview
+                    mdef.server_name, mdef.tool_name, compact_args
                 )))
             } else if is_file_tool {
-                let path_str = call.input.get("path").and_then(Value::as_str).unwrap_or("");
-                Some(control.policy.evaluate_path(path_str))
+                let raw_path = call.input.get("path").and_then(Value::as_str).unwrap_or("");
+                let canonical_rel =
+                    crate::tools::canonical_rel_path_for_policy(&workspace_dir, raw_path);
+                Some(control.policy.evaluate_path(&canonical_rel))
             } else {
                 None
             };
@@ -940,7 +975,7 @@ pub async fn run_native_job_with_mcp(
                                 if is_mcp_tool {
                                     mcp_manager.call_tool(&call.name, &call.input).await
                                 } else {
-                                    execute_tool(&workspace_dir, &call.name, &call.input).await
+                                    execute_tool_with_env(&workspace_dir, &call.name, &call.input, &extra_env).await
                                 }
                             } => res,
                         };
@@ -963,7 +998,7 @@ pub async fn run_native_job_with_mcp(
                             if is_mcp_tool {
                                 mcp_manager.call_tool(&call.name, &call.input).await
                             } else {
-                                execute_tool(&workspace_dir, &call.name, &call.input).await
+                                execute_tool_with_env(&workspace_dir, &call.name, &call.input, &extra_env).await
                             }
                         } => res,
                     };

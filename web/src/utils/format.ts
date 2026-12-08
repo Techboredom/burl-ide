@@ -38,7 +38,19 @@ export function formatRelativeTime(iso: string, nowMs: number): string {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
+export function formatSecondsDuration(secs?: number | null): string {
+  if (secs == null || !Number.isFinite(secs)) return "—";
+  const rounded = Math.max(0, Math.round(secs));
+  if (rounded < 60) return `${rounded}s`;
+  const hrs = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const rem = rounded % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${rem}s`;
+  return `${mins}m ${rem}s`;
+}
+
 export function formatTokens(count: number): string {
+  if (count >= 1_000_000_000) return `${(count / 1_000_000_000).toFixed(2)}B`;
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
   return String(count);

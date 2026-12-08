@@ -3,11 +3,12 @@ use crate::manager::JobManager;
 use crate::redact::SecretRedactor;
 use crate::settings::SettingsService;
 use burl_core::{
-    constant_time_eq, render_step_prompt, topological_layers, validate_pipeline_definition,
-    ActorContext, BurlError, CreateJobRequest, CronSchedule, EdgeCondition, EventPayload,
-    JobStatus, JobVisibility, Pipeline, PipelineDefinition, PipelineRun,
-    PipelineRunDetail, PipelineRunStatus, PipelineStepDef, PipelineStepKind, PipelineStepRun,
-    PipelineStepStatus, PipelineTriggerKind, Result, Role,
+    constant_time_eq, is_blocked_child_env, render_step_prompt_for_agent, sha256_hex,
+    topological_layers, validate_pipeline_definition, ActorContext, AgentKind, BurlError,
+    CreateJobRequest, CronSchedule, EdgeCondition, EventPayload, JobStatus, JobVisibility,
+    Pipeline, PipelineDefinition, PipelineRun, PipelineRunDetail, PipelineRunStatus,
+    PipelineStepDef, PipelineStepKind, PipelineStepRun, PipelineStepStatus, PipelineTriggerKind,
+    Result, Role,
 };
 use burl_store::JobStore;
 use chrono::Utc;
@@ -17,10 +18,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const MAX_CONCURRENT_PIPELINE_STEPS: usize = 8;
+const MAX_REPO_PIPELINE_YAML_BYTES: u64 = 512 * 1024;
+const WEBHOOK_REPLAY_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_WEBHOOK_REPLAY_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertPipelineRequest {
@@ -82,6 +89,7 @@ pub struct PipelineManager {
     artifacts: Arc<ArtifactStore>,
     redactor: Arc<SecretRedactor>,
     active_runs: RwLock<HashMap<Uuid, Arc<ActiveRunHandle>>>,
+    webhook_replay_cache: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl PipelineManager {
@@ -99,6 +107,70 @@ impl PipelineManager {
             artifacts,
             redactor,
             active_runs: RwLock::new(HashMap::new()),
+            webhook_replay_cache: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn record_webhook_delivery(&self, key: String) -> bool {
+        let now = Instant::now();
+        let mut cache = self
+            .webhook_replay_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, exp| *exp > now);
+        if cache.contains_key(&key) {
+            return false;
+        }
+        if cache.len() >= MAX_WEBHOOK_REPLAY_ENTRIES {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, now + WEBHOOK_REPLAY_TTL);
+        true
+    }
+
+    async fn resolve_automated_trigger_actor(
+        &self,
+        pipeline: &Pipeline,
+        username_fallback: &str,
+        display_name: String,
+    ) -> Result<ActorContext> {
+        let role = if let Some(uid) = pipeline.created_by {
+            let Some(user) = self.store.get_user(uid).await? else {
+                return Err(BurlError::Forbidden(
+                    "pipeline owner account no longer exists; automated trigger aborted".to_string(),
+                ));
+            };
+            if user.disabled {
+                return Err(BurlError::Forbidden(
+                    "pipeline owner account is disabled; automated trigger aborted".to_string(),
+                ));
+            }
+            if !user.role.can_create_jobs() {
+                return Err(BurlError::Forbidden(format!(
+                    "pipeline owner role '{}' cannot execute jobs",
+                    user.role
+                )));
+            }
+            user.role
+        } else {
+            Role::Developer
+        };
+
+        Ok(ActorContext {
+            user_id: pipeline.created_by,
+            username: username_fallback.to_string(),
+            display_name,
+            email: None,
+            avatar_url: None,
+            role,
+            auth_method: burl_core::AuthMethod::Loopback,
+            scopes: None,
         })
     }
 
@@ -147,26 +219,21 @@ impl PipelineManager {
 
     async fn tick_scheduled_pipelines(self: &Arc<Self>) -> Result<()> {
         let now = Utc::now();
-        let due = self.store.list_due_scheduled_pipelines(now).await?;
+        let due = self.store.claim_due_scheduled_pipelines(now).await?;
         for pipeline in due {
-            let next_run = pipeline
-                .schedule_cron
-                .as_deref()
-                .and_then(|expr| CronSchedule::parse(expr).ok())
-                .and_then(|sched| sched.next_after(now));
-            // Advance schedule first so slow/concurrent ticks cannot double-trigger
-            self.store
-                .update_pipeline_schedule_run(pipeline.id, now, next_run)
-                .await?;
-
-            let actor = ActorContext {
-                user_id: pipeline.created_by,
-                username: "cron-scheduler".to_string(),
-                display_name: "Cron Scheduler".to_string(),
-                email: None,
-                avatar_url: None,
-                role: Role::Operator,
-                auth_method: burl_core::AuthMethod::Loopback,
+            let actor = match self
+                .resolve_automated_trigger_actor(
+                    &pipeline,
+                    "cron-scheduler",
+                    "Cron Scheduler".to_string(),
+                )
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    warn!(pipeline_id = %pipeline.id, error = %e, "skipping scheduled pipeline run");
+                    continue;
+                }
             };
             info!(pipeline_id = %pipeline.id, name = %pipeline.name, "triggering scheduled pipeline run");
             if let Err(e) = self
@@ -203,6 +270,7 @@ impl PipelineManager {
     ) -> Result<UpsertPipelineResponse> {
         let (mut def, yaml_source) = parse_definition_from_req(&req)?;
         apply_req_overrides(&mut def, &req);
+        enforce_pipeline_step_privileges(&def, actor)?;
 
         let now = Utc::now();
         let (schedule_cron, schedule_enabled, next_run_at) =
@@ -212,6 +280,7 @@ impl PipelineManager {
         def.webhook_enabled = webhook_enabled;
         let (webhook_secret_plain, webhook_secret_enc) = if webhook_enabled {
             let plain = generate_webhook_secret()?;
+            self.redactor.register_secret(&plain);
             let enc = self.settings.encrypt_secret(&plain)?;
             (Some(plain), Some(enc))
         } else {
@@ -254,15 +323,17 @@ impl PipelineManager {
         &self,
         id: Uuid,
         req: UpsertPipelineRequest,
+        actor: &ActorContext,
     ) -> Result<UpsertPipelineResponse> {
         let (existing, existing_secret_enc) = self
             .store
             .get_pipeline(id)
             .await?
-            .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
+            .ok_or_else(|| BurlError::NotFound(format!("pipeline '{id}' not found")))?;
 
         let (mut def, yaml_source) = parse_definition_from_req(&req)?;
         apply_req_overrides(&mut def, &req);
+        enforce_pipeline_step_privileges(&def, actor)?;
 
         let now = Utc::now();
         let (schedule_cron, schedule_enabled, next_run_at) = compute_schedule_fields(
@@ -276,6 +347,7 @@ impl PipelineManager {
         def.webhook_enabled = webhook_enabled;
         let (new_plain, secret_update) = if webhook_enabled && existing_secret_enc.is_none() {
             let plain = generate_webhook_secret()?;
+            self.redactor.register_secret(&plain);
             let enc = self.settings.encrypt_secret(&plain)?;
             (Some(plain), Some(Some(enc)))
         } else {
@@ -320,6 +392,7 @@ impl PipelineManager {
             .await?
             .ok_or_else(|| BurlError::InvalidRequest(format!("pipeline '{id}' not found")))?;
         let plain = generate_webhook_secret()?;
+        self.redactor.register_secret(&plain);
         let enc = self.settings.encrypt_secret(&plain)?;
         existing.webhook_enabled = true;
         existing.webhook_secret_configured = true;
@@ -368,19 +441,47 @@ impl PipelineManager {
         }
 
         let pipelines_dir = canon_repo.join(".burl").join("pipelines");
-        if !pipelines_dir.is_dir() {
-            return Ok(Vec::new());
+        let dir_meta = match std::fs::symlink_metadata(&pipelines_dir) {
+            Ok(m) => m,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(BurlError::Forbidden(
+                ".burl/pipelines must be a regular directory inside the repository".to_string(),
+            ));
+        }
+        let canon_pipelines_dir = std::fs::canonicalize(&pipelines_dir)?;
+        if !canon_pipelines_dir.starts_with(&canon_repo) {
+            return Err(BurlError::Forbidden(
+                ".burl/pipelines escapes the repository root".to_string(),
+            ));
         }
 
         let mut imported = Vec::new();
         let repo_str = canon_repo.display().to_string();
-        let entries = std::fs::read_dir(&pipelines_dir)?;
+        let entries = std::fs::read_dir(&canon_pipelines_dir)?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            let ext = path
+            if meta.len() > MAX_REPO_PIPELINE_YAML_BYTES {
+                return Err(BurlError::InvalidRequest(format!(
+                    "pipeline file '{}' exceeds max size ({} bytes)",
+                    path.display(),
+                    MAX_REPO_PIPELINE_YAML_BYTES
+                )));
+            }
+            let Ok(canon_file) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_pipelines_dir) {
+                continue;
+            }
+            let ext = canon_file
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
@@ -388,14 +489,15 @@ impl PipelineManager {
             if ext != "yaml" && ext != "yml" {
                 continue;
             }
-            let raw_yaml = std::fs::read_to_string(&path)?;
+            let raw_yaml = std::fs::read_to_string(&canon_file)?;
             let mut def = PipelineDefinition::from_yaml(&raw_yaml)?;
+            enforce_pipeline_step_privileges(&def, actor)?;
             if def.repo_path.is_none() {
                 def.repo_path = Some(repo_str.clone());
             }
-            let rel_source = path
+            let rel_source = canon_file
                 .strip_prefix(&canon_repo)
-                .unwrap_or(&path)
+                .unwrap_or(&canon_file)
                 .to_string_lossy()
                 .replace('\\', "/");
 
@@ -403,6 +505,14 @@ impl PipelineManager {
                 .store
                 .find_pipeline_by_source(&repo_str, &rel_source)
                 .await?;
+            if let Some(ref ex) = existing {
+                if !actor.role.can_write_job(actor.owns_job(ex.created_by)) {
+                    return Err(BurlError::Forbidden(format!(
+                        "role '{}' cannot overwrite pipeline '{}' owned by another user",
+                        actor.role, ex.name
+                    )));
+                }
+            }
             let now = Utc::now();
             let (schedule_cron, schedule_enabled, next_run_at) = compute_schedule_fields(
                 def.schedule_cron.as_deref(),
@@ -423,6 +533,7 @@ impl PipelineManager {
 
             let secret_to_set = if def.webhook_enabled && !existing_wh_cfg {
                 let plain = generate_webhook_secret()?;
+                self.redactor.register_secret(&plain);
                 Some(self.settings.encrypt_secret(&plain)?)
             } else {
                 None
@@ -502,12 +613,12 @@ impl PipelineManager {
         pipeline_id: Uuid,
         raw_body: &[u8],
         sig_header: Option<&str>,
-        secret_header: Option<&str>,
+        delivery_header: Option<&str>,
         event_header: Option<&str>,
     ) -> Result<PipelineRunDetail> {
         let (pipeline, secret_enc) =
             self.store.get_pipeline(pipeline_id).await?.ok_or_else(|| {
-                BurlError::InvalidRequest(format!("pipeline '{pipeline_id}' not found"))
+                BurlError::NotFound(format!("pipeline '{pipeline_id}' not found"))
             })?;
 
         if !pipeline.webhook_enabled {
@@ -523,17 +634,34 @@ impl PipelineManager {
         };
         let expected_secret = self.settings.decrypt_secret(enc)?;
 
-        let verified = if let Some(sig) = sig_header.map(str::trim).filter(|s| !s.is_empty()) {
-            verify_hmac_sha256_signature(&expected_secret, raw_body, sig)
-        } else if let Some(sec) = secret_header.map(str::trim).filter(|s| !s.is_empty()) {
-            constant_time_eq(sec.as_bytes(), expected_secret.as_bytes())
-        } else {
-            false
-        };
+        let sig = sig_header
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BurlError::Unauthorized(
+                    "missing required HMAC-SHA256 webhook signature (X-Burl-Signature-256 / X-Hub-Signature-256)"
+                        .to_string(),
+                )
+            })?;
 
-        if !verified {
+        if !verify_hmac_sha256_signature(&expected_secret, raw_body, sig) {
             return Err(BurlError::Unauthorized(
-                "invalid or missing webhook signature".to_string(),
+                "invalid webhook HMAC-SHA256 signature".to_string(),
+            ));
+        }
+
+        let replay_key = if let Some(deliv) = delivery_header.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("{pipeline_id}:id:{deliv}")
+        } else {
+            let mut material = Vec::with_capacity(sig.len() + raw_body.len() + 1);
+            material.extend_from_slice(sig.as_bytes());
+            material.push(0);
+            material.extend_from_slice(raw_body);
+            format!("{pipeline_id}:sig:{}", sha256_hex(&material))
+        };
+        if !self.record_webhook_delivery(replay_key) {
+            return Err(BurlError::InvalidState(
+                "duplicate or replayed webhook delivery rejected".to_string(),
             ));
         }
 
@@ -569,15 +697,13 @@ impl PipelineManager {
             }
         }
 
-        let actor = ActorContext {
-            user_id: pipeline.created_by,
-            username: "webhook".to_string(),
-            display_name: format!("Webhook ({})", event_header.unwrap_or("trigger")),
-            email: None,
-            avatar_url: None,
-            role: Role::Operator,
-            auth_method: burl_core::AuthMethod::Loopback,
-        };
+        let actor = self
+            .resolve_automated_trigger_actor(
+                &pipeline,
+                "webhook",
+                format!("Webhook ({})", event_header.unwrap_or("trigger")),
+            )
+            .await?;
 
         self.trigger_run(
             pipeline_id,
@@ -791,18 +917,26 @@ impl PipelineManager {
                 .collect::<HashMap<String, PipelineStepRun>>(),
         ));
         let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let step_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PIPELINE_STEPS));
 
         loop {
             if handle.cancel.is_cancelled() {
-                let mut guard = state.lock().await;
-                let now = Utc::now();
-                for step in guard.values_mut() {
-                    if !step.status.is_terminal() {
-                        step.status = PipelineStepStatus::Cancelled;
-                        step.finished_at = Some(now);
-                        step.error_message = Some("Cancelled".to_string());
-                        let _ = self.store.update_pipeline_step(step).await;
+                let to_persist: Vec<PipelineStepRun> = {
+                    let mut guard = state.lock().await;
+                    let now = Utc::now();
+                    let mut updates = Vec::new();
+                    for step in guard.values_mut() {
+                        if !step.status.is_terminal() {
+                            step.status = PipelineStepStatus::Cancelled;
+                            step.finished_at = Some(now);
+                            step.error_message = Some("Cancelled".to_string());
+                            updates.push(step.clone());
+                        }
                     }
+                    updates
+                };
+                for step in &to_persist {
+                    let _ = self.store.update_pipeline_step(step).await;
                 }
                 break;
             }
@@ -812,39 +946,46 @@ impl PipelineManager {
                 let mut ap = handle.approvals.lock().await;
                 ap.drain().collect()
             };
-            for (sk, dec) in pending_decisions {
+            let mut approval_updates = Vec::new();
+            if !pending_decisions.is_empty() {
                 let mut guard = state.lock().await;
-                if let Some(step) = guard.get_mut(&sk) {
-                    if step.status == PipelineStepStatus::WaitingForApproval {
-                        let now = Utc::now();
-                        step.status = if dec.approved {
-                            PipelineStepStatus::Succeeded
-                        } else {
-                            PipelineStepStatus::Failed
-                        };
-                        step.approval_note = dec.note.clone();
-                        step.approved_by_id = dec.actor_id;
-                        step.approved_by_name = Some(dec.actor_name.clone());
-                        step.finished_at = Some(now);
-                        step.outputs = serde_json::json!({
-                            "approved": dec.approved,
-                            "approved_by": dec.actor_name,
-                            "note": dec.note,
-                        });
-                        if !dec.approved {
-                            step.error_message = Some(
-                                dec.note
-                                    .unwrap_or_else(|| "Approval gate denied".to_string()),
-                            );
+                for (sk, dec) in pending_decisions {
+                    if let Some(step) = guard.get_mut(&sk) {
+                        if step.status == PipelineStepStatus::WaitingForApproval {
+                            let now = Utc::now();
+                            step.status = if dec.approved {
+                                PipelineStepStatus::Succeeded
+                            } else {
+                                PipelineStepStatus::Failed
+                            };
+                            step.approval_note = dec.note.clone();
+                            step.approved_by_id = dec.actor_id;
+                            step.approved_by_name = Some(dec.actor_name.clone());
+                            step.finished_at = Some(now);
+                            step.outputs = serde_json::json!({
+                                "approved": dec.approved,
+                                "approved_by": dec.actor_name,
+                                "note": dec.note,
+                            });
+                            if !dec.approved {
+                                step.error_message = Some(
+                                    dec.note
+                                        .unwrap_or_else(|| "Approval gate denied".to_string()),
+                                );
+                            }
+                            approval_updates.push(step.clone());
                         }
-                        let _ = self.store.update_pipeline_step(step).await;
                     }
                 }
+            }
+            for step in &approval_updates {
+                let _ = self.store.update_pipeline_step(step).await;
             }
 
             // 2. Evaluate Pending steps: skip unsatisfied edges, collect ready steps
             let mut to_launch: Vec<PipelineStepDef> = Vec::new();
             let mut progressed = false;
+            let mut step_updates: Vec<PipelineStepRun> = Vec::new();
             {
                 let mut guard = state.lock().await;
                 let snapshot: HashMap<String, PipelineStepStatus> =
@@ -892,7 +1033,7 @@ impl PipelineManager {
                         let now = Utc::now();
                         step_run.status = PipelineStepStatus::Skipped;
                         step_run.finished_at = Some(now);
-                        let _ = self.store.update_pipeline_step(step_run).await;
+                        step_updates.push(step_run.clone());
                         progressed = true;
                         continue;
                     }
@@ -901,19 +1042,22 @@ impl PipelineManager {
                     if step_def.kind == PipelineStepKind::Approval {
                         step_run.status = PipelineStepStatus::WaitingForApproval;
                         step_run.started_at = Some(Utc::now());
-                        let _ = self.store.update_pipeline_step(step_run).await;
+                        step_updates.push(step_run.clone());
                         progressed = true;
                     } else {
                         step_run.status = PipelineStepStatus::Running;
                         step_run.started_at = Some(Utc::now());
-                        let _ = self.store.update_pipeline_step(step_run).await;
+                        step_updates.push(step_run.clone());
                         to_launch.push(step_def.clone());
                         progressed = true;
                     }
                 }
             }
+            for step in &step_updates {
+                let _ = self.store.update_pipeline_step(step).await;
+            }
 
-            // 3. Launch ready Job steps in parallel (true fan-out!)
+            // 3. Launch ready Job steps in parallel (bounded fan-out!)
             for step_def in to_launch {
                 in_flight.lock().await.insert(step_def.key.clone());
                 let mgr = Arc::clone(&self);
@@ -923,16 +1067,25 @@ impl PipelineManager {
                 let state_c = Arc::clone(&state);
                 let in_flight_c = Arc::clone(&in_flight);
                 let handle_c = Arc::clone(&handle);
+                let sem_c = Arc::clone(&step_semaphore);
                 tokio::spawn(async move {
-                    mgr.execute_job_step(
-                        pipeline_c,
-                        run_c,
-                        step_def.clone(),
-                        actor_c,
-                        state_c,
-                        handle_c.clone(),
-                    )
-                    .await;
+                    let permit = tokio::select! {
+                        _ = handle_c.cancel.cancelled() => None,
+                        p = sem_c.acquire_owned() => p.ok(),
+                    };
+                    if let Some(_permit) = permit {
+                        if !handle_c.cancel.is_cancelled() {
+                            mgr.execute_job_step(
+                                pipeline_c,
+                                run_c,
+                                step_def.clone(),
+                                actor_c,
+                                state_c,
+                                handle_c.clone(),
+                            )
+                            .await;
+                        }
+                    }
                     in_flight_c.lock().await.remove(&step_def.key);
                     handle_c.wake.notify_waiters();
                 });
@@ -1076,7 +1229,29 @@ impl PipelineManager {
             .unwrap_or_default();
 
         for (k, v) in &step_def.env {
-            step_env.insert(k.clone(), v.clone());
+            if !is_blocked_child_env(k) {
+                step_env.insert(k.clone(), v.clone());
+            }
+        }
+        // Pass pipeline inputs safely as BURL_INPUT_<KEY> environment variables
+        for (k, v) in &run.inputs {
+            let suffix: String = k
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .take(64)
+                .collect();
+            if !suffix.is_empty() {
+                let env_key = format!("BURL_INPUT_{suffix}");
+                if !is_blocked_child_env(&env_key) {
+                    step_env.insert(env_key, v.clone());
+                }
+            }
         }
         step_env.insert("BURL_PIPELINE_ID".to_string(), pipeline.id.to_string());
         step_env.insert("BURL_PIPELINE_RUN_ID".to_string(), run_id.to_string());
@@ -1098,21 +1273,21 @@ impl PipelineManager {
         step_env.insert(
             "BURL_UPSTREAM_OUTPUTS_FILE".to_string(),
             self.artifacts
-                .upstream_outputs_path(run_id)
+                .upstream_outputs_path(run_id, &step_def.key)
                 .display()
                 .to_string(),
         );
         step_env.insert(
             "BURL_UPSTREAM_ARTIFACTS_DIR".to_string(),
             self.artifacts
-                .upstream_artifacts_dir(run_id)
+                .upstream_artifacts_dir(run_id, &step_def.key)
                 .display()
                 .to_string(),
         );
         step_env.insert(
             "BURL_INPUT_ARTIFACTS_DIR".to_string(),
             self.artifacts
-                .upstream_artifacts_dir(run_id)
+                .upstream_artifacts_dir(run_id, &step_def.key)
                 .display()
                 .to_string(),
         );
@@ -1134,7 +1309,8 @@ impl PipelineManager {
             }
         }
 
-        let rendered_prompt = render_step_prompt(
+        let rendered_prompt = render_step_prompt_for_agent(
+            step_def.agent,
             &step_def.prompt,
             run_id,
             &run.inputs,
@@ -1189,14 +1365,17 @@ impl PipelineManager {
 
             let job_id = created_job.id;
             handle.active_job_ids.lock().await.insert(job_id);
-            {
+            let step_snapshot = {
                 let mut guard = state.lock().await;
-                if let Some(s) = guard.get_mut(&step_def.key) {
+                guard.get_mut(&step_def.key).map(|s| {
                     s.attempt = attempt;
                     s.job_id = Some(job_id);
                     s.status = PipelineStepStatus::Running;
-                    let _ = self.store.update_pipeline_step(s).await;
-                }
+                    s.clone()
+                })
+            };
+            if let Some(s) = step_snapshot {
+                let _ = self.store.update_pipeline_step(&s).await;
             }
 
             let final_job = self.wait_for_job_terminal(job_id, &handle.cancel).await;
@@ -1227,24 +1406,34 @@ impl PipelineManager {
 
             match final_job.map(|j| (j.status, j.error_message)) {
                 Some((JobStatus::Succeeded, _)) => {
-                    let mut guard = state.lock().await;
-                    if let Some(s) = guard.get_mut(&step_def.key) {
-                        s.status = PipelineStepStatus::Succeeded;
-                        s.outputs = outputs;
-                        s.finished_at = Some(Utc::now());
-                        s.error_message = None;
-                        let _ = self.store.update_pipeline_step(s).await;
+                    let snap = {
+                        let mut guard = state.lock().await;
+                        guard.get_mut(&step_def.key).map(|s| {
+                            s.status = PipelineStepStatus::Succeeded;
+                            s.outputs = outputs;
+                            s.finished_at = Some(Utc::now());
+                            s.error_message = None;
+                            s.clone()
+                        })
+                    };
+                    if let Some(s) = snap {
+                        let _ = self.store.update_pipeline_step(&s).await;
                     }
                     return;
                 }
                 Some((JobStatus::Cancelled, err)) => {
-                    let mut guard = state.lock().await;
-                    if let Some(s) = guard.get_mut(&step_def.key) {
-                        s.status = PipelineStepStatus::Cancelled;
-                        s.outputs = outputs;
-                        s.finished_at = Some(Utc::now());
-                        s.error_message = err.or_else(|| Some("Cancelled".to_string()));
-                        let _ = self.store.update_pipeline_step(s).await;
+                    let snap = {
+                        let mut guard = state.lock().await;
+                        guard.get_mut(&step_def.key).map(|s| {
+                            s.status = PipelineStepStatus::Cancelled;
+                            s.outputs = outputs;
+                            s.finished_at = Some(Utc::now());
+                            s.error_message = err.or_else(|| Some("Cancelled".to_string()));
+                            s.clone()
+                        })
+                    };
+                    if let Some(s) = snap {
+                        let _ = self.store.update_pipeline_step(&s).await;
                     }
                     return;
                 }
@@ -1256,13 +1445,18 @@ impl PipelineManager {
                     if attempt < max_attempts && !handle.cancel.is_cancelled() {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     } else {
-                        let mut guard = state.lock().await;
-                        if let Some(s) = guard.get_mut(&step_def.key) {
-                            s.status = PipelineStepStatus::Failed;
-                            s.outputs = outputs;
-                            s.finished_at = Some(Utc::now());
-                            s.error_message = last_error.clone();
-                            let _ = self.store.update_pipeline_step(s).await;
+                        let snap = {
+                            let mut guard = state.lock().await;
+                            guard.get_mut(&step_def.key).map(|s| {
+                                s.status = PipelineStepStatus::Failed;
+                                s.outputs = outputs;
+                                s.finished_at = Some(Utc::now());
+                                s.error_message = last_error.clone();
+                                s.clone()
+                            })
+                        };
+                        if let Some(s) = snap {
+                            let _ = self.store.update_pipeline_step(&s).await;
                         }
                         return;
                     }
@@ -1284,12 +1478,17 @@ impl PipelineManager {
         step_key: &str,
         message: String,
     ) {
-        let mut guard = state.lock().await;
-        if let Some(s) = guard.get_mut(step_key) {
-            s.status = PipelineStepStatus::Failed;
-            s.finished_at = Some(Utc::now());
-            s.error_message = Some(message);
-            let _ = self.store.update_pipeline_step(s).await;
+        let snap = {
+            let mut guard = state.lock().await;
+            guard.get_mut(step_key).map(|s| {
+                s.status = PipelineStepStatus::Failed;
+                s.finished_at = Some(Utc::now());
+                s.error_message = Some(message);
+                s.clone()
+            })
+        };
+        if let Some(s) = snap {
+            let _ = self.store.update_pipeline_step(&s).await;
         }
     }
 
@@ -1332,6 +1531,32 @@ impl PipelineManager {
             }
         }
     }
+}
+
+fn enforce_pipeline_step_privileges(def: &PipelineDefinition, actor: &ActorContext) -> Result<()> {
+    if actor.role.can_manage_system() {
+        return Ok(());
+    }
+    for step in &def.steps {
+        if step.agent == AgentKind::CustomShell {
+            return Err(BurlError::Forbidden(format!(
+                "step '{}': custom-shell steps require Admin or Operator role",
+                step.key
+            )));
+        }
+        if step
+            .command_override
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(BurlError::Forbidden(format!(
+                "step '{}': command_override requires Admin or Operator role",
+                step.key
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_definition_from_req(

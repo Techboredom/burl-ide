@@ -157,8 +157,17 @@ fn binary_candidates(kind: AgentKind) -> &'static [&'static str] {
 
 /// Resolves the executable path for an agent preset on the local host, checking explicit override,
 /// `BURL_<AGENT>_BIN` env var, and system `PATH`.
+fn is_valid_binary_override(bin: &str) -> bool {
+    !bin.is_empty()
+        && !bin.starts_with('-')
+        && !bin.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<PathBuf> {
     if let Some(custom) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_binary_override(custom) {
+            return None;
+        }
         return find_executable(custom);
     }
 
@@ -179,6 +188,9 @@ pub fn resolve_binary(kind: AgentKind, override_bin: Option<&str>) -> Option<Pat
 /// without probing the control-plane host filesystem.
 pub fn resolve_remote_program(kind: AgentKind, override_bin: Option<&str>) -> Option<String> {
     if let Some(custom) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_binary_override(custom) {
+            return None;
+        }
         return Some(custom.to_string());
     }
     if let Some(key) = env_var_for_kind(kind) {

@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use burl_core::{
-    BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint,
-    RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
-    WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_blocked_child_env, is_control_plane_secret_env, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec,
+    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
+    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_local::LocalWorktreeRunner;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -32,6 +33,40 @@ const RUNNER_INTERNAL_ENVS: &[&str] = &[
 ];
 
 const MAX_EXEC_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_CONTAINER_MEMORY: &str = "4g";
+const DEFAULT_CONTAINER_CPUS: &str = "2";
+const DEFAULT_CONTAINER_PIDS: u32 = 512;
+const DEFAULT_CONTAINER_USER: &str = "10001:10001";
+
+fn scrubbed_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for secret in CONTROL_PLANE_SECRET_ENVS {
+        cmd.env_remove(secret);
+    }
+    for (k, _) in std::env::vars_os() {
+        if is_control_plane_secret_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+fn validate_resource_quantity(raw: &str, label: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 32
+        || s.starts_with('-')
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid container {label} limit '{raw}'"
+        )));
+    }
+    Ok(s.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerEngine {
@@ -284,6 +319,14 @@ impl ContainerRunner {
                 }
                 Err(e) => Err(BurlError::Io(e)),
             };
+            // Reap stopped container once exit status is collected
+            let _ = scrubbed_command(&wait_cli)
+                .args(["rm", "-f", &wait_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
             let _ = exit_tx.send(exit);
         });
 
@@ -297,12 +340,7 @@ pub fn container_name_for_job(job_id: Uuid) -> String {
 }
 
 fn validate_config(cfg: &ContainerRunnerConfig) -> Result<()> {
-    if cfg.image.trim().is_empty() || cfg.image.trim().starts_with('-') {
-        return Err(BurlError::InvalidRequest(format!(
-            "invalid container image '{}'",
-            cfg.image
-        )));
-    }
+    validate_container_image_ref(&cfg.image)?;
     if let Some(ref relabel) = cfg.selinux_relabel {
         if relabel != "Z" && relabel != "z" {
             return Err(BurlError::InvalidRequest(format!(
@@ -311,11 +349,21 @@ fn validate_config(cfg: &ContainerRunnerConfig) -> Result<()> {
         }
     }
     if let Some(ref net) = cfg.network {
-        if net.trim().is_empty() || net.trim().starts_with('-') {
+        let trimmed = net.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(BurlError::InvalidRequest(format!(
                 "invalid container network '{net}'"
             )));
         }
+    }
+    if let Some(ref mem) = cfg.memory_limit {
+        validate_resource_quantity(mem, "memory")?;
+    }
+    if let Some(ref cpu) = cfg.cpu_limit {
+        validate_resource_quantity(cpu, "cpu")?;
     }
     Ok(())
 }
@@ -343,13 +391,27 @@ pub fn rewrite_control_plane_url_for_container(url: &str, engine: ContainerEngin
     url.to_string()
 }
 
-fn format_bind_mount(host: &Path, container: &str, selinux_relabel: Option<&str>) -> String {
-    match selinux_relabel {
-        Some(opt) if opt == "Z" || opt == "z" => {
-            format!("{}:{container}:{opt}", host.display())
-        }
-        _ => format!("{}:{container}", host.display()),
+fn format_bind_mount(
+    host: &Path,
+    container: &str,
+    selinux_relabel: Option<&str>,
+) -> Result<String> {
+    let host_str = host.to_string_lossy();
+    if host_str.is_empty()
+        || host_str.contains(':')
+        || host_str.chars().any(|c| c.is_control())
+    {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid host bind-mount path '{}'",
+            host.display()
+        )));
     }
+    Ok(match selinux_relabel {
+        Some(opt) if opt == "Z" || opt == "z" => {
+            format!("{host_str}:{container}:{opt}")
+        }
+        _ => format!("{host_str}:{container}"),
+    })
 }
 
 /// Pure, deterministic builder for `<docker|podman> run -d ...` arguments and safe child env map.
@@ -370,27 +432,36 @@ pub fn build_container_run_invocation(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config.image.trim());
 
-    if image.starts_with('-') || image.is_empty() {
-        return Err(BurlError::InvalidRequest(format!(
-            "invalid container image override '{image}'"
-        )));
-    }
+    validate_container_image_ref(image)?;
 
-    let memory = launch
-        .env
-        .get("BURL_K8S_STEP_MEMORY_LIMIT")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| config.memory_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let memory = validate_resource_quantity(
+        launch
+            .env
+            .get("BURL_K8S_STEP_MEMORY_LIMIT")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| config.memory_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(DEFAULT_CONTAINER_MEMORY),
+        "memory",
+    )?;
 
-    let cpus = launch
-        .env
-        .get("BURL_K8S_STEP_CPU_LIMIT")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| config.cpu_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let cpus = validate_resource_quantity(
+        launch
+            .env
+            .get("BURL_K8S_STEP_CPU_LIMIT")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| config.cpu_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(DEFAULT_CONTAINER_CPUS),
+        "cpu",
+    )?;
+
+    let pids = config
+        .pids_limit
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_CONTAINER_PIDS);
 
     let mut args = vec![
         "run".to_string(),
@@ -407,24 +478,13 @@ pub fn build_container_run_invocation(
         // Hardened OCI defaults
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
+        "--pids-limit".to_string(),
+        pids.to_string(),
+        "--memory".to_string(),
+        memory,
+        "--cpus".to_string(),
+        cpus,
     ];
-
-    if let Some(pids) = config.pids_limit {
-        if pids > 0 {
-            args.push("--pids-limit".to_string());
-            args.push(pids.to_string());
-        }
-    }
-
-    if let Some(mem) = memory {
-        args.push("--memory".to_string());
-        args.push(mem.to_string());
-    }
-
-    if let Some(cpu) = cpus {
-        args.push("--cpus".to_string());
-        args.push(cpu.to_string());
-    }
 
     let is_network_none = config
         .network
@@ -438,14 +498,19 @@ pub fn build_container_run_invocation(
         }
     }
 
-    // Engine-specific ergonomics
+    // Engine-specific ergonomics & non-root execution
     match config.engine {
         ContainerEngine::Podman => {
             if config.podman_userns_keep_id {
                 args.push("--userns=keep-id".to_string());
+            } else {
+                args.push("--user".to_string());
+                args.push(DEFAULT_CONTAINER_USER.to_string());
             }
         }
         ContainerEngine::Docker => {
+            args.push("--user".to_string());
+            args.push(DEFAULT_CONTAINER_USER.to_string());
             if config.add_host_gateway && !is_network_none {
                 args.push("--add-host=host.docker.internal:host-gateway".to_string());
             }
@@ -453,43 +518,57 @@ pub fn build_container_run_invocation(
     }
 
     let relabel = config.selinux_relabel.as_deref();
-    // Mount isolated job workspace at `/workspace`
+    // Mount ONLY the isolated per-job workspace at `/workspace`.
+    // Host repository `.git` directories are NEVER bind-mounted into containers;
+    // ContainerRunner::provision creates a self-contained clone inside `handle.path`.
     args.push("-v".to_string());
-    args.push(format_bind_mount(&handle.path, "/workspace", relabel));
+    args.push(format_bind_mount(&handle.path, "/workspace", relabel)?);
 
-    // If this workspace is a git worktree, mount the parent repo's `.git` common directory at
-    // its identical path so `git status`/`commit`/`diff` inside the container resolve gitdir.
-    if handle.is_worktree {
-        if let Some(ref repo_root) = handle.repo_root {
-            let dot_git = repo_root.join(".git");
-            if dot_git.is_dir() {
-                let git_str = dot_git.display().to_string();
-                args.push("-v".to_string());
-                args.push(format_bind_mount(&dot_git, &git_str, relabel));
-            }
-        }
-    }
-
-    // Optional pipeline artifacts directory bind-mount
+    // Optional pipeline artifacts directory bind-mount — strictly scoped to the current run_id
     if let Some(ref artifacts_dir) = config.artifacts_dir {
-        args.push("-v".to_string());
-        args.push(format_bind_mount(artifacts_dir, "/artifacts", relabel));
+        if let Some(run_id) = launch
+            .env
+            .get("BURL_PIPELINE_RUN_ID")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+        {
+            let run_dir = artifacts_dir.join(run_id);
+            args.push("-v".to_string());
+            args.push(format_bind_mount(&run_dir, "/artifacts", relabel)?);
+        }
     }
 
     args.push("-w".to_string());
     args.push("/workspace".to_string());
+
+    // Clear any image ENTRYPOINT so `launch.program` + `launch.args` execute directly
+    args.push("--entrypoint".to_string());
+    args.push(String::new());
 
     // Collect sanitized environment variables; pass keys via `-e KEY` and values via child env
     let mut child_env: HashMap<String, String> = HashMap::new();
     let mut sorted_keys: Vec<&String> = launch.env.keys().collect();
     sorted_keys.sort();
     for key in sorted_keys {
-        if CONTROL_PLANE_SECRET_ENVS.contains(&key.as_str())
-            || RUNNER_INTERNAL_ENVS.contains(&key.as_str())
+        if is_control_plane_secret_env(key)
+            || is_blocked_child_env(key)
+            || RUNNER_INTERNAL_ENVS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key))
+            || validate_env_key(key).is_err()
         {
             continue;
         }
         let raw_val = &launch.env[key];
+        if raw_val.contains('\0') {
+            continue;
+        }
         let val = if key == "BURL_WORKSPACE_DIR" {
             "/workspace".to_string()
         } else if key == "BURL_CONTROL_PLANE_URL" {
@@ -602,8 +681,146 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usi
 #[async_trait]
 impl JobRunner for ContainerRunner {
     async fn provision(&self, spec: &RunSpec) -> Result<WorkspaceHandle> {
-        let mut handle = self.local_worktrees.provision(spec).await?;
         let engine_label = self.config.engine.as_str();
+        if !spec.repo_path.exists() {
+            return Err(BurlError::Runner(format!(
+                "repository path does not exist: {}",
+                spec.repo_path.display()
+            )));
+        }
+
+        // Detect whether target is a git repository with a HEAD commit.
+        // If so, create a standalone local clone (--no-hardlinks) inside `worktree_root/<job_id>`
+        // so the container NEVER needs a bind-mount to the host repository's `.git` directory.
+        let top_out = scrubbed_command("git")
+            .arg("-C")
+            .arg(&spec.repo_path)
+            .args(["rev-parse", "--show-toplevel"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok();
+
+        let repo_root = top_out
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        if let Some(repo_root) = repo_root {
+            let has_head = scrubbed_command("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if has_head {
+                let clone_dir = self.config.worktree_root.join(spec.job_id.to_string());
+                if clone_dir.exists() {
+                    let _ = tokio::fs::remove_dir_all(&clone_dir).await;
+                }
+                let short_id = &spec.job_id.to_string()[..8];
+                let branch = format!("burl/{short_id}");
+                let base_ref = spec
+                    .base_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(base) = base_ref {
+                    validate_git_ref_name(base)?;
+                }
+
+                let mut clone_cmd = scrubbed_command("git");
+                clone_cmd.args(["clone", "--no-hardlinks"]);
+                if let Some(base) = base_ref {
+                    clone_cmd.args(["--branch", base]);
+                }
+                clone_cmd
+                    .arg("--")
+                    .arg(&repo_root)
+                    .arg(&clone_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                let out = clone_cmd.output().await?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(BurlError::Runner(format!(
+                        "failed to clone isolated container workspace: {stderr}"
+                    )));
+                }
+
+                // Check out isolated job branch inside the standalone clone
+                let co = scrubbed_command("git")
+                    .arg("-C")
+                    .arg(&clone_dir)
+                    .args(["checkout", "-B", &branch])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .await?;
+                if !co.status.success() {
+                    let stderr = String::from_utf8_lossy(&co.stderr).trim().to_string();
+                    return Err(BurlError::Runner(format!(
+                        "failed to checkout branch '{branch}' in container workspace: {stderr}"
+                    )));
+                }
+
+                // Point `origin` to upstream URL of parent repo if available (avoid leaking host path)
+                if let Ok(origin_out) = scrubbed_command("git")
+                    .arg("-C")
+                    .arg(&repo_root)
+                    .args(["remote", "get-url", "origin"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output()
+                    .await
+                {
+                    if origin_out.status.success() {
+                        let upstream = String::from_utf8_lossy(&origin_out.stdout)
+                            .trim()
+                            .to_string();
+                        if !upstream.is_empty() && !upstream.starts_with('-') {
+                            let _ = scrubbed_command("git")
+                                .arg("-C")
+                                .arg(&clone_dir)
+                                .args(["remote", "set-url", "origin", "--", &upstream])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .await;
+                        }
+                    }
+                }
+
+                let base_label = base_ref.unwrap_or("HEAD");
+                return Ok(WorkspaceHandle {
+                    job_id: spec.job_id,
+                    path: clone_dir,
+                    repo_root: Some(repo_root),
+                    base_branch: spec.base_branch.clone(),
+                    branch: Some(branch.clone()),
+                    is_worktree: false,
+                    note: Some(format!(
+                        "Standalone isolated git clone on branch '{branch}' from '{base_label}'; isolated in {engine_label} container"
+                    )),
+                });
+            }
+        }
+
+        let mut handle = self.local_worktrees.provision(spec).await?;
         let note = match handle.note.take() {
             Some(existing) => format!("{existing}; isolated in {engine_label} container"),
             None => format!("Isolated in {engine_label} container"),
@@ -633,10 +850,24 @@ impl JobRunner for ContainerRunner {
             "starting isolated agent container"
         );
 
-        let mut cmd = Command::new(&bin);
-        for secret in CONTROL_PLANE_SECRET_ENVS {
-            cmd.env_remove(secret);
+        if let Some(ref artifacts_dir) = self.config.artifacts_dir {
+            if let Some(run_id) = launch
+                .env
+                .get("BURL_PIPELINE_RUN_ID")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+            {
+                let _ = tokio::fs::create_dir_all(artifacts_dir.join(run_id)).await;
+            }
         }
+
+        let mut cmd = scrubbed_command(&bin);
         cmd.args(&args)
             .envs(&child_env)
             .stdin(Stdio::null())
@@ -740,14 +971,20 @@ impl JobRunner for ContainerRunner {
     async fn cleanup(&self, handle: &WorkspaceHandle) -> Result<()> {
         let bin = self.cli_bin();
         let container_name = container_name_for_job(handle.job_id);
-        let _ = Command::new(bin)
+        let _ = scrubbed_command(bin)
             .args(["rm", "-f", &container_name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
-        self.local_worktrees.cleanup(handle).await
+        if handle.is_worktree {
+            self.local_worktrees.cleanup(handle).await?;
+        } else if handle.path.starts_with(&self.config.worktree_root) && handle.path.exists() {
+            let path = handle.path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await;
+        }
+        Ok(())
     }
 
     async fn open_terminal(
@@ -758,8 +995,10 @@ impl JobRunner for ContainerRunner {
     ) -> Result<Option<RemoteTerminal>> {
         let container_name = container_name_for_job(job_id);
         if !self.is_container_running(&container_name).await {
-            // Fall back cleanly to host worktree PTY when container is no longer running.
-            return Ok(None);
+            // Never fall back to a host PTY when running in container isolation mode.
+            return Err(BurlError::InvalidState(format!(
+                "container '{container_name}' is not running; interactive terminal requires a running container"
+            )));
         }
 
         let bin = self.cli_bin().to_string();
@@ -777,6 +1016,11 @@ impl JobRunner for ContainerRunner {
         for secret in CONTROL_PLANE_SECRET_ENVS {
             cmd.env_remove(secret);
         }
+        for (k, _) in std::env::vars_os() {
+            if is_control_plane_secret_env(&k.to_string_lossy()) {
+                cmd.env_remove(k.to_string_lossy().as_ref());
+            }
+        }
         cmd.args([
             "exec",
             "-it",
@@ -792,12 +1036,13 @@ impl JobRunner for ContainerRunner {
             "exec ${SHELL:-/bin/sh}",
         ]);
 
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+        let child = pair.slave.spawn_command(cmd).map_err(|e| {
             BurlError::Runner(format!(
                 "failed to spawn '{bin} exec -it {container_name}': {e}"
             ))
         })?;
         drop(pair.slave);
+        let child_handle = Arc::new(std::sync::Mutex::new(Some(child)));
 
         let mut reader = pair
             .master
@@ -814,6 +1059,7 @@ impl JobRunner for ContainerRunner {
         let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(32);
 
         // Blocking reader thread -> async output channel
+        let reader_child = Arc::clone(&child_handle);
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
@@ -827,11 +1073,16 @@ impl JobRunner for ContainerRunner {
                     Err(_) => break,
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut guard) = reader_child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
         });
 
-        // Writer + resize task
+        // Writer + resize task; kills exec child immediately when client disconnects
+        let writer_child = Arc::clone(&child_handle);
         tokio::spawn(async move {
             let master = master;
             loop {
@@ -861,6 +1112,17 @@ impl JobRunner for ContainerRunner {
                     }
                 }
             }
+            drop(writer);
+            drop(master);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = writer_child.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            })
+            .await;
         });
 
         Ok(Some(RemoteTerminal {
@@ -885,10 +1147,7 @@ impl JobRunner for ContainerRunner {
         }
 
         let bin = self.cli_bin();
-        let mut cmd = Command::new(bin);
-        for secret in CONTROL_PLANE_SECRET_ENVS {
-            cmd.env_remove(secret);
-        }
+        let mut cmd = scrubbed_command(bin);
         cmd.arg("exec");
         if stdin_bytes.is_some() {
             cmd.arg("-i");
@@ -907,14 +1166,16 @@ impl JobRunner for ContainerRunner {
             .spawn()
             .map_err(|e| BurlError::Runner(format!("failed to spawn '{bin} exec': {e}")))?;
 
-        if let (Some(bytes), Some(mut stdin_pipe)) = (stdin_bytes, child.stdin.take()) {
-            let _ = stdin_pipe.write_all(&bytes).await;
-            let _ = stdin_pipe.shutdown().await;
-        }
-
+        let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let (stdout, stderr, status) = tokio::join!(
+        let (_, stdout, stderr, status) = tokio::join!(
+            async {
+                if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin_pipe) {
+                    let _ = pipe.write_all(&bytes).await;
+                    let _ = pipe.shutdown().await;
+                }
+            },
             async {
                 match stdout_pipe {
                     Some(r) => read_bounded(r, MAX_EXEC_OUTPUT_BYTES).await,
@@ -941,9 +1202,11 @@ impl JobRunner for ContainerRunner {
     async fn preview_endpoint(&self, job_id: Uuid) -> Result<PreviewEndpoint> {
         let container_name = container_name_for_job(job_id);
         if !self.is_container_running(&container_name).await {
-            return Ok(PreviewEndpoint::Loopback);
+            return Err(BurlError::InvalidState(format!(
+                "container '{container_name}' is not running; preview requires a running container"
+            )));
         }
-        let Ok(out) = Command::new(self.cli_bin())
+        let out = scrubbed_command(self.cli_bin())
             .args([
                 "inspect",
                 "-f",
@@ -955,15 +1218,19 @@ impl JobRunner for ContainerRunner {
             .stderr(Stdio::null())
             .output()
             .await
-        else {
-            return Ok(PreviewEndpoint::Loopback);
-        };
+            .map_err(|e| {
+                BurlError::Runner(format!(
+                    "failed to inspect container IP for '{container_name}': {e}"
+                ))
+            })?;
         if out.status.success() {
             if let Some(ip) = parse_container_ip(&String::from_utf8_lossy(&out.stdout)) {
                 return Ok(PreviewEndpoint::PodIp(ip));
             }
         }
-        Ok(PreviewEndpoint::Loopback)
+        Err(BurlError::InvalidState(format!(
+            "container '{container_name}' has no routable container network IP for preview"
+        )))
     }
 }
 
@@ -1000,6 +1267,7 @@ mod tests {
             "BURL_K8S_STEP_IMAGE".to_string(),
             "custom/rust-agent:1.2".to_string(),
         );
+        env.insert("BURL_PIPELINE_RUN_ID".to_string(), "run-abc123".to_string());
         LaunchSpec {
             program: "burl".to_string(),
             args: vec!["worker".to_string()],
@@ -1037,7 +1305,14 @@ mod tests {
         assert!(args.contains(&"4g".to_string()));
         assert!(args.contains(&"custom/rust-agent:1.2".to_string()));
         assert!(args.contains(&"/tmp/burl-worktrees/job-1:/workspace".to_string()));
-        assert!(args.contains(&"/tmp/burl-artifacts:/artifacts".to_string()));
+        assert!(args.contains(&"/tmp/burl-artifacts/run-abc123:/artifacts".to_string()));
+        assert!(args.contains(&"10001:10001".to_string()));
+        // Without BURL_PIPELINE_RUN_ID, root artifacts dir must NOT be mounted
+        let mut no_run_launch = sample_launch();
+        no_run_launch.env.remove("BURL_PIPELINE_RUN_ID");
+        let (no_run_args, _) =
+            build_container_run_invocation(&cfg, &sample_handle(job_id), &no_run_launch).unwrap();
+        assert!(!no_run_args.iter().any(|a| a.contains("/artifacts")));
 
         // Secret value is NOT in argv, only `-e ANTHROPIC_API_KEY`
         assert!(!args.iter().any(|a| a.contains("sk-ant-test")));

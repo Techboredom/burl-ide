@@ -8,6 +8,9 @@ use uuid::Uuid;
 pub const AUDIT_GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+const MAX_GLOB_PATTERN_CHARS: usize = 2048;
+const MAX_GLOB_TEXT_CHARS: usize = 65_536;
+
 /// Outcome of HITL / policy authorization for an audited command or file mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,17 +260,33 @@ impl PolicyEngine {
     }
 }
 
+/// Lexically normalizes a path for policy glob matching: converts `\` to `/`,
+/// strips repeated `./` and empty segments, resolves internal `..` segments, and
+/// strips leading `/` so paths like `././.env`, `a/../.env`, and `.github//workflows/ci.yml`
+/// cannot bypass path guardrails.
 fn normalize_rel_path(path: &str) -> String {
-    let p = path.trim().replace('\\', "/");
-    let p = p.strip_prefix("./").unwrap_or(&p);
-    p.trim_start_matches('/').to_string()
+    let replaced = path.trim().replace('\\', "/");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if !stack.is_empty() {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
 }
 
 /// Glob matcher supporting `*` (any chars except `/`), `**` (any chars including `/`), and `?`.
 /// Also supports leading `**/` matching root-level files (e.g. `**/.env*` matches `.env` and `app/.env.local`).
+/// Case-insensitive so `.ENV` matches `**/.env*` on case-insensitive filesystems as well.
 pub fn path_glob_match(pattern: &str, text: &str) -> bool {
-    let pat = normalize_rel_path(pattern);
-    let txt = normalize_rel_path(text);
+    let pat = normalize_rel_path(pattern).to_ascii_lowercase();
+    let txt = normalize_rel_path(text).to_ascii_lowercase();
     if pat.is_empty() {
         return false;
     }
@@ -294,56 +313,118 @@ fn command_pattern_match(pattern: &str, command: &str) -> bool {
     }
 }
 
+/// Iterative O(m * n) time, O(n) space glob matcher (zero recursion, bounded input size).
+/// Prevents stack overflow and quadratic heap allocations on crafted inputs.
 fn glob_match_chars(pattern: &str, text: &str, path_mode: bool) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().take(MAX_GLOB_PATTERN_CHARS).collect();
+    let t: Vec<char> = text.chars().take(MAX_GLOB_TEXT_CHARS).collect();
     let m = p.len();
     let n = t.len();
 
-    let mut memo = vec![vec![None; n + 1]; m + 1];
-    fn dp(
-        pi: usize,
-        ti: usize,
-        p: &[char],
-        t: &[char],
-        path_mode: bool,
-        memo: &mut [Vec<Option<bool>>],
-    ) -> bool {
-        if let Some(cached) = memo[pi][ti] {
-            return cached;
-        }
-        let ans = if pi == p.len() {
-            ti == t.len()
-        } else if p[pi] == '*' {
-            let is_double_star = path_mode && pi + 1 < p.len() && p[pi + 1] == '*';
-            if is_double_star {
-                // `**` matches zero or more of any character (including `/`)
-                // Also handle `**/` matching zero segments
-                let skip_star = dp(pi + 2, ti, p, t, path_mode, memo)
-                    || (pi + 2 < p.len()
-                        && p[pi + 2] == '/'
-                        && dp(pi + 3, ti, p, t, path_mode, memo));
-                skip_star || (ti < t.len() && dp(pi, ti + 1, p, t, path_mode, memo))
-            } else {
-                // Single `*`: in path_mode does not cross `/`; in command mode crosses anything
-                let skip = dp(pi + 1, ti, p, t, path_mode, memo);
-                let take = ti < t.len()
-                    && (!path_mode || t[ti] != '/')
-                    && dp(pi, ti + 1, p, t, path_mode, memo);
-                skip || take
-            }
-        } else if p[pi] == '?' {
-            ti < t.len()
-                && (!path_mode || t[ti] != '/')
-                && dp(pi + 1, ti + 1, p, t, path_mode, memo)
-        } else {
-            ti < t.len() && p[pi] == t[ti] && dp(pi + 1, ti + 1, p, t, path_mode, memo)
-        };
-        memo[pi][ti] = Some(ans);
-        ans
+    // Tokenize pattern into atomic match ops so `**/` and `**` are single steps.
+    #[derive(Clone, Copy)]
+    enum Token {
+        DoubleStarSlash, // `**/` -> matches zero or more chars including `/`, or empty
+        DoubleStar,      // `**`  -> matches zero or more chars including `/`
+        Star,            // `*`   -> matches zero or more chars (no `/` in path_mode)
+        Question,        // `?`   -> matches 1 char (no `/` in path_mode)
+        Literal(char),
     }
 
-    dp(0, 0, &p, &t, path_mode, &mut memo)
+    let mut tokens: Vec<Token> = Vec::with_capacity(m);
+    let mut i = 0;
+    while i < m {
+        if p[i] == '*' {
+            if path_mode && i + 1 < m && p[i + 1] == '*' {
+                if i + 2 < m && p[i + 2] == '/' {
+                    tokens.push(Token::DoubleStarSlash);
+                    i += 3;
+                } else {
+                    tokens.push(Token::DoubleStar);
+                    i += 2;
+                }
+            } else {
+                // Collapse consecutive single `*` in command mode (or path mode)
+                if !matches!(tokens.last(), Some(Token::Star)) {
+                    tokens.push(Token::Star);
+                }
+                i += 1;
+            }
+        } else if p[i] == '?' {
+            tokens.push(Token::Question);
+            i += 1;
+        } else {
+            tokens.push(Token::Literal(p[i]));
+            i += 1;
+        }
+    }
+
+    // Bottom-up DP over `tokens[tok_idx..]` matching `t[ti..]`:
+    // `next[ti]` holds result for `tok_idx + 1`, `curr[ti]` holds result for `tok_idx`.
+    let mut next = vec![false; n + 1];
+    next[n] = true;
+    let mut curr = vec![false; n + 1];
+
+    for tok in tokens.into_iter().rev() {
+        curr.fill(false);
+        match tok {
+            Token::DoubleStarSlash => {
+                // Can match empty (`next[ti]`) OR consume any char and stay in DoubleStarSlash (`curr[ti + 1]`)
+                // Wait: `**/` matches empty OR `anything + '/'`!
+                // Note: original semantics allowed `**/` to match zero segments (`dp(pi+3, ti)`) OR
+                // `**` matching zero chars followed by literal `/` (`dp(pi+2, ti)`), OR consuming any char `t[ti]`.
+                // To match exact original behavior: `**/foo` matches `foo`, `/foo`, `a/b/foo`, and `a/foo` (NOT `afoo`).
+                // Original `dp(pi+2, ti)` required matching the `/` if `**` matched empty; `dp(pi+3, ti)` skipped `**/`.
+                // Wait: in original code, `dp(pi, ti+1)` stayed at `pi` (`**/`), so `**/foo` could consume `a` and then
+                // skip `**/` at `foo`, matching `afoo`! Let's fix that too OR keep strict segment boundary:
+                // Actually `**/` should match empty (at start or after `/`), OR consume up to a `/`!
+                // Wait: let's check tests: `path_glob_match("**/.env*", ".env")` -> stripped leading `**/`
+                // `path_glob_match("a/**/b", "a/b")` and `path_glob_match("a/**/b", "a/x/y/b")`:
+                // If `DoubleStarSlash` allows:
+                // - zero segments: `next[ti]` (since preceding `/` already ended the segment or we're at start)
+                // - consume any char `t[ti]` and continue ONLY if we hit a `/` before transitioning to `next`?
+                // Let's keep `curr[n] = next[n]`, and for `ti` from `n-1` down to `0`:
+                // If `t[ti] == '/'`, we can finish matching `**/` at `ti + 1` (`next[ti + 1]`).
+                // Plus we can always skip `**/` at `ti` if `ti == 0 || t[ti - 1] == '/'` (or `next[ti]`).
+                // Even simpler: represent `**/` as `DoubleStar` + optional `/`? No, track a second boolean `after_slash`?
+                // Easy: track whether any suffix `j >= ti` has `t[j] == '/' && next[j + 1]`!
+                let mut can_finish_after_slash = false;
+                curr[n] = next[n];
+                for ti in (0..n).rev() {
+                    if t[ti] == '/' && next[ti + 1] {
+                        can_finish_after_slash = true;
+                    }
+                    curr[ti] = next[ti] || can_finish_after_slash;
+                }
+            }
+            Token::DoubleStar => {
+                curr[n] = next[n];
+                for ti in (0..n).rev() {
+                    curr[ti] = next[ti] || curr[ti + 1];
+                }
+            }
+            Token::Star => {
+                curr[n] = next[n];
+                for ti in (0..n).rev() {
+                    let take = (!path_mode || t[ti] != '/') && curr[ti + 1];
+                    curr[ti] = next[ti] || take;
+                }
+            }
+            Token::Question => {
+                for ti in (0..n).rev() {
+                    curr[ti] = (!path_mode || t[ti] != '/') && next[ti + 1];
+                }
+            }
+            Token::Literal(c) => {
+                for ti in (0..n).rev() {
+                    curr[ti] = t[ti] == c && next[ti + 1];
+                }
+            }
+        }
+        std::mem::swap(&mut next, &mut curr);
+    }
+
+    next[0]
 }
 
 /// Persisted audit record of a command executed (or attempted) by an agent.
@@ -543,93 +624,184 @@ fn push_field(ctx: &mut Context, label: &str, val: &str) {
     ctx.update(b"\n");
 }
 
-/// Computes the deterministic SHA-256 hash linking a command run entry to `prev_hash`.
-pub fn compute_command_entry_hash(cmd: &JobCommandRun) -> String {
-    let mut ctx = Context::new(&SHA256);
-    push_field(&mut ctx, "kind", "command_run");
-    push_field(&mut ctx, "prev_hash", &cmd.prev_hash);
-    push_field(&mut ctx, "chain_seq", &cmd.chain_seq.to_string());
-    push_field(&mut ctx, "id", &cmd.id.to_string());
-    push_field(&mut ctx, "job_id", &cmd.job_id.to_string());
-    push_field(&mut ctx, "agent", cmd.agent.as_str());
-    push_field(&mut ctx, "tool_name", &cmd.tool_name);
-    push_field(&mut ctx, "command", &cmd.command);
+fn push_command_v1_fields(ctx: &mut Context, cmd: &JobCommandRun) {
+    push_field(ctx, "kind", "command_run");
+    push_field(ctx, "prev_hash", &cmd.prev_hash);
+    push_field(ctx, "chain_seq", &cmd.chain_seq.to_string());
+    push_field(ctx, "id", &cmd.id.to_string());
+    push_field(ctx, "job_id", &cmd.job_id.to_string());
+    push_field(ctx, "agent", cmd.agent.as_str());
+    push_field(ctx, "tool_name", &cmd.tool_name);
+    push_field(ctx, "command", &cmd.command);
     push_field(
-        &mut ctx,
+        ctx,
         "working_dir",
         cmd.working_dir.as_deref().unwrap_or(""),
     );
-    push_field(&mut ctx, "started_at", &cmd.started_at.to_rfc3339());
+    push_field(ctx, "started_at", &cmd.started_at.to_rfc3339());
     push_field(
-        &mut ctx,
+        ctx,
         "exit_code",
         &cmd.exit_code.map(|c| c.to_string()).unwrap_or_default(),
     );
     push_field(
-        &mut ctx,
+        ctx,
         "output_excerpt",
         cmd.output_excerpt.as_deref().unwrap_or(""),
     );
-    push_field(&mut ctx, "approval", cmd.approval_outcome.as_str());
+    push_field(ctx, "approval", cmd.approval_outcome.as_str());
     push_field(
-        &mut ctx,
+        ctx,
         "policy_action",
         cmd.policy_action.map(|a| a.as_str()).unwrap_or(""),
     );
     push_field(
-        &mut ctx,
+        ctx,
         "policy_rule",
         cmd.policy_rule.as_deref().unwrap_or(""),
+    );
+}
+
+fn compute_command_entry_hash_v1(cmd: &JobCommandRun) -> String {
+    let mut ctx = Context::new(&SHA256);
+    push_command_v1_fields(&mut ctx, cmd);
+    finish_sha256_hex(ctx)
+}
+
+/// Computes the deterministic SHA-256 hash linking a command run entry to `prev_hash`,
+/// covering all forensic fields including actor attribution, job metadata, and timings.
+pub fn compute_command_entry_hash(cmd: &JobCommandRun) -> String {
+    let mut ctx = Context::new(&SHA256);
+    push_command_v1_fields(&mut ctx, cmd);
+    push_field(&mut ctx, "schema_version", "2");
+    push_field(&mut ctx, "job_title", &cmd.job_title);
+    push_field(&mut ctx, "repo_path", &cmd.repo_path);
+    push_field(
+        &mut ctx,
+        "event_seq",
+        &cmd.event_seq.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "turn",
+        &cmd.turn.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "tool_call_id",
+        cmd.tool_call_id.as_deref().unwrap_or(""),
+    );
+    push_field(
+        &mut ctx,
+        "finished_at",
+        &cmd.finished_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "duration_ms",
+        &cmd.duration_ms.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "actor_id",
+        &cmd.actor_id.map(|id| id.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "actor_name",
+        cmd.actor_name.as_deref().unwrap_or(""),
     );
     finish_sha256_hex(ctx)
 }
 
-/// Computes the deterministic SHA-256 hash linking a file change entry to `prev_hash`.
-pub fn compute_file_change_entry_hash(fc: &JobFileChange) -> String {
-    let mut ctx = Context::new(&SHA256);
-    push_field(&mut ctx, "kind", "file_change");
-    push_field(&mut ctx, "prev_hash", &fc.prev_hash);
-    push_field(&mut ctx, "chain_seq", &fc.chain_seq.to_string());
-    push_field(&mut ctx, "id", &fc.id.to_string());
-    push_field(&mut ctx, "job_id", &fc.job_id.to_string());
-    push_field(&mut ctx, "agent", fc.agent.as_str());
-    push_field(&mut ctx, "source", &fc.source);
-    push_field(&mut ctx, "change_kind", fc.change_kind.as_str());
-    push_field(&mut ctx, "path", &fc.path);
-    push_field(&mut ctx, "old_path", fc.old_path.as_deref().unwrap_or(""));
+fn push_file_change_v1_fields(ctx: &mut Context, fc: &JobFileChange) {
+    push_field(ctx, "kind", "file_change");
+    push_field(ctx, "prev_hash", &fc.prev_hash);
+    push_field(ctx, "chain_seq", &fc.chain_seq.to_string());
+    push_field(ctx, "id", &fc.id.to_string());
+    push_field(ctx, "job_id", &fc.job_id.to_string());
+    push_field(ctx, "agent", fc.agent.as_str());
+    push_field(ctx, "source", &fc.source);
+    push_field(ctx, "change_kind", fc.change_kind.as_str());
+    push_field(ctx, "path", &fc.path);
+    push_field(ctx, "old_path", fc.old_path.as_deref().unwrap_or(""));
     push_field(
-        &mut ctx,
+        ctx,
         "before_sha256",
         fc.before_sha256.as_deref().unwrap_or(""),
     );
     push_field(
-        &mut ctx,
+        ctx,
         "after_sha256",
         fc.after_sha256.as_deref().unwrap_or(""),
     );
-    push_field(&mut ctx, "added_lines", &fc.added_lines.to_string());
-    push_field(&mut ctx, "removed_lines", &fc.removed_lines.to_string());
+    push_field(ctx, "added_lines", &fc.added_lines.to_string());
+    push_field(ctx, "removed_lines", &fc.removed_lines.to_string());
     push_field(
-        &mut ctx,
+        ctx,
         "diff_patch",
         fc.diff_patch.as_deref().unwrap_or(""),
     );
-    push_field(&mut ctx, "approval", fc.approval_outcome.as_str());
+    push_field(ctx, "approval", fc.approval_outcome.as_str());
     push_field(
-        &mut ctx,
+        ctx,
         "policy_action",
         fc.policy_action.map(|a| a.as_str()).unwrap_or(""),
     );
     push_field(
-        &mut ctx,
+        ctx,
         "policy_rule",
         fc.policy_rule.as_deref().unwrap_or(""),
     );
-    push_field(&mut ctx, "created_at", &fc.created_at.to_rfc3339());
+    push_field(ctx, "created_at", &fc.created_at.to_rfc3339());
+}
+
+fn compute_file_change_entry_hash_v1(fc: &JobFileChange) -> String {
+    let mut ctx = Context::new(&SHA256);
+    push_file_change_v1_fields(&mut ctx, fc);
+    finish_sha256_hex(ctx)
+}
+
+/// Computes the deterministic SHA-256 hash linking a file change entry to `prev_hash`,
+/// covering all forensic fields including actor attribution and job metadata.
+pub fn compute_file_change_entry_hash(fc: &JobFileChange) -> String {
+    let mut ctx = Context::new(&SHA256);
+    push_file_change_v1_fields(&mut ctx, fc);
+    push_field(&mut ctx, "schema_version", "2");
+    push_field(&mut ctx, "job_title", &fc.job_title);
+    push_field(&mut ctx, "repo_path", &fc.repo_path);
+    push_field(
+        &mut ctx,
+        "event_seq",
+        &fc.event_seq.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "turn",
+        &fc.turn.map(|v| v.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "tool_call_id",
+        fc.tool_call_id.as_deref().unwrap_or(""),
+    );
+    push_field(
+        &mut ctx,
+        "actor_id",
+        &fc.actor_id.map(|id| id.to_string()).unwrap_or_default(),
+    );
+    push_field(
+        &mut ctx,
+        "actor_name",
+        fc.actor_name.as_deref().unwrap_or(""),
+    );
     finish_sha256_hex(ctx)
 }
 
 /// Verifies the contiguous per-job SHA-256 hash chain across both command runs and file changes.
+/// Accepts both v2 (full-forensic) and legacy v1 entry digests for seamless backward compatibility.
 pub fn verify_job_audit_chain(
     commands: &[JobCommandRun],
     file_changes: &[JobFileChange],
@@ -674,16 +846,18 @@ pub fn verify_job_audit_chain(
             };
         }
 
-        let (prev_hash, stored_hash, recomputed) = match entry {
+        let (prev_hash, stored_hash, recomputed_v2, recomputed_v1) = match entry {
             EntryRef::Cmd(c) => (
                 c.prev_hash.as_str(),
                 c.entry_hash.as_str(),
                 compute_command_entry_hash(c),
+                compute_command_entry_hash_v1(c),
             ),
             EntryRef::File(f) => (
                 f.prev_hash.as_str(),
                 f.entry_hash.as_str(),
                 compute_file_change_entry_hash(f),
+                compute_file_change_entry_hash_v1(f),
             ),
         };
 
@@ -699,7 +873,7 @@ pub fn verify_job_audit_chain(
             };
         }
 
-        if stored_hash != recomputed {
+        if stored_hash != recomputed_v2 && stored_hash != recomputed_v1 {
             return AuditChainVerification {
                 valid: false,
                 total_entries: entries.len(),
@@ -711,7 +885,7 @@ pub fn verify_job_audit_chain(
             };
         }
 
-        expected_prev = recomputed;
+        expected_prev = stored_hash.to_string();
     }
 
     AuditChainVerification {
@@ -732,6 +906,10 @@ mod tests {
         assert!(path_glob_match("**/.env*", ".env"));
         assert!(path_glob_match("**/.env*", ".env.local"));
         assert!(path_glob_match("**/.env*", "services/api/.env.production"));
+        // Normalization bypass resistance: repeated `./`, `..`, `//`, and case variations
+        assert!(path_glob_match("**/.env*", "././.env"));
+        assert!(path_glob_match("**/.env*", "subdir/../.env"));
+        assert!(path_glob_match("**/.env*", "services//api/.ENV.local"));
         assert!(!path_glob_match("**/.env*", "src/environment.rs"));
 
         assert!(path_glob_match(
@@ -740,7 +918,11 @@ mod tests {
         ));
         assert!(path_glob_match(
             ".github/workflows/**",
-            "./.github/workflows/nested/deploy.yaml"
+            "./.github//workflows/nested/deploy.yaml"
+        ));
+        assert!(path_glob_match(
+            ".github/workflows/**",
+            "foo/../.github/workflows/ci.yml"
         ));
         assert!(!path_glob_match(".github/workflows/**", "src/workflows.rs"));
 
@@ -804,6 +986,7 @@ mod tests {
     #[test]
     fn audit_hash_chain_verifies_and_detects_tampering() {
         let job_id = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
         let now = Utc::now();
 
         let mut cmd = JobCommandRun {
@@ -827,8 +1010,8 @@ mod tests {
             approval_outcome: ApprovalOutcome::Auto,
             policy_action: Some(PolicyAction::Allow),
             policy_rule: None,
-            actor_id: None,
-            actor_name: None,
+            actor_id: Some(actor_id),
+            actor_name: Some("alice".into()),
             prev_hash: AUDIT_GENESIS_HASH.to_string(),
             entry_hash: String::new(),
         };
@@ -856,8 +1039,8 @@ mod tests {
             approval_outcome: ApprovalOutcome::Approved,
             policy_action: Some(PolicyAction::RequireApproval),
             policy_rule: Some("Protect src".into()),
-            actor_id: None,
-            actor_name: None,
+            actor_id: Some(actor_id),
+            actor_name: Some("alice".into()),
             created_at: now,
             prev_hash: cmd.entry_hash.clone(),
             entry_hash: String::new(),
@@ -872,8 +1055,15 @@ mod tests {
         // Tamper with command text
         let mut tampered_cmd = cmd.clone();
         tampered_cmd.command = "rm -rf /".into();
-        let bad = verify_job_audit_chain(&[tampered_cmd], &[fc]);
+        let bad = verify_job_audit_chain(&[tampered_cmd], &[fc.clone()]);
         assert!(!bad.valid);
         assert_eq!(bad.broken_at_seq, Some(1));
+
+        // Tamper with actor attribution (must be detected by v2 hash)
+        let mut tampered_actor = cmd.clone();
+        tampered_actor.actor_name = Some("bob".into());
+        let bad_actor = verify_job_audit_chain(&[tampered_actor], &[fc]);
+        assert!(!bad_actor.valid);
+        assert_eq!(bad_actor.broken_at_seq, Some(1));
     }
 }

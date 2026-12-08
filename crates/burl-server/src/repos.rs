@@ -1,5 +1,8 @@
 use crate::settings::GitAuthEnv;
-use burl_core::{BurlError, Result, CONTROL_PLANE_SECRET_ENVS};
+use burl_core::{
+    is_blocked_ssrf_hostname, is_blocked_ssrf_ip, scrub_std_command_env, sha256_hex, BurlError,
+    Result,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -81,10 +84,76 @@ pub fn derive_repo_slug(url: &str, custom_name: Option<&str>) -> Result<String> 
 
 fn sanitized_git() -> Command {
     let mut cmd = Command::new("git");
-    for secret_key in CONTROL_PLANE_SECRET_ENVS {
-        cmd.env_remove(secret_key);
-    }
+    scrub_std_command_env(cmd.as_std_mut());
+    cmd.env("GIT_ALLOW_PROTOCOL", "http:https:ssh");
     cmd
+}
+
+fn normalize_git_url_for_compare(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_ascii_lowercase()
+}
+
+fn allow_local_git_clone() -> bool {
+    std::env::var("BURL_ALLOW_LOCAL_FETCH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn validate_remote_git_url_ssrf(url: &str) -> Result<()> {
+    if allow_local_git_clone() {
+        return Ok(());
+    }
+    let host_port: Option<(String, u16)> =
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("ssh://") {
+            let parsed = reqwest::Url::parse(url).map_err(|e| {
+                BurlError::InvalidRequest(format!("invalid remote repository URL '{url}': {e}"))
+            })?;
+            let host = parsed.host_str().ok_or_else(|| {
+                BurlError::InvalidRequest("remote repository URL is missing a host".to_string())
+            })?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            Some((host.to_string(), port))
+        } else if let Some(rest) = url.strip_prefix("git@") {
+            let host = rest.split(':').next().unwrap_or("").trim();
+            if host.is_empty() {
+                return Err(BurlError::InvalidRequest(
+                    "invalid SCP-style git URL: missing host".to_string(),
+                ));
+            }
+            Some((host.to_string(), 22))
+        } else {
+            None
+        };
+
+    if let Some((host, port)) = host_port {
+        if is_blocked_ssrf_hostname(&host) {
+            return Err(BurlError::Forbidden(format!(
+                "cloning from private/internal host '{host}' is blocked"
+            )));
+        }
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if is_blocked_ssrf_ip(ip) {
+                return Err(BurlError::Forbidden(format!(
+                    "cloning from private/internal IP '{ip}' is blocked"
+                )));
+            }
+            return Ok(());
+        }
+        if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+            for addr in addrs {
+                if is_blocked_ssrf_ip(addr.ip()) {
+                    return Err(BurlError::Forbidden(format!(
+                        "remote repository host '{host}' resolved to blocked private/internal IP {}",
+                        addr.ip()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
@@ -244,15 +313,51 @@ pub async fn clone_or_fetch_repo(
         ));
     }
 
-    std::fs::create_dir_all(repos_dir)?;
-    let slug = derive_repo_slug(trimmed, custom_name)?;
-    let target = repos_dir.join(&slug);
+    validate_remote_git_url_ssrf(trimmed).await?;
+
+    tokio::fs::create_dir_all(repos_dir).await?;
+    let mut slug = derive_repo_slug(trimmed, custom_name)?;
+    let mut target = repos_dir.join(&slug);
+
+    // Prevent slug collision across different remote origins (e.g., github.com/org/repo vs gitlab.com/org/repo)
+    if target.join(".git").exists() {
+        let existing_origin = sanitized_git()
+            .arg("-C")
+            .arg(&target)
+            .args(["remote", "get-url", "origin"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        if normalize_git_url_for_compare(&existing_origin) != normalize_git_url_for_compare(trimmed)
+        {
+            if custom_name.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+                return Err(BurlError::InvalidState(format!(
+                    "cached repository directory '{slug}' already points to a different origin URL"
+                )));
+            }
+            let url_hash = sha256_hex(normalize_git_url_for_compare(trimmed).as_bytes());
+            slug = format!("{slug}-{}", &url_hash[..8]);
+            target = repos_dir.join(&slug);
+        }
+    }
 
     if target.join(".git").exists() {
         let mut cmd = sanitized_git();
-        cmd.arg("-C")
-            .arg(&target)
-            .args(["fetch", "--all", "--prune"]);
+        cmd.args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.file.allow=never",
+        ])
+        .arg("-C")
+        .arg(&target)
+        .args(["fetch", "--all", "--prune"]);
         if let Some(auth) = auth_env {
             auth.apply_to(&mut cmd);
         } else {
@@ -273,7 +378,16 @@ pub async fn clone_or_fetch_repo(
             )));
         }
         let mut cmd = sanitized_git();
-        cmd.args(["clone", "--", trimmed]).arg(&target);
+        cmd.args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.file.allow=never",
+            "clone",
+            "--",
+            trimmed,
+        ])
+        .arg(&target);
         if let Some(auth) = auth_env {
             auth.apply_to(&mut cmd);
         } else {
@@ -281,7 +395,7 @@ pub async fn clone_or_fetch_repo(
         }
         let out = cmd.output().await?;
         if !out.status.success() {
-            let _ = std::fs::remove_dir_all(&target);
+            let _ = tokio::fs::remove_dir_all(&target).await;
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(BurlError::Runner(format!(
                 "git clone failed for '{trimmed}': {err}"

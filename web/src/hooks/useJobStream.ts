@@ -4,6 +4,8 @@ import type { JobEvent, JobStreamFrame, PresenceParticipant } from "../types";
 
 export type StreamStatus = "idle" | "replaying" | "live" | "reconnecting";
 
+const MAX_BUFFERED_EVENTS = 5000;
+
 export function useJobStream(jobId: string | null, enabled: boolean) {
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [status, setStatus] = useState<StreamStatus>("idle");
@@ -34,7 +36,7 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
       setStatus(retryRef.current === 0 ? "replaying" : "reconnecting");
 
       // Reconnect with `after_seq` for zero-gap resume across drops & refreshes
-      const url = buildWsUrl(`/api/v1/jobs/${jobId}/stream`, {
+      const url = buildWsUrl(`/api/v1/jobs/${encodeURIComponent(jobId)}/stream`, {
         after_seq: lastSeqRef.current,
       });
 
@@ -59,7 +61,10 @@ export function useJobStream(jobId: string | null, enabled: boolean) {
               if (prev.length > 0 && prev[prev.length - 1].seq >= incoming.seq) {
                 return prev;
               }
-              return [...prev, incoming];
+              const next = [...prev, incoming];
+              return next.length > MAX_BUFFERED_EVENTS
+                ? next.slice(next.length - MAX_BUFFERED_EVENTS)
+                : next;
             });
           } else if (frame.type === "replay_complete") {
             if (frame.last_seq > lastSeqRef.current) {

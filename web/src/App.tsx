@@ -40,7 +40,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { api, getStoredToken, setStoredToken, UnauthorizedError } from "./api";
+import { api, UnauthorizedError } from "./api";
 import { AnalyticsPane } from "./components/AnalyticsPane";
 import { ArenaPane } from "./components/ArenaPane";
 import { AuditTrailPane } from "./components/AuditTrailPane";
@@ -196,7 +196,7 @@ export function App() {
 
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
-  const [tokenInput, setTokenInput] = useState(getStoredToken);
+  const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     const err = params.get("auth_error");
@@ -257,6 +257,7 @@ export function App() {
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [followupPrompt, setFollowupPrompt] = useState("");
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [steerInput, setSteerInput] = useState("");
@@ -488,6 +489,7 @@ export function App() {
   }, [jobs, selectedJobId]);
 
   useEffect(() => {
+    setActionError(null);
     setResumeError(null);
     setSteerError(null);
     setOpenFileReq(null);
@@ -629,7 +631,6 @@ export function App() {
     try {
       // Exchange token/PAT for an HttpOnly SameSite=Lax browser session cookie
       await api.tokenLogin(raw);
-      setStoredToken("");
       setTokenInput("");
       await bootstrap();
     } catch (err) {
@@ -646,7 +647,6 @@ export function App() {
     } catch {
       // ignore logout errors
     }
-    setStoredToken("");
     setMe(null);
     setAuthReady(false);
     await bootstrap();
@@ -701,15 +701,19 @@ export function App() {
   };
 
   const handleCancel = async (job: Job) => {
+    setActionError(null);
     setActionBusy(true);
     try {
       await api.cancelJob(job.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to cancel job");
     } finally {
       setActionBusy(false);
     }
   };
 
   const handlePauseToggle = async (job: Job) => {
+    setActionError(null);
     setActionBusy(true);
     try {
       if (job.status === "paused") {
@@ -717,6 +721,8 @@ export function App() {
       } else {
         await api.pauseJob(job.id);
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to update job pause state");
     } finally {
       setActionBusy(false);
     }
@@ -743,14 +749,22 @@ export function App() {
     note?: string
   ) => {
     if (!selectedJob) return;
-    await api.resolveApproval(selectedJob.id, requestId, approved, note);
+    setActionError(null);
+    try {
+      await api.resolveApproval(selectedJob.id, requestId, approved, note);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to resolve approval");
+    }
   };
 
   const handleRetry = async (job: Job) => {
+    setActionError(null);
     setActionBusy(true);
     try {
       const created = await api.retryJob(job.id);
       setSelectedJobId(created.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to retry job");
     } finally {
       setActionBusy(false);
     }
@@ -837,9 +851,12 @@ export function App() {
   };
 
   const handleDelete = async (job: Job) => {
+    setActionError(null);
     setActionBusy(true);
     try {
       await api.deleteJob(job.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to delete job");
     } finally {
       setActionBusy(false);
     }
@@ -1227,6 +1244,7 @@ export function App() {
           key={`preview-${selectedJob.id}`}
           jobId={selectedJob.id}
           previewEnabled={serverInfo?.preview_enabled ?? true}
+          previewIsolationMode={serverInfo?.preview_isolation_mode ?? "sandboxed"}
         />
       );
     }
@@ -1865,6 +1883,23 @@ export function App() {
                     )}
                   </div>
                 </div>
+
+                {actionError && (
+                  <div
+                    role="alert"
+                    className="mt-2 flex items-center justify-between gap-2 rounded-md border border-rose-900/70 bg-rose-950/50 px-3 py-1.5 text-xs text-rose-200"
+                  >
+                    <span>{actionError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setActionError(null)}
+                      className="rounded p-0.5 text-rose-300 hover:bg-rose-900/50 hover:text-rose-100"
+                      aria-label="Dismiss error"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Collapsible Prompt preview */}
                 <details className="mt-2">

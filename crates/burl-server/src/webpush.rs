@@ -2,8 +2,9 @@ use crate::settings::SettingsService;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use burl_core::{
-    sha256_hex, ActorContext, BurlError, CreatePushSubscriptionRequest, Job, JobVisibility,
-    PushSubscriptionPublic, Result, TestWebPushResponse,
+    is_blocked_ssrf_hostname, is_blocked_ssrf_ip, sha256_hex, ActorContext, BurlError,
+    CreatePushSubscriptionRequest, Job, JobVisibility, PushSubscriptionPublic, Result,
+    TestWebPushResponse,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -25,6 +26,7 @@ const NS_VAPID_KEYS: &str = "webpush_vapid";
 const NS_PUSH_SUBSCRIPTIONS: &str = "push_subscriptions";
 const VAPID_KEY_RECORD: &str = "primary";
 const AES128GCM_RECORD_SIZE: u32 = 4096;
+const MAX_SUBSCRIPTIONS_PER_USER: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredVapidRecord {
@@ -120,7 +122,7 @@ impl WebPushService {
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build Web Push HTTP client");
 
         Arc::new(Self {
             store,
@@ -272,6 +274,22 @@ impl WebPushService {
             .get_setting(NS_PUSH_SUBSCRIPTIONS, &id)
             .await?
             .and_then(|raw| serde_json::from_str::<StoredPushSubscription>(&raw).ok());
+
+        if existing.is_none() {
+            let current_count = self
+                .store
+                .list_settings(NS_PUSH_SUBSCRIPTIONS)
+                .await?
+                .into_iter()
+                .filter_map(|(_, raw)| serde_json::from_str::<StoredPushSubscription>(&raw).ok())
+                .filter(|r| r.owner_key == owner_key)
+                .count();
+            if current_count >= MAX_SUBSCRIPTIONS_PER_USER {
+                return Err(BurlError::InvalidRequest(format!(
+                    "maximum of {MAX_SUBSCRIPTIONS_PER_USER} push subscriptions reached for this account; remove an old device first"
+                )));
+            }
+        }
 
         let record = StoredPushSubscription {
             id: id.clone(),
@@ -504,8 +522,13 @@ impl WebPushService {
             Err(e) => return DeliveryOutcome::Failed(format!("vapid sign failed: {e}")),
         };
 
-        let resp = match self
-            .client
+        let pinned_client = match build_pinned_push_client(&sub.endpoint).await {
+            Ok(c) => c,
+            Err(e) => return DeliveryOutcome::Failed(e),
+        };
+        let _ = &self.client;
+
+        let resp = match pinned_client
             .post(&sub.endpoint)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Encoding", "aes128gcm")
@@ -536,7 +559,13 @@ impl WebPushService {
         } else {
             let err_body = resp.text().await.unwrap_or_default();
             let trimmed: String = err_body.trim().chars().take(160).collect();
-            DeliveryOutcome::Failed(format!("HTTP {} {}", status.as_u16(), trimmed))
+            debug!(
+                sub_id = %sub.id,
+                status = status.as_u16(),
+                detail = %trimmed,
+                "Web Push upstream rejected notification"
+            );
+            DeliveryOutcome::Failed(format!("HTTP {}", status.as_u16()))
         }
     }
 }
@@ -564,35 +593,13 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<String> {
     let host = url
         .host_str()
         .ok_or_else(|| BurlError::InvalidRequest("push endpoint URL missing host".to_string()))?;
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-    {
+    if is_blocked_ssrf_hostname(host) {
         return Err(BurlError::InvalidRequest(
             "push endpoint cannot target localhost or internal hostnames".to_string(),
         ));
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        let disallowed = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
-        if disallowed {
+        if is_blocked_ssrf_ip(ip) {
             return Err(BurlError::InvalidRequest(
                 "push endpoint cannot target private, loopback, or link-local IP addresses"
                     .to_string(),
@@ -600,6 +607,36 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<String> {
         }
     }
     Ok(host.to_string())
+}
+
+async fn build_pinned_push_client(endpoint: &str) -> std::result::Result<reqwest::Client, String> {
+    validate_push_endpoint(endpoint).map_err(|e| e.to_string())?;
+    let url = reqwest::Url::parse(endpoint).map_err(|e| format!("invalid endpoint URL: {e}"))?;
+    let host = url.host_str().ok_or("push endpoint missing host")?;
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("push endpoint host '{host}' resolved to no addresses"));
+    }
+    for addr in &addrs {
+        if is_blocked_ssrf_ip(addr.ip()) {
+            return Err(format!(
+                "push endpoint host '{host}' resolved to blocked private/internal IP {}",
+                addr.ip()
+            ));
+        }
+    }
+
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|e| format!("failed to build pinned push HTTP client: {e}"))
 }
 
 /// Builds an RFC 8292 `Authorization: vapid t=<jwt>, k=<pub>` header signed with ES256 (P-256).

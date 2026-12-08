@@ -1,10 +1,27 @@
 use crate::error::{BurlError, Result};
 use crate::job::{AgentKind, JobVisibility};
+use crate::security::{
+    is_blocked_child_env, shell_single_quote, validate_container_image_ref, validate_env_key,
+    validate_git_ref_name, validate_model_name,
+};
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use uuid::Uuid;
+
+pub const MAX_PIPELINE_YAML_BYTES: usize = 256 * 1024;
+pub const MAX_PIPELINE_STEPS: usize = 50;
+
+const RESERVED_PIPELINE_ENV_PREFIXES: &[&str] = &[
+    "BURL_STEP_",
+    "BURL_ARTIFACT_",
+    "BURL_UPSTREAM_",
+    "BURL_K8S_STEP_",
+    "BURL_CONTAINER_",
+    "BURL_KNOWLEDGE_SOURCES_",
+    "BURL_INPUT_",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +188,12 @@ pub struct PipelineDefinition {
 
 impl PipelineDefinition {
     pub fn from_yaml(yaml: &str) -> Result<Self> {
+        if yaml.len() > MAX_PIPELINE_YAML_BYTES {
+            return Err(BurlError::InvalidRequest(format!(
+                "pipeline YAML exceeds maximum size of {} bytes",
+                MAX_PIPELINE_YAML_BYTES
+            )));
+        }
         let mut def: PipelineDefinition = serde_yaml::from_str(yaml)
             .map_err(|e| BurlError::InvalidRequest(format!("invalid pipeline YAML: {e}")))?;
         def.normalize();
@@ -199,8 +222,15 @@ impl PipelineDefinition {
     }
 }
 
+fn is_reserved_pipeline_env(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    RESERVED_PIPELINE_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
 /// Validates a pipeline definition (step keys, unique names, valid dependencies, DAG acyclicity,
-/// and optional cron syntax) and returns the topological execution order of step keys.
+/// step fields, env safety, and optional cron syntax) and returns the topological execution order of step keys.
 pub fn validate_pipeline_definition(def: &PipelineDefinition) -> Result<Vec<String>> {
     if def.name.trim().is_empty() {
         return Err(BurlError::InvalidRequest(
@@ -211,6 +241,20 @@ pub fn validate_pipeline_definition(def: &PipelineDefinition) -> Result<Vec<Stri
         return Err(BurlError::InvalidRequest(
             "pipeline must define at least one step".to_string(),
         ));
+    }
+    if def.steps.len() > MAX_PIPELINE_STEPS {
+        return Err(BurlError::InvalidRequest(format!(
+            "pipeline cannot define more than {MAX_PIPELINE_STEPS} steps"
+        )));
+    }
+
+    if let Some(branch) = def
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_git_ref_name(branch)?;
     }
 
     if let Some(expr) = def
@@ -250,6 +294,55 @@ pub fn validate_pipeline_definition(def: &PipelineDefinition) -> Result<Vec<Stri
             return Err(BurlError::InvalidRequest(format!(
                 "step '{key}' max_retries cannot exceed 10"
             )));
+        }
+        if let Some(branch) = step
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_git_ref_name(branch)?;
+        }
+        if let Some(model) = step
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_model_name(model)?;
+        }
+        if let Some(max_cost) = step.max_cost_usd {
+            if !max_cost.is_finite() || max_cost <= 0.0 {
+                return Err(BurlError::InvalidRequest(format!(
+                    "step '{key}' max_cost_usd must be a finite positive number"
+                )));
+            }
+        }
+        if let Some(image) = step
+            .container_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_container_image_ref(image)?;
+        }
+        if step.env.len() > 64 {
+            return Err(BurlError::InvalidRequest(format!(
+                "step '{key}' cannot define more than 64 env entries"
+            )));
+        }
+        for (ek, ev) in &step.env {
+            validate_env_key(ek)?;
+            if is_blocked_child_env(ek) || is_reserved_pipeline_env(ek) {
+                return Err(BurlError::InvalidRequest(format!(
+                    "step '{key}' env key '{ek}' is reserved or forbidden for security reasons"
+                )));
+            }
+            if ev.contains('\0') {
+                return Err(BurlError::InvalidRequest(format!(
+                    "step '{key}' env value for '{ek}' cannot contain NUL bytes"
+                )));
+            }
         }
     }
 
@@ -357,7 +450,7 @@ pub fn topological_layers(def: &PipelineDefinition) -> Result<Vec<Vec<String>>> 
     Ok(layers)
 }
 
-/// Renders template placeholders inside a step prompt:
+/// Renders template placeholders inside a step prompt (raw substitution for LLM/agent prompts):
 /// - `{{inputs.<key>}}`
 /// - `{{steps.<step_key>.outputs.<key>}}` or `{{steps.<step_key>.outputs}}`
 /// - `{{run_id}}`
@@ -369,10 +462,105 @@ pub fn render_step_prompt(
     step_outputs: &HashMap<String, serde_json::Value>,
     trigger_payload: Option<&serde_json::Value>,
 ) -> String {
+    render_step_prompt_for_agent(
+        AgentKind::Native,
+        template,
+        run_id,
+        inputs,
+        step_outputs,
+        trigger_payload,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellQuoteState {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn advance_shell_quote_state(mut state: ShellQuoteState, chunk: &str) -> ShellQuoteState {
+    let mut escaped = false;
+    for ch in chunk.chars() {
+        match state {
+            ShellQuoteState::Unquoted => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
+                    state = ShellQuoteState::SingleQuoted;
+                } else if ch == '"' {
+                    state = ShellQuoteState::DoubleQuoted;
+                }
+            }
+            ShellQuoteState::SingleQuoted => {
+                if ch == '\'' {
+                    state = ShellQuoteState::Unquoted;
+                }
+            }
+            ShellQuoteState::DoubleQuoted => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    state = ShellQuoteState::Unquoted;
+                }
+            }
+        }
+    }
+    state
+}
+
+fn escape_for_shell_context(val: &str, state: ShellQuoteState) -> String {
+    match state {
+        ShellQuoteState::Unquoted => shell_single_quote(val),
+        ShellQuoteState::SingleQuoted => {
+            // Inside `'...'`, break out, insert escaped quote, re-enter single quotes.
+            val.replace('\0', "").replace('\'', "'\\''")
+        }
+        ShellQuoteState::DoubleQuoted => {
+            // Inside `"..."`, neutralize `\`, `"`, `$`, `` ` ``, `!`, NUL, and newlines.
+            let mut out = String::with_capacity(val.len() + 8);
+            for ch in val.chars() {
+                match ch {
+                    '\0' => {}
+                    '\r' | '\n' => out.push(' '),
+                    '\\' | '"' | '$' | '`' | '!' => {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Renders template placeholders inside a step prompt safely for the target [`AgentKind`].
+/// For [`AgentKind::CustomShell`], substituted values (other than UUID `run_id`) are
+/// shell-escaped according to the surrounding quote context to prevent command injection
+/// from webhook payloads, inputs, or upstream step outputs.
+pub fn render_step_prompt_for_agent(
+    agent: AgentKind,
+    template: &str,
+    run_id: Uuid,
+    inputs: &HashMap<String, String>,
+    step_outputs: &HashMap<String, serde_json::Value>,
+    trigger_payload: Option<&serde_json::Value>,
+) -> String {
+    let shell_safe = agent == AgentKind::CustomShell;
+    let mut quote_state = ShellQuoteState::Unquoted;
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
+        let prefix = &rest[..start];
+        out.push_str(prefix);
+        if shell_safe {
+            quote_state = advance_shell_quote_state(quote_state, prefix);
+        }
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find("}}") else {
             out.push_str("{{");
@@ -383,7 +571,13 @@ pub fn render_step_prompt(
         let replacement =
             resolve_template_expr(expr, run_id, inputs, step_outputs, trigger_payload);
         match replacement {
-            Some(val) => out.push_str(&val),
+            Some(val) => {
+                if shell_safe && expr != "run_id" {
+                    out.push_str(&escape_for_shell_context(&val, quote_state));
+                } else {
+                    out.push_str(&val);
+                }
+            }
             None => {
                 out.push_str("{{");
                 out.push_str(&after_open[..end]);
@@ -510,11 +704,11 @@ impl CronSchedule {
     }
 
     /// Computes the next UTC timestamp strictly after `after` matching this cron expression
-    /// (searches up to 366 days ahead).
+    /// (searches up to 8 years ahead so Feb 29 leap-day schedules work across non-leap years).
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
         // Start at the next whole minute strictly after `after`
         let mut cursor = after.with_second(0)?.with_nanosecond(0)? + Duration::minutes(1);
-        let limit = cursor + Duration::days(366);
+        let limit = cursor + Duration::days(366 * 8);
 
         while cursor <= limit {
             if !self.months.contains(&cursor.month()) {
@@ -953,6 +1147,8 @@ pub struct PipelineStarterTemplate {
 }
 
 /// Built-in reusable starter pipeline templates for RAG, Issue-to-PR, and Scheduled Maintenance.
+/// Custom-shell steps read inputs from `$BURL_INPUT_*` environment variables and upstream outputs
+/// from `$BURL_UPSTREAM_OUTPUTS_FILE` instead of interpolating untrusted values into shell code.
 pub fn starter_pipeline_templates() -> Vec<PipelineStarterTemplate> {
     let templates: [(&str, &str, &str, &str, &str); 3] = [
         (
@@ -977,10 +1173,10 @@ steps:
     prompt: |
       set -euo pipefail
       mkdir -p "$BURL_ARTIFACT_DIR"
-      DOCS_DIR="{{inputs.docs_dir}}"
-      COUNT=$(find "${DOCS_DIR:-.}" -maxdepth 3 -type f \( -name '*.md' -o -name '*.txt' \) 2>/dev/null | wc -l | tr -d ' ')
-      find "${DOCS_DIR:-.}" -maxdepth 3 -type f \( -name '*.md' -o -name '*.txt' \) 2>/dev/null > "$BURL_ARTIFACT_DIR/manifest.txt" || true
-      printf '{"doc_count": %s, "docs_dir": "%s"}\n' "${COUNT:-0}" "${DOCS_DIR:-.}" > "$BURL_STEP_OUTPUT_FILE"
+      DOCS_DIR="${BURL_INPUT_DOCS_DIR:-.}"
+      COUNT=$(find -- "$DOCS_DIR" -maxdepth 3 -type f \( -name '*.md' -o -name '*.txt' \) 2>/dev/null | wc -l | tr -d ' ')
+      find -- "$DOCS_DIR" -maxdepth 3 -type f \( -name '*.md' -o -name '*.txt' \) 2>/dev/null > "$BURL_ARTIFACT_DIR/manifest.txt" || true
+      python3 -c 'import json, os; print(json.dumps({"doc_count": int(os.environ.get("COUNT", "0") or 0), "docs_dir": os.environ.get("DOCS_DIR", ".")}))' > "$BURL_STEP_OUTPUT_FILE"
       echo "Indexed $COUNT candidate documents into manifest.txt"
     max_retries: 1
   - key: extract_metadata
@@ -1007,13 +1203,21 @@ steps:
     prompt: |
       set -euo pipefail
       mkdir -p "$BURL_ARTIFACT_DIR"
-      echo "Upstream outputs: $(cat "$BURL_UPSTREAM_OUTPUTS_FILE" 2>/dev/null || echo '{}')"
       echo "Knowledge sources wired: ${BURL_KNOWLEDGE_SOURCES_JSON:-[]}"
       MANIFEST="$BURL_UPSTREAM_ARTIFACTS_DIR/parse_docs/manifest.txt"
       CHUNKS=$(wc -l < "$MANIFEST" 2>/dev/null | tr -d ' ' || echo "0")
-      printf '{"chunks_upserted": %s, "chunk_size": {{inputs.chunk_size}}, "doc_count": {{steps.parse_docs.outputs.doc_count}}}\n' "${CHUNKS:-0}" > "$BURL_STEP_OUTPUT_FILE"
+      export CHUNKS
+      python3 -c 'import json, os
+      up = {}
+      p = os.environ.get("BURL_UPSTREAM_OUTPUTS_FILE", "")
+      if p and os.path.exists(p):
+          with open(p) as f: up = json.load(f)
+      doc_count = int(up.get("parse_docs", {}).get("doc_count", 0) or 0)
+      chunk_size = int(os.environ.get("BURL_INPUT_CHUNK_SIZE", "800") or 800)
+      chunks = int(os.environ.get("CHUNKS", "0") or 0)
+      print(json.dumps({"chunks_upserted": chunks, "chunk_size": chunk_size, "doc_count": doc_count}))' > "$BURL_STEP_OUTPUT_FILE"
       cp "$BURL_STEP_OUTPUT_FILE" "$BURL_ARTIFACT_DIR/embed_summary.json"
-      echo "Upserted chunks for {{steps.parse_docs.outputs.doc_count}} docs"
+      echo "Upserted chunks for manifest ($CHUNKS entries)"
     max_retries: 2
   - key: retrieval_eval
     name: Retrieval Eval
@@ -1026,7 +1230,14 @@ steps:
     prompt: |
       set -euo pipefail
       mkdir -p "$BURL_ARTIFACT_DIR"
-      printf '{"status": "passed", "top_k": {{inputs.eval_top_k}}, "chunks_evaluated": {{steps.chunk_and_embed.outputs.chunks_upserted}}}\n' > "$BURL_ARTIFACT_DIR/eval_report.json"
+      python3 -c 'import json, os
+      up = {}
+      p = os.environ.get("BURL_UPSTREAM_OUTPUTS_FILE", "")
+      if p and os.path.exists(p):
+          with open(p) as f: up = json.load(f)
+      chunks = int(up.get("chunk_and_embed", {}).get("chunks_upserted", 0) or 0)
+      top_k = int(os.environ.get("BURL_INPUT_EVAL_TOP_K", "5") or 5)
+      print(json.dumps({"status": "passed", "top_k": top_k, "chunks_evaluated": chunks}))' > "$BURL_ARTIFACT_DIR/eval_report.json"
       cp "$BURL_ARTIFACT_DIR/eval_report.json" "$BURL_STEP_OUTPUT_FILE"
       echo "Retrieval eval complete; report saved to eval_report.json"
 "#,
@@ -1117,7 +1328,7 @@ steps:
     prompt: |
       set -euo pipefail
       mkdir -p "$BURL_ARTIFACT_DIR"
-      printf '# PR Ready\n\n- Issue: {{inputs.issue_title}}\n- Run: {{run_id}}\n' > "$BURL_ARTIFACT_DIR/pr_body.md"
+      printf '# PR Ready\n\n- Issue: %s\n- Run: {{run_id}}\n' "${BURL_INPUT_ISSUE_TITLE:-}" > "$BURL_ARTIFACT_DIR/pr_body.md"
       printf '{"pr_ready": true}\n' > "$BURL_STEP_OUTPUT_FILE"
       echo "PR summary generated in pr_body.md"
 "#,
@@ -1127,7 +1338,7 @@ steps:
             "Scheduled Repo Maintenance & Dependency Audit",
             "Maintenance / Security",
             "Runs on a weekly cron schedule to fan out dependency/security checks and documentation hygiene checks, then compiles a single downloadable maintenance report artifact.",
-            r#"name: Scheduled Repo Maintenance
+            r##"name: Scheduled Repo Maintenance
 description: Weekly automated dependency, git hygiene, and docs audit producing a consolidated report.
 visibility: shared
 schedule_cron: "0 3 * * 1"
@@ -1166,16 +1377,20 @@ steps:
     prompt: |
       set -euo pipefail
       mkdir -p "$BURL_ARTIFACT_DIR"
-      cat <<EOF > "$BURL_ARTIFACT_DIR/maintenance_report.md"
-      # Weekly Repository Maintenance Report
-
-      - Run ID: {{run_id}}
-      - Commits in last 7 days: {{steps.git_hygiene.outputs.commits_last_7d}}
-      - Open TODO/FIXME markers: {{steps.todo_scan.outputs.todo_count}}
-      EOF
-      printf '{"report_generated": true, "commits_last_7d": {{steps.git_hygiene.outputs.commits_last_7d}}, "todo_count": {{steps.todo_scan.outputs.todo_count}}}\n' > "$BURL_STEP_OUTPUT_FILE"
+      python3 -c 'import json, os
+      up = {}
+      p = os.environ.get("BURL_UPSTREAM_OUTPUTS_FILE", "")
+      if p and os.path.exists(p):
+          with open(p) as f: up = json.load(f)
+      commits = int(up.get("git_hygiene", {}).get("commits_last_7d", 0) or 0)
+      todos = int(up.get("todo_scan", {}).get("todo_count", 0) or 0)
+      report = f"# Weekly Repository Maintenance Report\n\n- Run ID: {{run_id}}\n- Commits in last 7 days: {commits}\n- Open TODO/FIXME markers: {todos}\n"
+      with open(os.path.join(os.environ["BURL_ARTIFACT_DIR"], "maintenance_report.md"), "w") as f:
+          f.write(report)
+      with open(os.environ["BURL_STEP_OUTPUT_FILE"], "w") as f:
+          json.dump({"report_generated": True, "commits_last_7d": commits, "todo_count": todos}, f)'
       cat "$BURL_ARTIFACT_DIR/maintenance_report.md"
-"#,
+"##,
         ),
     ];
 
@@ -1249,7 +1464,48 @@ steps:
     }
 
     #[test]
-    fn cron_schedule_matches_and_computes_next_run() {
+    fn validates_step_env_and_security_fields() {
+        let bad_env = r#"
+name: Bad Env
+steps:
+  - key: s1
+    prompt: echo hi
+    env:
+      LD_PRELOAD: /tmp/evil.so
+"#;
+        assert!(PipelineDefinition::from_yaml(bad_env).is_err());
+
+        let reserved_env = r#"
+name: Reserved Env
+steps:
+  - key: s1
+    prompt: echo hi
+    env:
+      BURL_STEP_OUTPUT_FILE: /etc/passwd
+"#;
+        assert!(PipelineDefinition::from_yaml(reserved_env).is_err());
+
+        let bad_branch = r#"
+name: Bad Branch
+base_branch: --upload-pack=evil
+steps:
+  - key: s1
+    prompt: echo hi
+"#;
+        assert!(PipelineDefinition::from_yaml(bad_branch).is_err());
+
+        let bad_cost = r#"
+name: Bad Cost
+steps:
+  - key: s1
+    prompt: echo hi
+    max_cost_usd: -5.0
+"#;
+        assert!(PipelineDefinition::from_yaml(bad_cost).is_err());
+    }
+
+    #[test]
+    fn cron_schedule_matches_and_computes_next_run_including_leap_day() {
         let sched = CronSchedule::parse("*/15 9-17 * * 1-5").expect("valid cron");
         // 2026-12-07 is a Monday
         let base = Utc.with_ymd_and_hms(2026, 12, 7, 9, 10, 30).unwrap();
@@ -1265,15 +1521,24 @@ steps:
             Utc.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap()
         );
 
+        // Leap day Feb 29 starting from non-leap year 2025 -> 2028-02-29
+        let leap = CronSchedule::parse("0 0 29 2 *").expect("leap cron");
+        let non_leap = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            leap.next_after(non_leap),
+            Some(Utc.with_ymd_and_hms(2028, 2, 29, 0, 0, 0).unwrap())
+        );
+
         assert!(CronSchedule::parse("@daily").is_ok());
         assert!(CronSchedule::parse("99 * * * *").is_err());
     }
 
     #[test]
-    fn renders_prompt_templates_and_all_starter_templates_validate() {
+    fn renders_prompt_templates_safely_for_custom_shell_and_all_starters_validate() {
         let run_id = Uuid::new_v4();
         let mut inputs = HashMap::new();
         inputs.insert("docs_dir".to_string(), "knowledge/docs".to_string());
+        inputs.insert("evil".to_string(), "$(id); rm -rf / 'quoted'".to_string());
         let mut outputs = HashMap::new();
         outputs.insert(
             "parse".to_string(),
@@ -1291,6 +1556,38 @@ steps:
         assert!(rendered.contains("count=42"));
         assert!(rendered.contains("nested=true"));
         assert!(rendered.contains("missing={{inputs.nope}}"));
+
+        // CustomShell escapes untrusted substitutions in all three quote contexts
+        let sh_unquoted = render_step_prompt_for_agent(
+            AgentKind::CustomShell,
+            "echo {{inputs.evil}}",
+            run_id,
+            &inputs,
+            &outputs,
+            None,
+        );
+        assert!(sh_unquoted.starts_with("echo '"));
+        assert!(!sh_unquoted.contains("$(id); rm -rf / 'quoted'"));
+
+        let sh_dquoted = render_step_prompt_for_agent(
+            AgentKind::CustomShell,
+            "echo \"{{inputs.evil}}\"",
+            run_id,
+            &inputs,
+            &outputs,
+            None,
+        );
+        assert!(sh_dquoted.contains("\\$(id)"));
+
+        let sh_squoted = render_step_prompt_for_agent(
+            AgentKind::CustomShell,
+            "printf '%s' '{{inputs.evil}}'",
+            run_id,
+            &inputs,
+            &outputs,
+            None,
+        );
+        assert!(sh_squoted.contains("'\\''quoted'\\''"));
 
         let starters = starter_pipeline_templates();
         assert_eq!(starters.len(), 3);

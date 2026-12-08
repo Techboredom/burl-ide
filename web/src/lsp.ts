@@ -121,7 +121,9 @@ export class LspClient {
     this.setStatus("connecting");
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(buildWsUrl(`/api/v1/jobs/${this.jobId}/lsp/${this.language}`));
+      const ws = new WebSocket(
+        buildWsUrl(`/api/v1/jobs/${encodeURIComponent(this.jobId)}/lsp/${encodeURIComponent(this.language)}`)
+      );
       this.ws = ws;
 
       let settled = false;
@@ -165,6 +167,8 @@ export class LspClient {
           settled = true;
           resolve();
         } catch (err) {
+          this.readyPromise = null;
+          this.openVersions.clear();
           this.setStatus("error");
           if (!settled) {
             settled = true;
@@ -221,6 +225,8 @@ export class LspClient {
       };
 
       ws.onerror = () => {
+        this.readyPromise = null;
+        this.openVersions.clear();
         this.setStatus("error");
         if (!settled) {
           settled = true;
@@ -229,6 +235,8 @@ export class LspClient {
       };
 
       ws.onclose = () => {
+        this.readyPromise = null;
+        this.openVersions.clear();
         this.failPending("LSP connection closed");
         if (!this.disposed) {
           this.setStatus("closed");

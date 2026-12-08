@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use burl_core::{
+    is_blocked_child_env, is_control_plane_secret_env, scrub_std_command_env, validate_env_key,
     validate_git_ref_name, BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream,
     RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
@@ -41,6 +42,12 @@ fn sanitized_git() -> Command {
     for secret_key in CONTROL_PLANE_SECRET_ENVS {
         cmd.env_remove(secret_key);
     }
+    for (k, _) in std::env::vars_os() {
+        if is_control_plane_secret_env(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.kill_on_drop(true);
     cmd
 }
 
@@ -48,19 +55,26 @@ fn is_forbidden_system_path(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
-    let s = path.to_string_lossy();
-    matches!(
-        s.as_ref(),
-        "/etc"
-            | "/private/etc"
-            | "/System"
-            | "/proc"
-            | "/sys"
-            | "/dev"
-            | "/boot"
-            | "/sbin"
-            | "/usr/sbin"
-    )
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/etc",
+        "/private/etc",
+        "/System",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/var/run",
+        "/run",
+    ];
+    FORBIDDEN_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
 }
 
 impl LocalWorktreeRunner {
@@ -316,13 +330,15 @@ impl JobRunner for LocalWorktreeRunner {
 
     async fn start(&self, handle: &WorkspaceHandle, launch: LaunchSpec) -> Result<RunningProcess> {
         let mut std_cmd = std::process::Command::new(&launch.program);
-        for secret_key in CONTROL_PLANE_SECRET_ENVS {
-            std_cmd.env_remove(secret_key);
+        scrub_std_command_env(&mut std_cmd);
+        for (k, v) in &launch.env {
+            if validate_env_key(k).is_ok() && !is_blocked_child_env(k) && !v.contains('\0') {
+                std_cmd.env(k, v);
+            }
         }
         std_cmd
             .args(&launch.args)
             .current_dir(&launch.cwd)
-            .envs(&launch.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -453,7 +469,8 @@ impl JobRunner for LocalWorktreeRunner {
                     stderr = %String::from_utf8_lossy(&out.stderr),
                     "git worktree remove failed; attempting directory cleanup"
                 );
-                let _ = std::fs::remove_dir_all(&handle.path);
+                let path_to_remove = handle.path.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path_to_remove)).await;
             }
 
             if let Some(branch) = &handle.branch {
