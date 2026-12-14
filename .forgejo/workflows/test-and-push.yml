@@ -91,7 +91,7 @@ jobs:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@v4
 
-      - name: Configure Optional Registry CA
+      - name: Configure Internal Registry TLS for BuildKit
         id: ca
         env:
           REGISTRY_CA_CERT: ${{ secrets.REGISTRY_CA_CERT }}
@@ -108,8 +108,23 @@ jobs:
               echo "  ca=[\"/tmp/registry-ca.crt\"]"
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
+          elif [ -f "/etc/docker/certs.d/${REGISTRY}/ca.crt" ]; then
+            {
+              echo "buildkitd_config<<EOF"
+              echo "[registry.\"${REGISTRY}\"]"
+              echo "  ca=[\"/etc/docker/certs.d/${REGISTRY}/ca.crt\"]"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
           else
-            echo "buildkitd_config=" >> "$GITHUB_OUTPUT"
+            # Buildx's docker-container driver does not inherit the host Docker
+            # daemon's CA store; allow HTTPS push to the internal LAN registry
+            # when REGISTRY_CA_CERT is not supplied.
+            {
+              echo "buildkitd_config<<EOF"
+              echo "[registry.\"${REGISTRY}\"]"
+              echo "  insecure = true"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Setup QEMU
