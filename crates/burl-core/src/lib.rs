@@ -49,14 +49,15 @@ pub use plugin::{
     RuntimePluginProtocol, RuntimePluginPublic, StreamJsonMapping,
 };
 pub use runner::{
-    DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk, PreviewEndpoint, RecoveredJob,
-    RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess, WorkspaceHandle,
+    AuthTerminalSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
+    PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess,
+    WorkspaceHandle,
 };
 pub use security::{
     constant_time_eq, csv_escape_safe, hex_encode, is_blocked_child_env, is_blocked_ssrf_hostname,
     is_blocked_ssrf_ip, is_blocked_ssrf_v4, is_blocked_ssrf_v6, is_cloud_metadata_ip,
     is_control_plane_secret_env, normalize_lexical_rel_path, path_contains_git_component,
-    percent_encode_component, scrub_std_command_env, shell_single_quote,
+    percent_encode_component, scrub_std_command_env, shell_single_quote, validate_auth_subpath,
     validate_container_image_ref, validate_env_key, validate_git_ref_name, validate_model_name,
     CONTROL_PLANE_SECRET_ENVS, DANGEROUS_CHILD_ENV_VARS,
 };
@@ -64,3 +65,14 @@ pub use webpush::{
     CreatePushSubscriptionRequest, PushSubscriptionKeys, PushSubscriptionPublic,
     PushSubscriptionsResponse, TestWebPushResponse,
 };
+
+/// Installs the `ring` crypto provider for `rustls` once per process.
+/// Safe to call multiple times (no-op after the first initialization).
+/// Intentionally uses `ring` to keep multi-arch builds free of `aws-lc-sys` C/CMake dependencies.
+#[allow(deprecated)]
+pub fn init_tls_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}

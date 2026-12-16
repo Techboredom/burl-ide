@@ -357,7 +357,8 @@ pub(super) async fn resolve_bearer_actor(state: &AppState, raw_token: &str) -> O
 pub(super) fn required_scope_for_request(method: &Method, raw_path: &str) -> (&'static str, bool) {
     let path = raw_path.strip_prefix("/api/v1").unwrap_or(raw_path);
     let is_http_write = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let is_interactive_ws = path.ends_with("/terminal") || path.contains("/lsp/");
+    let is_interactive_ws =
+        path.ends_with("/terminal") || path.contains("/lsp/") || path.ends_with("/cli-login/ws");
     let is_write = is_http_write || is_interactive_ws;
 
     let scope = if path.starts_with("/users")
@@ -370,7 +371,9 @@ pub(super) fn required_scope_for_request(method: &Method, raw_path: &str) -> (&'
         } else {
             "admin:read"
         }
-    } else if path.starts_with("/settings/git-credentials") {
+    } else if path.starts_with("/settings/git-credentials")
+        || path.starts_with("/settings/provider-accounts")
+    {
         if is_write {
             "settings:write"
         } else {

@@ -53,6 +53,22 @@ pub struct RemoteTerminal {
     pub resize_tx: mpsc::Sender<(u16, u16)>,
 }
 
+/// Specification for spawning an interactive provider-account CLI login terminal
+/// inside a remote/containerized runner with shared provider auth storage mounted.
+#[derive(Debug, Clone)]
+pub struct AuthTerminalSpec {
+    pub session_id: Uuid,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    /// Validated auth storage subpath (`"shared"` or `"users/<uuid>"`).
+    pub auth_subpath: String,
+    /// Optional container image override (defaults to the runner's configured agent image).
+    pub image_override: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// Output captured from a one-shot non-interactive command run inside a remote runner
 /// (for example, Kubernetes `pods/exec` workspace file/git proxying).
 #[derive(Debug, Clone)]
@@ -102,6 +118,16 @@ pub trait JobRunner: Send + Sync {
         _job_id: Uuid,
         _cols: u16,
         _rows: u16,
+    ) -> Result<Option<RemoteTerminal>> {
+        Ok(None)
+    }
+
+    /// Opens an ephemeral interactive terminal inside a container/Pod with shared provider auth
+    /// storage mounted at `/burl-auth` so users can complete CLI subscription logins from the UI.
+    /// Returns `Ok(None)` when the runner uses local host PTY sessions instead.
+    async fn open_auth_terminal(
+        &self,
+        _spec: AuthTerminalSpec,
     ) -> Result<Option<RemoteTerminal>> {
         Ok(None)
     }

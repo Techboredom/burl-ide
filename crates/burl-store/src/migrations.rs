@@ -60,7 +60,7 @@ async fn sqlite_table_columns(
         return Err(BurlError::Store(format!("invalid SQLite table identifier: {table}")));
     }
     let query = format!("PRAGMA table_info({table})");
-    let rows = sqlx::query(&query)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| BurlError::Store(format!("inspect {table} columns failed: {e}")))?;

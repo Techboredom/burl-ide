@@ -25,6 +25,10 @@ fn redact_rules() -> &'static [RedactRule] {
                 replacement: "[REDACTED:ANTHROPIC_KEY]",
             },
             RedactRule {
+                regex: Regex::new(r"ya29\.[A-Za-z0-9._-]{20,}").unwrap(),
+                replacement: "[REDACTED:GOOGLE_OAUTH_TOKEN]",
+            },
+            RedactRule {
                 regex: Regex::new(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}").unwrap(),
                 replacement: "[REDACTED:OPENAI_KEY]",
             },

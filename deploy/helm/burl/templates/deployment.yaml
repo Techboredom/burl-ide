@@ -130,16 +130,31 @@ spec:
               value: "/var/lib/burl/workspaces"
             {{- end }}
             {{- end }}
+            {{- if .Values.config.k8s.authPvcName }}
+            - name: BURL_K8S_AUTH_PVC_NAME
+              value: {{ .Values.config.k8s.authPvcName | quote }}
+            {{- if .Values.config.k8s.mountPvcOnServer }}
+            - name: BURL_AUTH_STORE_DIR
+              value: "/var/lib/burl/provider-auth"
+            {{- end }}
+            {{- end }}
           envFrom:
             - secretRef:
                 name: {{ include "burl.secretName" . }}
                 {{- if not .Values.existingSecret }}
                 optional: true
                 {{- end }}
-          {{- if and .Values.config.k8s.pvcName .Values.config.k8s.mountPvcOnServer }}
+          {{- if and .Values.config.k8s.mountPvcOnServer (or .Values.config.k8s.pvcName .Values.config.k8s.authPvcName) }}
           volumeMounts:
+            {{- if .Values.config.k8s.pvcName }}
             - name: workspaces
               mountPath: /var/lib/burl/workspaces
+            {{- end }}
+            {{- if .Values.config.k8s.authPvcName }}
+            - name: provider-auth
+              mountPath: /var/lib/burl/provider-auth
+              subPath: provider-auth
+            {{- end }}
           {{- end }}
           livenessProbe:
             httpGet:
@@ -160,9 +175,16 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-      {{- if and .Values.config.k8s.pvcName .Values.config.k8s.mountPvcOnServer }}
+      {{- if and .Values.config.k8s.mountPvcOnServer (or .Values.config.k8s.pvcName .Values.config.k8s.authPvcName) }}
       volumes:
+        {{- if .Values.config.k8s.pvcName }}
         - name: workspaces
           persistentVolumeClaim:
             claimName: {{ .Values.config.k8s.pvcName }}
+        {{- end }}
+        {{- if .Values.config.k8s.authPvcName }}
+        - name: provider-auth
+          persistentVolumeClaim:
+            claimName: {{ .Values.config.k8s.authPvcName }}
+        {{- end }}
       {{- end }}

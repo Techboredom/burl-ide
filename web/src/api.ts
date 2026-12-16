@@ -65,6 +65,7 @@ import type {
   UpsertRuntimeConfigRequest,
   UserJobTemplate,
   UserRecord,
+  ImportProviderAccountRequest,
   IntegrationTestResult,
   KnowledgeSourcePublic,
   McpServerPublic,
@@ -73,6 +74,11 @@ import type {
   PipelineRunDetail,
   PipelineStarterTemplate,
   PipelineStepRun,
+  PollProviderOAuthResponse,
+  ProviderAccountPublic,
+  ProviderAccountsListResponse,
+  ProviderAuthKind,
+  StartProviderOAuthResponse,
   UpsertKnowledgeSourceRequest,
   UpsertMcpServerRequest,
   UpsertPipelineRequest,
@@ -946,4 +952,72 @@ export const api = {
     apiFetch<TestWebPushResponse>("/api/v1/me/push-subscriptions/test", {
       method: "POST",
     }),
+
+  // --- Provider Subscription Accounts & Shared CLI Auth Storage ---
+  listProviderAccounts: (personal = false): Promise<ProviderAccountsListResponse> =>
+    apiFetch<ProviderAccountsListResponse>(
+      `/api/v1/settings/provider-accounts?personal=${personal ? "true" : "false"}`
+    ),
+  startProviderOAuth: async (
+    provider: ProviderAuthKind,
+    personal: boolean
+  ): Promise<StartProviderOAuthResponse> => {
+    const res = await apiFetch<{ flow: StartProviderOAuthResponse }>(
+      `/api/v1/settings/provider-accounts/${enc(provider)}/oauth/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({ personal }),
+      }
+    );
+    return res.flow;
+  },
+  pollProviderOAuth: (flowId: string): Promise<PollProviderOAuthResponse> =>
+    apiFetch<PollProviderOAuthResponse>(
+      `/api/v1/settings/provider-accounts/oauth/${enc(flowId)}/poll`,
+      { method: "POST" }
+    ),
+  completeProviderOAuth: async (
+    flowId: string,
+    code: string
+  ): Promise<ProviderAccountPublic> => {
+    const res = await apiFetch<{ account: ProviderAccountPublic }>(
+      `/api/v1/settings/provider-accounts/oauth/${enc(flowId)}/complete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      }
+    );
+    return res.account;
+  },
+  importProviderAccount: async (
+    provider: ProviderAuthKind,
+    req: ImportProviderAccountRequest
+  ): Promise<ProviderAccountPublic> => {
+    const res = await apiFetch<{ account: ProviderAccountPublic }>(
+      `/api/v1/settings/provider-accounts/${enc(provider)}/import`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.account;
+  },
+  syncProviderAccount: async (
+    provider: ProviderAuthKind,
+    personal: boolean
+  ): Promise<ProviderAccountPublic> => {
+    const res = await apiFetch<{ account: ProviderAccountPublic }>(
+      `/api/v1/settings/provider-accounts/${enc(provider)}/sync`,
+      {
+        method: "POST",
+        body: JSON.stringify({ personal }),
+      }
+    );
+    return res.account;
+  },
+  deleteProviderAccount: (provider: ProviderAuthKind, personal: boolean): Promise<void> =>
+    apiFetch<void>(
+      `/api/v1/settings/provider-accounts/${enc(provider)}?personal=${personal ? "true" : "false"}`,
+      { method: "DELETE" }
+    ),
 };

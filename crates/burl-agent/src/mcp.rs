@@ -298,6 +298,7 @@ fn build_mcp_http_client(
     pinned: &[SocketAddr],
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client> {
+    burl_core::init_tls_provider();
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(t) = timeout {
         builder = builder.timeout(t);

@@ -167,6 +167,23 @@ pub fn validate_model_name(input: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates a provider-auth storage subpath (`"shared"` or `"users/<uuid>"`).
+/// Prevents directory traversal or arbitrary volume subPath mounting.
+pub fn validate_auth_subpath(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed == "shared" {
+        return Ok("shared".to_string());
+    }
+    if let Some(uid_str) = trimmed.strip_prefix("users/") {
+        if let Ok(uid) = uuid::Uuid::parse_str(uid_str) {
+            return Ok(format!("users/{uid}"));
+        }
+    }
+    Err(BurlError::InvalidRequest(format!(
+        "invalid provider auth storage subpath '{raw}'"
+    )))
+}
+
 /// Validates an OCI container image reference against flag injection and invalid characters.
 pub fn validate_container_image_ref(image: &str) -> Result<()> {
     let s = image.trim();
@@ -575,5 +592,16 @@ mod tests {
         assert_eq!(csv_escape_safe("=CMD()"), "'=CMD()");
         assert_eq!(csv_escape_safe("+1,2"), "\"'+1,2\"");
         assert_eq!(shell_single_quote("a'b$(id)"), "'a'\\''b$(id)'");
+
+        assert_eq!(validate_auth_subpath("shared").unwrap(), "shared");
+        let uid = uuid::Uuid::new_v4();
+        assert_eq!(
+            validate_auth_subpath(&format!("users/{uid}")).unwrap(),
+            format!("users/{uid}")
+        );
+        assert!(validate_auth_subpath("../etc").is_err());
+        assert!(validate_auth_subpath("users/not-a-uuid").is_err());
+        assert!(validate_auth_subpath("users/../shared").is_err());
+        assert!(validate_auth_subpath("").is_err());
     }
 }

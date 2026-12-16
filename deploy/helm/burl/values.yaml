@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.1.1"
+  tag: "1.2.0"
 
 serviceAccount:
   create: true
@@ -87,14 +87,16 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.1.1
+    image: ghcr.io/burl-dev/burl-agent:1.2.0
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""
     # Optional RWX PVC mounted at /workspace (with per-job subPath); emptyDir is used if omitted
     pvcName: ""
+    # Optional dedicated RWX PVC for shared provider CLI subscription tokens (defaults to pvcName when empty)
+    authPvcName: ""
     # Also mount the shared RWX PVC onto the burl-server Deployment at /var/lib/burl/workspaces
-    # so file browsing, editing, and git diffs remain available after agent Pods exit
+    # so file browsing, editing, git diffs, and shared provider auth storage remain available across Pods
     mountPvcOnServer: true
     cpuRequest: "250m"
     cpuLimit: "2"

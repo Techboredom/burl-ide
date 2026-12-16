@@ -187,6 +187,7 @@ fn validate_oidc_endpoint_url(label: &str, raw: &str, allow_http_loopback: bool)
 
 impl OidcService {
     pub fn new(config: OidcConfig) -> Self {
+        burl_core::init_tls_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())

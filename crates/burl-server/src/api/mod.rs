@@ -3,6 +3,7 @@ mod jobs;
 mod middleware;
 mod pipelines;
 mod preview;
+mod provider_auth;
 mod settings;
 mod workspace;
 mod ws;
@@ -15,6 +16,7 @@ use crate::metrics::Metrics;
 use crate::oidc::OidcService;
 use crate::pipelines::PipelineManager;
 use crate::preview::{PreviewPolicy, PreviewTicketStore};
+use crate::provider_auth::ProviderAuthService;
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::settings::SettingsService;
@@ -44,6 +46,7 @@ use middleware::{
 pub struct AppState {
     pub manager: Arc<JobManager>,
     pub settings: Arc<SettingsService>,
+    pub provider_auth: Arc<ProviderAuthService>,
     pub pty: Arc<PtyManager>,
     pub metrics: Arc<Metrics>,
     pub rate_limiter: Arc<IpRateLimiter>,
@@ -281,6 +284,38 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/settings/providers/{id}/test",
             post(settings::test_provider),
+        )
+        .route(
+            "/settings/provider-accounts",
+            get(provider_auth::list_provider_accounts),
+        )
+        .route(
+            "/settings/provider-accounts/{provider}",
+            delete(provider_auth::delete_provider_account),
+        )
+        .route(
+            "/settings/provider-accounts/{provider}/oauth/start",
+            post(provider_auth::start_provider_oauth),
+        )
+        .route(
+            "/settings/provider-accounts/oauth/{flow_id}/poll",
+            post(provider_auth::poll_provider_oauth),
+        )
+        .route(
+            "/settings/provider-accounts/oauth/{flow_id}/complete",
+            post(provider_auth::complete_provider_oauth),
+        )
+        .route(
+            "/settings/provider-accounts/{provider}/import",
+            post(provider_auth::import_provider_account),
+        )
+        .route(
+            "/settings/provider-accounts/{provider}/sync",
+            post(provider_auth::sync_provider_account),
+        )
+        .route(
+            "/settings/provider-accounts/{provider}/cli-login/ws",
+            get(provider_auth::cli_login_ws),
         )
         .route("/settings/runtimes", get(settings::list_runtimes))
         .route("/settings/runtimes/{kind}", put(settings::upsert_runtime))

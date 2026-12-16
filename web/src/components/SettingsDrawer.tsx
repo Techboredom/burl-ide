@@ -10,6 +10,7 @@ import {
   KeyRound,
   LayoutGrid,
   Loader2,
+  LogIn,
   Pencil,
   Play,
   Plug,
@@ -49,11 +50,12 @@ import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
 import { ForgeIntegrationsTab } from "./ForgeIntegrationsTab";
 import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
+import { ProviderAccountsTab } from "./ProviderAccountsTab";
 import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 import { WebPushAndPwaSection } from "./WebPushAndPwaSection";
 
-export type SettingsTab = "general" | "tokens" | "team" | "providers" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "providers" | "accounts" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -744,6 +746,7 @@ export function SettingsDrawer({
               ["tokens", "API Tokens", KeyRound, true],
               ["team", "Team & Audit", Users, canManageSystem],
               ["providers", "Providers", Cpu, true],
+              ["accounts", "Accounts", LogIn, true],
               ["runtimes", "Runtimes", Terminal, true],
               ["plugins", "Plugins", Puzzle, true],
               ["mcp-knowledge", "MCP & RAG", Plug, true],
@@ -1111,6 +1114,23 @@ export function SettingsDrawer({
           {/* ================= PROVIDERS TAB ================= */}
           {activeTab === "providers" && (
             <>
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2.5 text-xs">
+                <div className="text-zinc-300">
+                  <span className="font-medium text-amber-200">Using a subscription plan?</span>{" "}
+                  Sign into Claude Pro/Max, ChatGPT Plus/Pro, Google AI, or GitHub Copilot in the{" "}
+                  <span className="font-semibold text-zinc-100">Accounts</span> tab to share tokens
+                  with CLI agents in jobs.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("accounts")}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                >
+                  <LogIn className="h-3 w-3" />
+                  Accounts
+                </button>
+              </div>
+
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
@@ -2203,6 +2223,11 @@ export function SettingsDrawer({
                 </button>
               </form>
             </>
+          )}
+
+          {/* ================= PROVIDER SUBSCRIPTION ACCOUNTS TAB ================= */}
+          {activeTab === "accounts" && (
+            <ProviderAccountsTab me={me} onConfigChanged={onConfigChanged} />
           )}
 
           {/* ================= MCP & RAG TAB ================= */}

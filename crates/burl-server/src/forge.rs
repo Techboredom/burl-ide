@@ -644,6 +644,7 @@ impl ForgeService {
         settings: Arc<SettingsService>,
         jobs: Arc<JobManager>,
     ) -> Result<Arc<Self>> {
+        burl_core::init_tls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())

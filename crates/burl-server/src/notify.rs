@@ -58,6 +58,7 @@ async fn build_pinned_webhook_client(url_str: &str) -> Result<reqwest::Client, S
         .ok_or_else(|| "webhook URL missing host".to_string())?;
     let port = parsed.port_or_known_default().unwrap_or(443);
 
+    burl_core::init_tls_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());

@@ -508,6 +508,7 @@ impl SettingsService {
         secret_box: SecretBox,
         redactor: Arc<SecretRedactor>,
     ) -> Result<Self> {
+        burl_core::init_tls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())

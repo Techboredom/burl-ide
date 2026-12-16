@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, validate_container_image_ref,
-    validate_env_key, validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec,
-    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
-    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_blocked_child_env, is_control_plane_secret_env, validate_auth_subpath,
+    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
+    BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint,
+    RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
+    WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_local::LocalWorktreeRunner;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -30,6 +31,7 @@ const RUNNER_INTERNAL_ENVS: &[&str] = &[
     "BURL_K8S_STEP_CPU_LIMIT",
     "BURL_K8S_STEP_MEMORY_LIMIT",
     "BURL_K8S_ARTIFACTS_MOUNT",
+    "BURL_AUTH_SUBPATH",
 ];
 
 const MAX_EXEC_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -119,6 +121,8 @@ pub struct ContainerRunnerConfig {
     pub add_host_gateway: bool,
     /// Optional host artifacts directory bind-mounted to `/artifacts` when present.
     pub artifacts_dir: Option<PathBuf>,
+    /// Optional host provider-auth directory bind-mounted (scoped by `BURL_AUTH_SUBPATH`) to `/burl-auth`.
+    pub auth_store_dir: Option<PathBuf>,
 }
 
 pub struct ContainerRunner {
@@ -544,6 +548,19 @@ pub fn build_container_run_invocation(
         }
     }
 
+    // Optional shared/personal provider-auth directory bind-mounted at `/burl-auth`
+    if let Some(ref auth_root) = config.auth_store_dir {
+        if let Some(raw_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
+            let subpath = validate_auth_subpath(raw_subpath)?;
+            let host_auth_dir = auth_root.join(&subpath);
+            // Use shared SELinux relabel (`z`) when SELinux relabeling is enabled so
+            // concurrent job containers can share the provider-auth directory safely.
+            let auth_relabel = relabel.map(|_| "z");
+            args.push("-v".to_string());
+            args.push(format_bind_mount(&host_auth_dir, "/burl-auth", auth_relabel)?);
+        }
+    }
+
     args.push("-w".to_string());
     args.push("/workspace".to_string());
 
@@ -867,6 +884,14 @@ impl JobRunner for ContainerRunner {
             }
         }
 
+        if let Some(ref auth_root) = self.config.auth_store_dir {
+            if let Some(raw_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
+                if let Ok(subpath) = validate_auth_subpath(raw_subpath) {
+                    let _ = tokio::fs::create_dir_all(auth_root.join(subpath)).await;
+                }
+            }
+        }
+
         let mut cmd = scrubbed_command(&bin);
         cmd.args(&args)
             .envs(&child_env)
@@ -1132,6 +1157,223 @@ impl JobRunner for ContainerRunner {
         }))
     }
 
+    async fn open_auth_terminal(&self, spec: AuthTerminalSpec) -> Result<Option<RemoteTerminal>> {
+        let Some(ref auth_root) = self.config.auth_store_dir else {
+            return Err(BurlError::InvalidState(
+                "provider auth storage directory is not configured on container runner".to_string(),
+            ));
+        };
+        let subpath = validate_auth_subpath(&spec.auth_subpath)?;
+        let host_auth_dir = auth_root.join(&subpath);
+        tokio::fs::create_dir_all(&host_auth_dir).await?;
+
+        let image = spec
+            .image_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.config.image.trim());
+        validate_container_image_ref(image)?;
+
+        let bin = self.cli_bin().to_string();
+        let short = &spec.session_id.simple().to_string()[..12];
+        let container_name = format!("burl-auth-{short}");
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: spec.rows.max(4),
+                cols: spec.cols.max(20),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| BurlError::Runner(format!("failed to open auth container PTY: {e}")))?;
+
+        let mut cmd = CommandBuilder::new(&bin);
+        for secret in CONTROL_PLANE_SECRET_ENVS {
+            cmd.env_remove(secret);
+        }
+        for (k, _) in std::env::vars_os() {
+            if is_control_plane_secret_env(&k.to_string_lossy()) {
+                cmd.env_remove(k.to_string_lossy().as_ref());
+            }
+        }
+
+        let mut run_args = vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "-it".to_string(),
+            "--init".to_string(),
+            "--name".to_string(),
+            container_name.clone(),
+            "--label".to_string(),
+            format!("{MANAGED_BY_LABEL}=burl"),
+            "--label".to_string(),
+            "burl.component=provider-auth".to_string(),
+            "--cap-drop=ALL".to_string(),
+            "--security-opt=no-new-privileges".to_string(),
+            "--pids-limit".to_string(),
+            "128".to_string(),
+            "--memory".to_string(),
+            "1g".to_string(),
+            "--cpus".to_string(),
+            "1".to_string(),
+        ];
+
+        match self.config.engine {
+            ContainerEngine::Podman => {
+                if self.config.podman_userns_keep_id {
+                    run_args.push("--userns=keep-id".to_string());
+                } else {
+                    run_args.push("--user".to_string());
+                    run_args.push(DEFAULT_CONTAINER_USER.to_string());
+                }
+            }
+            ContainerEngine::Docker => {
+                run_args.push("--user".to_string());
+                run_args.push(DEFAULT_CONTAINER_USER.to_string());
+            }
+        }
+
+        let auth_relabel = self.config.selinux_relabel.as_deref().map(|_| "z");
+        run_args.push("-v".to_string());
+        run_args.push(format_bind_mount(&host_auth_dir, "/burl-auth", auth_relabel)?);
+        run_args.push("-w".to_string());
+        run_args.push("/burl-auth".to_string());
+        run_args.push("--entrypoint".to_string());
+        run_args.push(String::new());
+
+        let mut env_keys: Vec<&String> = spec.env.keys().collect();
+        env_keys.sort();
+        for key in env_keys {
+            if is_control_plane_secret_env(key)
+                || is_blocked_child_env(key)
+                || validate_env_key(key).is_err()
+            {
+                continue;
+            }
+            let val = &spec.env[key];
+            if val.contains('\0') {
+                continue;
+            }
+            run_args.push("-e".to_string());
+            run_args.push(key.clone());
+            cmd.env(key, val);
+        }
+        run_args.push("-e".to_string());
+        run_args.push("TERM=xterm-256color".to_string());
+        run_args.push("-e".to_string());
+        run_args.push("COLORTERM=truecolor".to_string());
+
+        run_args.push(image.to_string());
+        run_args.push(spec.program.clone());
+        run_args.extend(spec.args.iter().cloned());
+
+        cmd.args(&run_args);
+
+        let child = pair.slave.spawn_command(cmd).map_err(|e| {
+            BurlError::Runner(format!(
+                "failed to spawn auth login container '{container_name}': {e}"
+            ))
+        })?;
+        drop(pair.slave);
+        let child_handle = Arc::new(std::sync::Mutex::new(Some(child)));
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| BurlError::Runner(format!("failed to clone auth PTY reader: {e}")))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| BurlError::Runner(format!("failed to take auth PTY writer: {e}")))?;
+        let master = pair.master;
+
+        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(32);
+
+        let reader_child = Arc::clone(&child_handle);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if output_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Ok(mut guard) = reader_child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        });
+
+        let writer_child = Arc::clone(&child_handle);
+        let cleanup_bin = bin.clone();
+        let cleanup_name = container_name.clone();
+        tokio::spawn(async move {
+            let master = master;
+            loop {
+                tokio::select! {
+                    data = input_rx.recv() => {
+                        match data {
+                            Some(bytes) => {
+                                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    sz = resize_rx.recv() => {
+                        match sz {
+                            Some((c, r)) => {
+                                let _ = master.resize(PtySize {
+                                    rows: r.max(4),
+                                    cols: c.max(20),
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            drop(writer);
+            drop(master);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut guard) = writer_child.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            })
+            .await;
+            let _ = scrubbed_command(&cleanup_bin)
+                .args(["rm", "-f", &cleanup_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        });
+
+        Ok(Some(RemoteTerminal {
+            output_rx,
+            input_tx,
+            resize_tx,
+        }))
+    }
+
     async fn exec_command(
         &self,
         job_id: Uuid,
@@ -1292,10 +1534,16 @@ mod tests {
             podman_userns_keep_id: false,
             add_host_gateway: true,
             artifacts_dir: Some(PathBuf::from("/tmp/burl-artifacts")),
+            auth_store_dir: Some(PathBuf::from("/tmp/burl-provider-auth")),
         };
 
+        let mut launch = sample_launch();
+        launch
+            .env
+            .insert("BURL_AUTH_SUBPATH".to_string(), "shared".to_string());
+
         let (args, child_env) =
-            build_container_run_invocation(&cfg, &sample_handle(job_id), &sample_launch()).unwrap();
+            build_container_run_invocation(&cfg, &sample_handle(job_id), &launch).unwrap();
 
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
@@ -1306,6 +1554,8 @@ mod tests {
         assert!(args.contains(&"custom/rust-agent:1.2".to_string()));
         assert!(args.contains(&"/tmp/burl-worktrees/job-1:/workspace".to_string()));
         assert!(args.contains(&"/tmp/burl-artifacts/run-abc123:/artifacts".to_string()));
+        assert!(args.contains(&"/tmp/burl-provider-auth/shared:/burl-auth".to_string()));
+        assert!(!child_env.contains_key("BURL_AUTH_SUBPATH"));
         assert!(args.contains(&"10001:10001".to_string()));
         // Without BURL_PIPELINE_RUN_ID, root artifacts dir must NOT be mounted
         let mut no_run_launch = sample_launch();
@@ -1348,6 +1598,7 @@ mod tests {
             podman_userns_keep_id: true,
             add_host_gateway: true,
             artifacts_dir: None,
+            auth_store_dir: None,
         };
 
         let (args, child_env) =

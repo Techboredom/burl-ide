@@ -487,6 +487,7 @@ pub async fn run_native_job_with_mcp_and_env(
         }
     };
 
+    burl_core::init_tls_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
@@ -2889,6 +2890,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(32);
         let cancel = CancellationToken::new();
+        burl_core::init_tls_provider();
         let client = reqwest::Client::new();
 
         maybe_compact_history(&client, &routing, &mut cp, 1000, &tx, &cancel).await;

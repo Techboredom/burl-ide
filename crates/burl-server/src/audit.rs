@@ -56,6 +56,7 @@ impl AuditService {
             .map(|url| {
                 let secret = webhook.secret.clone();
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<(&'static str, Value)>(SIEM_QUEUE_CAPACITY);
+                burl_core::init_tls_provider();
                 let client = reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())

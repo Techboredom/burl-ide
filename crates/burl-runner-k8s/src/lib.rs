@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, validate_container_image_ref,
-    validate_env_key, validate_git_ref_name, BurlError, ExecOutput, JobRunner, LaunchSpec,
-    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
-    Result, RunSpec, RunningProcess, WorkspaceHandle,
+    is_blocked_child_env, is_control_plane_secret_env, validate_auth_subpath,
+    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
+    BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint,
+    RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
+    WorkspaceHandle,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
@@ -37,6 +38,8 @@ pub struct K8sRunnerConfig {
     pub service_account: Option<String>,
     pub secret_name: Option<String>,
     pub pvc_name: Option<String>,
+    /// Optional dedicated PVC for shared provider CLI auth tokens (defaults to `pvc_name` when unset).
+    pub auth_pvc_name: Option<String>,
     pub cpu_request: String,
     pub cpu_limit: String,
     pub memory_request: String,
@@ -53,6 +56,7 @@ impl Default for K8sRunnerConfig {
             service_account: None,
             secret_name: None,
             pvc_name: None,
+            auth_pvc_name: None,
             cpu_request: "250m".to_string(),
             cpu_limit: "2".to_string(),
             memory_request: "512Mi".to_string(),
@@ -303,6 +307,7 @@ fn build_pod_spec(
         "BURL_K8S_STEP_CPU_LIMIT",
         "BURL_K8S_STEP_MEMORY_REQUEST",
         "BURL_K8S_STEP_MEMORY_LIMIT",
+        "BURL_AUTH_SUBPATH",
     ];
     let step_image = env_or(&launch.env, "BURL_K8S_STEP_IMAGE", &config.image);
     validate_container_image_ref(&step_image)?;
@@ -418,6 +423,66 @@ fn build_pod_spec(
             ..Default::default()
         },
     };
+
+    let mut extra_volumes: Vec<Volume> = Vec::new();
+    if let Some(raw_auth_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
+        let subpath = validate_auth_subpath(raw_auth_subpath)?;
+        let pvc_subpath = format!("provider-auth/{subpath}");
+        let effective_auth_pvc = config
+            .auth_pvc_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .pvc_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+        match effective_auth_pvc {
+            Some(pvc) if config.pvc_name.as_deref() == Some(pvc) => {
+                agent_volume_mounts.push(VolumeMount {
+                    name: "workspace".to_string(),
+                    mount_path: "/burl-auth".to_string(),
+                    sub_path: Some(pvc_subpath),
+                    ..Default::default()
+                });
+            }
+            Some(dedicated_pvc) => {
+                extra_volumes.push(Volume {
+                    name: "burl-auth".to_string(),
+                    persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                        claim_name: dedicated_pvc.to_string(),
+                        read_only: Some(false),
+                    }),
+                    ..Default::default()
+                });
+                agent_volume_mounts.push(VolumeMount {
+                    name: "burl-auth".to_string(),
+                    mount_path: "/burl-auth".to_string(),
+                    sub_path: Some(pvc_subpath),
+                    ..Default::default()
+                });
+            }
+            None => {
+                extra_volumes.push(Volume {
+                    name: "burl-auth".to_string(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity("256Mi".to_string())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                agent_volume_mounts.push(VolumeMount {
+                    name: "burl-auth".to_string(),
+                    mount_path: "/burl-auth".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
 
     let container_sec_ctx = hardened_container_security_context();
 
@@ -552,7 +617,168 @@ fn build_pod_spec(
                 Some(init_containers)
             },
             containers: vec![agent_container],
-            volumes: Some(vec![workspace_volume, tmp_volume]),
+            volumes: Some({
+                let mut vols = vec![workspace_volume, tmp_volume];
+                vols.extend(extra_volumes);
+                vols
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn auth_pod_name(session_id: Uuid) -> String {
+    let short = &session_id.simple().to_string()[..12];
+    format!("burl-auth-{short}")
+}
+
+/// Pure builder for an ephemeral interactive provider-auth CLI login Pod backed by the shared PVC.
+fn build_auth_login_pod_spec(config: &K8sRunnerConfig, spec: &AuthTerminalSpec) -> Result<Pod> {
+    let auth_pvc = config
+        .auth_pvc_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config
+                .pvc_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            BurlError::InvalidState(
+                "Interactive CLI login in Kubernetes requires a shared RWX PVC (configure config.k8s.pvcName or config.k8s.authPvcName), or use built-in Web OAuth / Token Import instead"
+                    .to_string(),
+            )
+        })?;
+
+    let subpath = validate_auth_subpath(&spec.auth_subpath)?;
+    let image = spec
+        .image_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.image.trim());
+    validate_container_image_ref(image)?;
+
+    let pod_name = auth_pod_name(spec.session_id);
+    let mut labels = BTreeMap::new();
+    labels.insert(MANAGED_BY_LABEL.to_string(), "burl".to_string());
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "provider-auth".to_string(),
+    );
+
+    let mut env_vars: Vec<EnvVar> = spec
+        .env
+        .iter()
+        .filter(|(k, v)| {
+            validate_env_key(k).is_ok()
+                && !is_control_plane_secret_env(k)
+                && !is_blocked_child_env(k)
+                && !v.contains('\0')
+        })
+        .map(|(k, v)| EnvVar {
+            name: k.clone(),
+            value: Some(v.clone()),
+            ..Default::default()
+        })
+        .collect();
+    env_vars.push(EnvVar {
+        name: "TERM".to_string(),
+        value: Some("xterm-256color".to_string()),
+        ..Default::default()
+    });
+    env_vars.push(EnvVar {
+        name: "COLORTERM".to_string(),
+        value: Some("truecolor".to_string()),
+        ..Default::default()
+    });
+    env_vars.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_string(), Quantity("100m".to_string()));
+    requests.insert("memory".to_string(), Quantity("256Mi".to_string()));
+    let mut limits = BTreeMap::new();
+    limits.insert("cpu".to_string(), Quantity("1".to_string()));
+    limits.insert("memory".to_string(), Quantity("1Gi".to_string()));
+
+    let container = Container {
+        name: "auth".to_string(),
+        image: Some(image.to_string()),
+        image_pull_policy: Some(config.image_pull_policy.clone()),
+        command: Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 900".to_string(),
+        ]),
+        working_dir: Some("/burl-auth".to_string()),
+        env: Some(env_vars),
+        security_context: Some(hardened_container_security_context()),
+        resources: Some(ResourceRequirements {
+            requests: Some(requests),
+            limits: Some(limits),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "burl-auth".to_string(),
+                mount_path: "/burl-auth".to_string(),
+                sub_path: Some(format!("provider-auth/{subpath}")),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: "tmp".to_string(),
+                mount_path: "/tmp".to_string(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    };
+
+    Ok(Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name),
+            namespace: Some(config.namespace.clone()),
+            labels: Some(labels),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            restart_policy: Some("Never".to_string()),
+            service_account_name: config.service_account.clone(),
+            automount_service_account_token: Some(false),
+            security_context: Some(PodSecurityContext {
+                run_as_non_root: Some(true),
+                run_as_user: Some(10001),
+                run_as_group: Some(10001),
+                fs_group: Some(10001),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            containers: vec![container],
+            volumes: Some(vec![
+                Volume {
+                    name: "burl-auth".to_string(),
+                    persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                        claim_name: auth_pvc.to_string(),
+                        read_only: Some(false),
+                    }),
+                    ..Default::default()
+                },
+                Volume {
+                    name: "tmp".to_string(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity("256Mi".to_string())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ]),
             ..Default::default()
         }),
         ..Default::default()
@@ -822,6 +1048,161 @@ impl JobRunner for K8sPodRunner {
         });
 
         info!(job_id = %job_id, pod = %pod_name, "attached interactive Kubernetes pods/exec terminal");
+        Ok(Some(RemoteTerminal {
+            output_rx,
+            input_tx,
+            resize_tx,
+        }))
+    }
+
+    async fn open_auth_terminal(&self, spec: AuthTerminalSpec) -> Result<Option<RemoteTerminal>> {
+        let pods = self.pods_api();
+        let pod = build_auth_login_pod_spec(&self.config, &spec)?;
+        let pod_name = pod
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| auth_pod_name(spec.session_id));
+
+        pods.create(&PostParams::default(), &pod)
+            .await
+            .map_err(|e| {
+                BurlError::Runner(format!("failed to create auth login pod '{pod_name}': {e}"))
+            })?;
+
+        info!(
+            session_id = %spec.session_id,
+            pod = %pod_name,
+            namespace = %self.config.namespace,
+            "created ephemeral Kubernetes provider-auth login pod"
+        );
+
+        // Wait up to 60s for the ephemeral login pod to enter Running phase
+        let mut ready = false;
+        for _ in 0..120 {
+            match pods.get(&pod_name).await {
+                Ok(p) => {
+                    let phase = p
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.phase.as_deref())
+                        .unwrap_or("Pending");
+                    if phase == "Running" {
+                        ready = true;
+                        break;
+                    }
+                    if phase == "Failed" || phase == "Succeeded" {
+                        let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+                        return Err(BurlError::Runner(format!(
+                            "auth login pod '{pod_name}' exited unexpectedly in phase '{phase}'"
+                        )));
+                    }
+                }
+                Err(e) => {
+                    let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+                    return Err(BurlError::Runner(format!(
+                        "failed inspecting auth login pod '{pod_name}': {e}"
+                    )));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !ready {
+            let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+            return Err(BurlError::Runner(format!(
+                "timed out waiting for auth login pod '{pod_name}' to start"
+            )));
+        }
+
+        let mut exec_cmd = vec![spec.program.clone()];
+        exec_cmd.extend(spec.args.iter().cloned());
+        let attach_params = exec_attach_params("auth");
+        let mut attached = match pods.exec(&pod_name, exec_cmd, &attach_params).await {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+                return Err(BurlError::Runner(format!(
+                    "failed to attach interactive login exec in pod '{pod_name}': {e}"
+                )));
+            }
+        };
+
+        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(32);
+
+        if let Some(mut stdout) = attached.stdout() {
+            let pod_for_log = pod_name.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdout.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if output_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!(pod = %pod_for_log, error = %e, "k8s auth exec stdout ended");
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        let pods_for_input_cleanup = pods.clone();
+        let pod_for_input_cleanup = pod_name.clone();
+        if let Some(mut stdin) = attached.stdin() {
+            tokio::spawn(async move {
+                while let Some(bytes) = input_rx.recv().await {
+                    if stdin.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                }
+                let _ = pods_for_input_cleanup
+                    .delete(&pod_for_input_cleanup, &DeleteParams::default())
+                    .await;
+            });
+        }
+
+        if let Some(mut term_size_tx) = attached.terminal_size() {
+            let initial_cols = spec.cols.max(20);
+            let initial_rows = spec.rows.max(4);
+            tokio::spawn(async move {
+                let _ = term_size_tx
+                    .send(TerminalSize {
+                        width: initial_cols,
+                        height: initial_rows,
+                    })
+                    .await;
+                while let Some((c, r)) = resize_rx.recv().await {
+                    if term_size_tx
+                        .send(TerminalSize {
+                            width: c.max(20),
+                            height: r.max(4),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let pods_for_join = pods.clone();
+        let pod_for_join = pod_name.clone();
+        tokio::spawn(async move {
+            let _ = attached.join().await;
+            let _ = pods_for_join
+                .delete(&pod_for_join, &DeleteParams::default())
+                .await;
+            debug!(pod = %pod_for_join, "deleted ephemeral Kubernetes auth login pod");
+        });
+
         Ok(Some(RemoteTerminal {
             output_rx,
             input_tx,
@@ -1354,5 +1735,83 @@ mod tests {
         assert!(env_names.contains(&"BURL_PIPELINE_RUN_ID"));
         let mounts = container.volume_mounts.as_ref().unwrap();
         assert!(mounts.iter().any(|m| m.mount_path == "/burl-artifacts" && m.sub_path.as_deref() == Some("artifacts/run-1234")));
+    }
+
+    #[test]
+    fn builds_pod_spec_with_shared_and_dedicated_provider_auth_pvc() {
+        let uid = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+        let handle = WorkspaceHandle {
+            job_id,
+            path: PathBuf::from("/workspace"),
+            repo_root: None,
+            base_branch: None,
+            branch: None,
+            is_worktree: false,
+            note: None,
+        };
+        let mut env = std::collections::HashMap::new();
+        env.insert("BURL_AUTH_SUBPATH".to_string(), format!("users/{uid}"));
+        let launch = LaunchSpec {
+            program: "claude".to_string(),
+            args: vec!["-p".to_string(), "hello".to_string()],
+            env,
+            cwd: PathBuf::from("/workspace"),
+        };
+
+        // 1. Reusing shared workspaces PVC
+        let shared_cfg = K8sRunnerConfig {
+            pvc_name: Some("burl-shared-rwx".to_string()),
+            ..Default::default()
+        };
+        let pod = build_pod_spec(&shared_cfg, &handle, &launch).unwrap();
+        let c = &pod.spec.as_ref().unwrap().containers[0];
+        assert!(c
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|e| e.name != "BURL_AUTH_SUBPATH"));
+        let mounts = c.volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|m| {
+            m.name == "workspace"
+                && m.mount_path == "/burl-auth"
+                && m.sub_path.as_deref() == Some(&format!("provider-auth/users/{uid}"))
+        }));
+
+        // 2. Dedicated auth PVC
+        let dedicated_cfg = K8sRunnerConfig {
+            pvc_name: Some("burl-workspaces".to_string()),
+            auth_pvc_name: Some("burl-auth-rwx".to_string()),
+            ..Default::default()
+        };
+        let pod2 = build_pod_spec(&dedicated_cfg, &handle, &launch).unwrap();
+        let spec2 = pod2.spec.as_ref().unwrap();
+        assert!(spec2.volumes.as_ref().unwrap().iter().any(|v| {
+            v.name == "burl-auth"
+                && v.persistent_volume_claim
+                    .as_ref()
+                    .map(|p| p.claim_name.as_str())
+                    == Some("burl-auth-rwx")
+        }));
+
+        // 3. Auth login pod builder requires PVC and mounts provider-auth/shared
+        let login_spec = AuthTerminalSpec {
+            session_id: Uuid::new_v4(),
+            program: "claude".to_string(),
+            args: vec!["auth".to_string(), "login".to_string()],
+            env: HashMap::from([("HOME".to_string(), "/burl-auth".to_string())]),
+            auth_subpath: "shared".to_string(),
+            image_override: None,
+            cols: 100,
+            rows: 30,
+        };
+        assert!(build_auth_login_pod_spec(&K8sRunnerConfig::default(), &login_spec).is_err());
+        let login_pod = build_auth_login_pod_spec(&shared_cfg, &login_spec).unwrap();
+        let lc = &login_pod.spec.unwrap().containers[0];
+        assert_eq!(lc.name, "auth");
+        assert!(lc.volume_mounts.as_ref().unwrap().iter().any(|m| {
+            m.mount_path == "/burl-auth" && m.sub_path.as_deref() == Some("provider-auth/shared")
+        }));
     }
 }

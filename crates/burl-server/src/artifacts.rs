@@ -43,6 +43,7 @@ impl ArtifactStore {
         } else {
             ArtifactStorageKind::Local
         };
+        burl_core::init_tls_provider();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())

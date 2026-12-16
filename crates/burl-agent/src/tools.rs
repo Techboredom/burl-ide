@@ -1037,6 +1037,7 @@ async fn tool_web_fetch(input: &Value) -> Result<String> {
     let (mut current_url, mut current_addrs) =
         validate_fetch_url_resolved(raw_url, allow_local).await?;
 
+    burl_core::init_tls_provider();
     for hop in 0..=MAX_WEB_FETCH_REDIRECTS {
         // Pin DNS resolution to the validated socket addresses to prevent DNS rebinding (TOCTOU).
         let mut builder = reqwest::Client::builder()

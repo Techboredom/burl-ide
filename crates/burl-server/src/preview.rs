@@ -407,6 +407,7 @@ pub fn validate_pod_ip(ip: IpAddr) -> Result<IpAddr> {
 }
 
 pub fn build_preview_http_client() -> reqwest::Client {
+    burl_core::init_tls_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

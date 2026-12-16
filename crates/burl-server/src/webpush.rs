@@ -118,6 +118,7 @@ impl WebPushService {
         settings: Arc<SettingsService>,
         public_url: Option<String>,
     ) -> Arc<Self> {
+        burl_core::init_tls_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())

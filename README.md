@@ -241,8 +241,10 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--k8s-image` | `BURL_K8S_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Agent Pod container image (ships `/usr/local/bin/burl` for headless `burl worker`) |
 | `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods (`automountServiceAccountToken` disabled when unset) |
 | `--k8s-secret-name` | `BURL_K8S_SECRET_NAME` | *(none)* | K8s Secret injected via `envFrom` into agent Pods |
-| `--k8s-pvc-name` | `BURL_K8S_PVC_NAME` | *(emptyDir)* | RWX PVC mounted at `/workspace` (per-job `subPath`) |
-| `--k8s-pvc-mount-path` | `BURL_K8S_PVC_MOUNT_PATH` | *(none)* | Mount path inside `burl-server` Pod for the shared RWX workspaces PVC (enables IDE file/git access after Pods exit) |
+| `--k8s-pvc-name` | `BURL_K8S_PVC_NAME` | *(emptyDir)* | RWX PVC mounted at `/workspace` (per-job `subPath`) and `/burl-auth` (`provider-auth/<scope>`) |
+| `--k8s-auth-pvc-name` | `BURL_K8S_AUTH_PVC_NAME` | *(`--k8s-pvc-name`)* | Optional dedicated RWX PVC mounted at `/burl-auth` for shared provider subscription tokens |
+| `--k8s-pvc-mount-path` | `BURL_K8S_PVC_MOUNT_PATH` | *(none)* | Mount path inside `burl-server` Pod for the shared RWX workspaces PVC (enables IDE file/git access after Pods exit and shared provider auth storage) |
+| `--auth-store-dir` | `BURL_AUTH_STORE_DIR` | *(`<pvc>/provider-auth` or `<data-dir>/provider-auth`)* | Shared storage directory for logged-in provider CLI subscription credentials (`shared/` and `users/<uid>/`) |
 | `--k8s-cpu-request` / `--k8s-cpu-limit` | `BURL_K8S_CPU_REQUEST` / `BURL_K8S_CPU_LIMIT` | `250m` / `2` | CPU resources per agent Pod |
 | `--k8s-memory-request` / `--k8s-memory-limit` | `BURL_K8S_MEMORY_REQUEST` / `BURL_K8S_MEMORY_LIMIT` | `512Mi` / `4Gi` | Memory resources per agent Pod |
 | `--artifacts-dir` | `BURL_ARTIFACTS_DIR` | *(`<pvc>/artifacts` or `<data-dir>/artifacts`)* | Local or RWX PVC directory for pipeline step artifacts |

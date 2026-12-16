@@ -4,6 +4,7 @@ use crate::audit::{
 };
 use crate::metrics::Metrics;
 use crate::notify::Notifier;
+use crate::provider_auth::ProviderAuthService;
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
 use crate::repos;
@@ -61,6 +62,7 @@ pub struct JobManagerConfig {
     pub repos_dir: PathBuf,
     pub allowed_repo_roots: Vec<PathBuf>,
     pub settings: Arc<SettingsService>,
+    pub provider_auth: Arc<ProviderAuthService>,
     pub max_concurrent_jobs: usize,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
@@ -118,6 +120,7 @@ pub struct JobManager {
     repos_dir: PathBuf,
     allowed_repo_roots: Vec<PathBuf>,
     settings: Arc<SettingsService>,
+    provider_auth: Arc<ProviderAuthService>,
     max_concurrent_jobs: usize,
     concurrency_limit: Option<Arc<Semaphore>>,
     default_max_turns: Option<u32>,
@@ -172,6 +175,7 @@ impl JobManager {
             repos_dir: config.repos_dir,
             allowed_repo_roots,
             settings: config.settings,
+            provider_auth: config.provider_auth,
             max_concurrent_jobs: config.max_concurrent_jobs,
             concurrency_limit,
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
@@ -2536,9 +2540,20 @@ impl JobManager {
         } else {
             None
         };
+        let auth_env = self
+            .provider_auth
+            .prepare_job_auth(
+                job.agent,
+                job.runtime_plugin_id.as_deref(),
+                job.created_by,
+                false,
+            )
+            .await;
+        let auth_subpath = auth_env.auth_subpath.clone();
+        let auth_env_vars = auth_env.env_vars;
         let job_env_clone = job_extra_env.clone();
         let acp_task = tokio::spawn(async move {
-            let (bin_ov, extra_args, mut extra_env) = if let Some(p) = plugin {
+            let (bin_ov, extra_args, runtime_env) = if let Some(p) = plugin {
                 let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
                 let mut env_map = std::collections::BTreeMap::new();
                 for (k, v) in p.def.env_vars {
@@ -2563,6 +2578,12 @@ impl JobManager {
                     None => (None, Vec::new(), std::collections::BTreeMap::new()),
                 }
             };
+            let mut extra_env = auth_env_vars;
+            for (k, v) in runtime_env {
+                if !burl_core::is_blocked_child_env(&k) {
+                    extra_env.insert(k, v);
+                }
+            }
             for (k, v) in job_env_clone {
                 if !burl_core::is_blocked_child_env(&k) {
                     extra_env.insert(k, v);
@@ -2618,6 +2639,17 @@ impl JobManager {
         }
 
         let res = acp_task.await;
+        if let Some(ref sp) = auth_subpath {
+            self.provider_auth
+                .sync_after_job(
+                    job.agent,
+                    job.runtime_plugin_id.as_deref(),
+                    sp,
+                    job.created_by,
+                    job.created_by_name.clone(),
+                )
+                .await;
+        }
         reconcile_workspace_git_changes(&self.audit, job, &handle.path, &policy, &HashSet::new())
             .await;
         self.finalize_structured_run(job_id, res).await;
@@ -3306,6 +3338,22 @@ impl JobManager {
             }
         };
 
+        let auth_env = self
+            .provider_auth
+            .prepare_job_auth(
+                job.agent,
+                job.runtime_plugin_id.as_deref(),
+                job.created_by,
+                self.is_containerized_runner(),
+            )
+            .await;
+        let auth_subpath = auth_env.auth_subpath.clone();
+        for (k, v) in auth_env.env_vars {
+            if !burl_core::is_blocked_child_env(&k) {
+                launch_spec.env.insert(k, v);
+            }
+        }
+
         if let Some(ref p) = plugin {
             for (k, v) in &p.secret_env_vars {
                 if !burl_core::is_blocked_child_env(k) {
@@ -3579,6 +3627,18 @@ impl JobManager {
 
         self.consume_running_process(job, running, custom_shell_audit, allow_repo_local)
             .await;
+
+        if let Some(ref sp) = auth_subpath {
+            self.provider_auth
+                .sync_after_job(
+                    job.agent,
+                    job.runtime_plugin_id.as_deref(),
+                    sp,
+                    job.created_by,
+                    job.created_by_name.clone(),
+                )
+                .await;
+        }
     }
 
     /// Streams output chunks from a running process (freshly started or re-attached on K8s startup

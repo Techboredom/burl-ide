@@ -1284,3 +1284,84 @@ export interface TestWebPushResponse {
   pruned: number;
   errors?: string[];
 }
+
+// --- Provider Account Subscription Logins & Shared CLI Auth Storage ---
+
+export type ProviderAuthKind =
+  | "claude"
+  | "openai"
+  | "google"
+  | "antigravity"
+  | "opencode"
+  | "pi"
+  | "github-copilot";
+
+export type ProviderAuthMethod =
+  | "oauth_device"
+  | "oauth_pkce"
+  | "oauth_token"
+  | "credentials_json"
+  | "cli_login";
+
+export interface ProviderAccountPublic {
+  id: string;
+  provider: ProviderAuthKind;
+  display_name: string;
+  description: string;
+  cli_clients: string[];
+  scope: "shared" | "personal" | string;
+  owner_user_id?: string | null;
+  owner_name?: string | null;
+  connected: boolean;
+  auth_method?: ProviderAuthMethod | null;
+  account_label?: string | null;
+  subscription_type?: string | null;
+  expires_at?: string | null;
+  expired: boolean;
+  storage_paths: string[];
+  has_env_token: boolean;
+  supports_web_oauth: boolean;
+  web_oauth_kind?: "device_code" | "pkce_code_paste" | null;
+  supports_token_paste: boolean;
+  token_hint?: string | null;
+  json_import_hint: string;
+  cli_login_command: string;
+  cli_available: boolean;
+  updated_at?: string | null;
+}
+
+export interface ProviderAccountsListResponse {
+  storage_dir: string;
+  storage_kind: string;
+  runner: string;
+  k8s_pvc_configured: boolean;
+  can_manage_shared: boolean;
+  accounts: ProviderAccountPublic[];
+}
+
+export interface StartProviderOAuthResponse {
+  flow_id: string;
+  provider: ProviderAuthKind;
+  scope: string;
+  kind: "device_code" | "pkce_code_paste" | string;
+  verification_uri?: string | null;
+  user_code?: string | null;
+  authorize_url?: string | null;
+  interval_secs?: number | null;
+  expires_in_secs?: number | null;
+  instructions: string;
+}
+
+export interface PollProviderOAuthResponse {
+  status: "pending" | "completed" | "expired" | "error" | string;
+  account?: ProviderAccountPublic | null;
+  error?: string | null;
+}
+
+export interface ImportProviderAccountRequest {
+  personal: boolean;
+  mode: "token" | "json";
+  token?: string;
+  credentials_json?: string;
+  account_label?: string;
+}

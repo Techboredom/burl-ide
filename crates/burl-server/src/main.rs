@@ -12,6 +12,7 @@ mod notify;
 mod oidc;
 mod pipelines;
 mod preview;
+mod provider_auth;
 mod pty;
 mod ratelimit;
 mod redact;
@@ -32,6 +33,7 @@ use crate::metrics::Metrics;
 use crate::notify::{NotificationConfig, Notifier};
 use crate::oidc::{OidcConfig, OidcService};
 use crate::preview::{build_preview_http_client, PreviewPolicy, PreviewTicketStore};
+use crate::provider_auth::ProviderAuthService;
 use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::redact::SecretRedactor;
@@ -295,10 +297,19 @@ struct ServeArgs {
     #[arg(long, env = "BURL_K8S_PVC_NAME")]
     k8s_pvc_name: Option<String>,
 
+    /// Optional dedicated PVC name for shared provider CLI auth tokens (defaults to --k8s-pvc-name)
+    #[arg(long, env = "BURL_K8S_AUTH_PVC_NAME")]
+    k8s_auth_pvc_name: Option<String>,
+
     /// Optional mount path inside the burl-server Pod where the shared RWX workspaces PVC is mounted
     /// (enables file browsing, editing, and git diffs for completed K8s jobs after Pods exit)
     #[arg(long, env = "BURL_K8S_PVC_MOUNT_PATH")]
     k8s_pvc_mount_path: Option<PathBuf>,
+
+    /// Optional explicit directory for shared provider account CLI credentials/tokens
+    /// (defaults to `<k8s-pvc-mount-path>/provider-auth` or `<data-dir>/provider-auth`)
+    #[arg(long, env = "BURL_AUTH_STORE_DIR")]
+    auth_store_dir: Option<PathBuf>,
 
     /// CPU request per agent Pod
     #[arg(long, env = "BURL_K8S_CPU_REQUEST", default_value = "250m")]
@@ -542,6 +553,7 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    burl_core::init_tls_provider();
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Run(a)) => cli::cmd_run(a).await,
@@ -698,6 +710,29 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .or_else(|| k8s_pvc_mount_path.as_ref().map(|p| p.join("artifacts")))
         .unwrap_or_else(|| args.data_dir.join("artifacts"));
 
+    let (auth_store_dir, auth_storage_kind) = if let Some(explicit) = args
+        .auth_store_dir
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        (explicit, "custom-shared-dir")
+    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
+        (pvc_mount.join("provider-auth"), "k8s-rwx-pvc")
+    } else {
+        (args.data_dir.join("provider-auth"), "data-dir")
+    };
+    let k8s_auth_pvc_configured = args
+        .k8s_auth_pvc_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || args
+            .k8s_pvc_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+
     struct InitializedRunner {
         runner: Arc<dyn JobRunner>,
         local_runner: Option<Arc<LocalWorktreeRunner>>,
@@ -769,6 +804,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 podman_userns_keep_id: !args.podman_no_userns_keep_id,
                 add_host_gateway: args.container_add_host_gateway,
                 artifacts_dir: Some(artifacts_base_dir.clone()),
+                auth_store_dir: Some(auth_store_dir.clone()),
             };
             let cr = Arc::new(ContainerRunner::new(cfg)?);
             let cli_version = cr.verify_cli().await?;
@@ -808,6 +844,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 service_account: args.k8s_service_account.clone(),
                 secret_name: args.k8s_secret_name.clone(),
                 pvc_name: args.k8s_pvc_name.clone(),
+                auth_pvc_name: args.k8s_auth_pvc_name.clone(),
                 cpu_request: args.k8s_cpu_request.clone(),
                 cpu_limit: args.k8s_cpu_limit.clone(),
                 memory_request: args.k8s_memory_request.clone(),
@@ -898,6 +935,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             .with_plugins_dir(args.data_dir.join("plugins").join("runtimes"))
             .with_allowed_roots(allowed_repo_roots.clone()),
     );
+    let provider_auth = ProviderAuthService::new(
+        store.clone(),
+        Arc::clone(&settings),
+        Arc::clone(&redactor),
+        auth_store_dir.clone(),
+        auth_storage_kind,
+        runner_name,
+        k8s_auth_pvc_configured,
+    )
+    .await?;
     let repos_dir = args.data_dir.join("repos");
 
     let webpush = WebPushService::new(store.clone(), Arc::clone(&settings), public_url.clone());
@@ -1001,6 +1048,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             repos_dir: repos_dir.clone(),
             allowed_repo_roots,
             settings: Arc::clone(&settings),
+            provider_auth: Arc::clone(&provider_auth),
             max_concurrent_jobs: args.max_concurrent_jobs,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
@@ -1098,6 +1146,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let state = AppState {
         manager: Arc::clone(&manager),
         settings: Arc::clone(&settings),
+        provider_auth: Arc::clone(&provider_auth),
         pty: Arc::clone(&pty),
         metrics,
         rate_limiter,
@@ -1198,6 +1247,10 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         }
     );
     info!("Default repository path: {}", default_repo.display());
+    info!(
+        "Provider CLI auth storage ({auth_storage_kind}): {}",
+        auth_store_dir.display()
+    );
     if let Some(ref pvc_path) = k8s_pvc_mount_path {
         info!(
             "Kubernetes shared RWX PVC mounted at: {}",
