@@ -98,9 +98,15 @@ jobs:
         run: |
           if [ -n "$REGISTRY_CA_CERT" ]; then
             printf '%s\n' "$REGISTRY_CA_CERT" > /tmp/registry-ca.crt
+            echo "NODE_EXTRA_CA_CERTS=/tmp/registry-ca.crt" >> "$GITHUB_ENV"
             if command -v update-ca-certificates >/dev/null 2>&1; then
-              sudo cp /tmp/registry-ca.crt /usr/local/share/ca-certificates/burl-registry.crt
-              sudo update-ca-certificates
+              if [ "$(id -u)" -eq 0 ]; then
+                cp /tmp/registry-ca.crt /usr/local/share/ca-certificates/burl-registry.crt
+                update-ca-certificates
+              elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                sudo cp /tmp/registry-ca.crt /usr/local/share/ca-certificates/burl-registry.crt
+                sudo update-ca-certificates
+              fi
             fi
             {
               echo "buildkitd_config<<EOF"
