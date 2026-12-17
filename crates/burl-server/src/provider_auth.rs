@@ -111,6 +111,8 @@ impl ProviderAuthKind {
             Self::Openai => &[".codex/auth.json"],
             Self::Google => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
             Self::Antigravity => &[
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                ".config/antigravity/credential-user-scope",
                 ".gemini/antigravity-cli/credentials.json",
                 ".gemini/antigravity-cli/auth.json",
                 ".config/antigravity/auth.json",
@@ -120,6 +122,7 @@ impl ProviderAuthKind {
             Self::GithubCopilot => &[
                 ".config/github-copilot/hosts.json",
                 ".config/github-copilot/apps.json",
+                ".config/gh/hosts.yml",
             ],
         }
     }
@@ -130,7 +133,7 @@ impl ProviderAuthKind {
             Self::Claude => ".claude/.credentials.json",
             Self::Openai => ".codex/auth.json",
             Self::Google => ".gemini/oauth_creds.json",
-            Self::Antigravity => ".gemini/antigravity-cli/credentials.json",
+            Self::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
             Self::Opencode => ".local/share/opencode/auth.json",
             Self::Pi => ".pi/agent/auth.json",
             Self::GithubCopilot => ".config/github-copilot/hosts.json",
@@ -145,7 +148,7 @@ impl ProviderAuthKind {
             (Self::Openai, Some("browser")) => ("codex", vec!["login"]),
             (Self::Openai, _) => ("codex", vec!["login", "--device-auth"]),
             (Self::Google, _) => ("gemini", vec![]),
-            (Self::Antigravity, _) => ("agy", vec!["auth", "login"]),
+            (Self::Antigravity, _) => ("agy", vec!["login", "--no-browser"]),
             (Self::Opencode, _) => ("opencode", vec!["auth", "login"]),
             (Self::Pi, _) => ("pi", vec![]),
             (Self::GithubCopilot, _) => ("gh", vec!["auth", "login"]),

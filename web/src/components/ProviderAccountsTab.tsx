@@ -78,6 +78,8 @@ function CliLoginTerminalModal({
   const [detectedCode, setDetectedCode] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const onSyncedRef = useRef(onSynced);
+  onSyncedRef.current = onSynced;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -155,7 +157,7 @@ function CliLoginTerminalModal({
               ? "CLI login finished — credentials saved to shared storage!"
               : "CLI login process exited. Click Sync or close to verify status."
           );
-          onSynced(frame.account);
+          onSyncedRef.current(frame.account);
         }
       } catch {
         // ignore malformed frames
@@ -198,7 +200,7 @@ function CliLoginTerminalModal({
       ws.close();
       term.dispose();
     };
-  }, [session, onSynced]);
+  }, [session]);
 
   const handleManualSyncAndClose = async () => {
     setSyncing(true);

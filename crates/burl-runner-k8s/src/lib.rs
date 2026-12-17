@@ -1131,15 +1131,18 @@ impl JobRunner for K8sPodRunner {
         let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
         let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(32);
 
+        let status_rx = attached.take_status();
+
         if let Some(mut stdout) = attached.stdout() {
             let pod_for_log = pod_name.clone();
+            let stdout_tx = output_tx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 loop {
                     match stdout.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {
-                            if output_tx.send(buf[..n].to_vec()).await.is_err() {
+                            if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
                                 break;
                             }
                         }
@@ -1195,8 +1198,24 @@ impl JobRunner for K8sPodRunner {
 
         let pods_for_join = pods.clone();
         let pod_for_join = pod_name.clone();
+        let status_tx = output_tx;
         tokio::spawn(async move {
+            let exec_status = match status_rx {
+                Some(fut) => fut.await,
+                None => None,
+            };
             let _ = attached.join().await;
+            if let Some(st) = exec_status {
+                if st.status.as_deref() == Some("Failure") {
+                    if let Some(msg) = st.message.as_deref().map(str::trim).filter(|m| !m.is_empty())
+                    {
+                        let _ = status_tx
+                            .send(format!("\r\n\x1b[31m[exec error] {msg}\x1b[0m\r\n").into_bytes())
+                            .await;
+                    }
+                }
+            }
+            drop(status_tx);
             let _ = pods_for_join
                 .delete(&pod_for_join, &DeleteParams::default())
                 .await;
