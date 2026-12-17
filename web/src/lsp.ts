@@ -1,4 +1,4 @@
-import { buildWsUrl } from "./api";
+import { buildWsUrl, workspaceBasePath, type WorkspaceScope } from "./api";
 
 export type LspLanguage = "rust" | "typescript" | "python" | "go";
 
@@ -75,7 +75,7 @@ export type DiagnosticsListener = (relPath: string, diagnostics: LspDiagnostic[]
 export type StatusListener = (status: "connecting" | "ready" | "error" | "closed") => void;
 
 export class LspClient {
-  readonly jobId: string;
+  readonly target: string | WorkspaceScope;
   readonly language: LspLanguage;
   private ws: WebSocket | null = null;
   private nextId = 1;
@@ -88,8 +88,8 @@ export class LspClient {
   private disposed = false;
   private status: "connecting" | "ready" | "error" | "closed" = "connecting";
 
-  constructor(jobId: string, language: LspLanguage) {
-    this.jobId = jobId;
+  constructor(target: string | WorkspaceScope, language: LspLanguage) {
+    this.target = target;
     this.language = language;
   }
 
@@ -122,7 +122,7 @@ export class LspClient {
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(
-        buildWsUrl(`/api/v1/jobs/${encodeURIComponent(this.jobId)}/lsp/${encodeURIComponent(this.language)}`)
+        buildWsUrl(`${workspaceBasePath(this.target)}/lsp/${encodeURIComponent(this.language)}`)
       );
       this.ws = ws;
 

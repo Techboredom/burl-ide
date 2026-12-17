@@ -311,6 +311,11 @@ struct ServeArgs {
     #[arg(long, env = "BURL_AUTH_STORE_DIR")]
     auth_store_dir: Option<PathBuf>,
 
+    /// Optional explicit directory for cloned/shared repositories browsable in the IDE Explorer
+    /// (defaults to `<k8s-pvc-mount-path>/repos` when a shared PVC is mounted, or `<data-dir>/repos`)
+    #[arg(long, env = "BURL_REPOS_DIR")]
+    repos_dir: Option<PathBuf>,
+
     /// CPU request per agent Pod
     #[arg(long, env = "BURL_K8S_CPU_REQUEST", default_value = "250m")]
     k8s_cpu_request: String,
@@ -945,7 +950,20 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         k8s_auth_pvc_configured,
     )
     .await?;
-    let repos_dir = args.data_dir.join("repos");
+    let repos_dir = if let Some(explicit) = args
+        .repos_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        explicit
+    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
+        pvc_mount.join("repos")
+    } else {
+        args.data_dir.join("repos")
+    };
+    if let Err(e) = std::fs::create_dir_all(&repos_dir) {
+        warn!(path = %repos_dir.display(), error = %e, "could not pre-create shared repos directory");
+    }
 
     let webpush = WebPushService::new(store.clone(), Arc::clone(&settings), public_url.clone());
 

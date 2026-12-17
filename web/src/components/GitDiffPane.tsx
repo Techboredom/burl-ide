@@ -23,7 +23,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, type WorkspaceScope } from "../api";
 import type {
   DiffReviewComment,
   ForgeKind,
@@ -33,7 +33,9 @@ import type {
 } from "../types";
 
 interface Props {
-  jobId: string;
+  jobId?: string;
+  repoId?: string;
+  readOnly?: boolean;
   jobTitle?: string;
   canSendReview?: boolean;
   reviewSendMode?: "steer" | "resume" | null;
@@ -211,12 +213,19 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
 
 export function GitDiffPane({
   jobId,
+  repoId,
+  readOnly = false,
   jobTitle,
   canSendReview = false,
   reviewSendMode = null,
   onSendReview,
   refreshNonce = 0,
 }: Props) {
+  const target = useMemo<WorkspaceScope>(
+    () => (repoId ? { kind: "repo", id: repoId } : { kind: "job", id: jobId ?? "" }),
+    [jobId, repoId]
+  );
+  const targetKey = `${target.kind}:${target.id}`;
   const [status, setStatus] = useState<GitStatusResponse | null>(null);
   const [branches, setBranches] = useState<string[]>([]);
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
@@ -263,18 +272,24 @@ export function GitDiffPane({
     setDraftTarget(null);
     setDraftNote("");
     setReviewSummary("");
-  }, [jobId]);
+    setSelectedFile(null);
+    selectedFileRef.current = null;
+    setNotice(null);
+    setError(null);
+    setPrUrl(null);
+  }, [targetKey]);
 
   const loadGit = useCallback(
     async (fileOverride?: string | null) => {
+      if (!target.id) return;
       setLoading(true);
       setError(null);
       try {
         const [st, br, logRes, fg] = await Promise.all([
-          api.gitStatus(jobId),
-          api.gitBranches(jobId).catch(() => null),
-          api.gitLog(jobId, 30).catch(() => null),
-          api.gitForgeInfo(jobId).catch(() => null),
+          api.gitStatus(target),
+          api.gitBranches(target).catch(() => null),
+          api.gitLog(target, 30).catch(() => null),
+          api.gitForgeInfo(target).catch(() => null),
         ]);
         setStatus(st);
         if (br?.is_git_repo) setBranches(br.branches);
@@ -286,8 +301,8 @@ export function GitDiffPane({
           }
         }
         if (st.is_git_repo) {
-          const target = fileOverride === undefined ? selectedFileRef.current : fileOverride;
-          const d = await api.gitDiff(jobId, target ?? undefined);
+          const fileTarget = fileOverride === undefined ? selectedFileRef.current : fileOverride;
+          const d = await api.gitDiff(target, fileTarget ?? undefined);
           setDiffText(d.diff);
         } else {
           setDiffText("");
@@ -298,7 +313,7 @@ export function GitDiffPane({
         setLoading(false);
       }
     },
-    [jobId]
+    [target]
   );
 
   useEffect(() => {
@@ -344,10 +359,10 @@ export function GitDiffPane({
 
   const handleCommit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!commitMsg.trim()) return;
+    if (readOnly || !commitMsg.trim()) return;
     await runGitAction(
       async () => {
-        const res = await api.gitCommit(jobId, commitMsg.trim(), stageAllOnCommit);
+        const res = await api.gitCommit(target, commitMsg.trim(), stageAllOnCommit);
         setCommitMsg("");
         setSelectedFile(null);
         selectedFileRef.current = null;
@@ -358,42 +373,46 @@ export function GitDiffPane({
   };
 
   const handleCheckout = async (branch: string, create = false) => {
+    if (readOnly) return;
     const clean = branch.trim();
     if (!clean) return;
     setBranchMenuOpen(false);
     setNewBranchName("");
     await runGitAction(
-      () => api.gitCheckout(jobId, clean, create),
+      () => api.gitCheckout(target, clean, create),
       `Switched to ${clean}`
     );
   };
 
-  const handleStageToggle = (filePath: string, isStaged: boolean) =>
-    runGitAction(
+  const handleStageToggle = (filePath: string, isStaged: boolean) => {
+    if (readOnly) return Promise.resolve();
+    return runGitAction(
       () =>
         isStaged
-          ? api.gitUnstage(jobId, filePath, false)
-          : api.gitStage(jobId, filePath, false),
+          ? api.gitUnstage(target, filePath, false)
+          : api.gitStage(target, filePath, false),
       isStaged ? `Unstaged ${filePath}` : `Staged ${filePath}`
     );
+  };
 
   const handleDiscard = async (filePath: string) => {
+    if (readOnly) return;
     setConfirmDiscardPath(null);
     await runGitAction(
-      () => api.gitDiscard(jobId, filePath),
+      () => api.gitDiscard(target, filePath),
       `Discarded changes in ${filePath}`
     );
   };
 
   const handleCreatePr = async (e: FormEvent) => {
     e.preventDefault();
-    if (!prTitle.trim()) return;
+    if (readOnly || !prTitle.trim()) return;
     setBusyAction(true);
     setError(null);
     setNotice(null);
     setPrUrl(null);
     try {
-      const res = await api.gitCreatePr(jobId, {
+      const res = await api.gitCreatePr(target, {
         title: prTitle.trim(),
         body: prBody.trim(),
         base: prBase.trim() || undefined,
@@ -578,10 +597,11 @@ export function GitDiffPane({
             </button>
           </div>
 
+          {!readOnly && (
           <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
-              onClick={() => void runGitAction(() => api.gitFetch(jobId), "Fetched remote updates")}
+              onClick={() => void runGitAction(() => api.gitFetch(target), "Fetched remote updates")}
               disabled={busyAction}
               className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
               title="git fetch --all --prune"
@@ -590,7 +610,7 @@ export function GitDiffPane({
             </button>
             <button
               type="button"
-              onClick={() => void runGitAction(() => api.gitPull(jobId), "Pulled updates")}
+              onClick={() => void runGitAction(() => api.gitPull(target), "Pulled updates")}
               disabled={busyAction}
               className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
               title="git pull --ff-only"
@@ -601,7 +621,7 @@ export function GitDiffPane({
             <button
               type="button"
               onClick={() =>
-                void runGitAction(() => api.gitPush(jobId), "Pushed branch to origin", false)
+                void runGitAction(() => api.gitPush(target), "Pushed branch to origin", false)
               }
               disabled={busyAction}
               className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
@@ -625,6 +645,7 @@ export function GitDiffPane({
               PR
             </button>
           </div>
+          )}
         </div>
 
         {/* Branch Switcher Drawer */}
@@ -819,13 +840,13 @@ export function GitDiffPane({
             </button>
           </div>
 
-          {sidebarView === "changes" && status && !status.clean && (
+          {!readOnly && sidebarView === "changes" && status && !status.clean && (
             <div className="flex items-center gap-1 text-[10px]">
               <button
                 type="button"
                 disabled={busyAction}
                 onClick={() =>
-                  void runGitAction(() => api.gitStage(jobId, undefined, true), "Staged all")
+                  void runGitAction(() => api.gitStage(target, undefined, true), "Staged all")
                 }
                 className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-emerald-300"
                 title="Stage all files"
@@ -837,7 +858,7 @@ export function GitDiffPane({
                   type="button"
                   disabled={busyAction}
                   onClick={() =>
-                    void runGitAction(() => api.gitUnstage(jobId, undefined, true), "Unstaged all")
+                    void runGitAction(() => api.gitUnstage(target, undefined, true), "Unstaged all")
                   }
                   className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-amber-300"
                   title="Unstage all files"

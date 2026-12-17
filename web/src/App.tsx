@@ -56,6 +56,7 @@ import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
 import { PipelinesPane } from "./components/PipelinesPane";
 import { PreviewPane } from "./components/PreviewPane";
+import { RepoExplorerView } from "./components/RepoExplorerView";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
 import { roleBadgeClass } from "./components/TeamAndAuditTab";
 import { StatusBadge } from "./components/StatusBadge";
@@ -211,10 +212,11 @@ export function App() {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
   const [workspaceMode, setWorkspaceMode] = useState<
-    "jobs" | "pipelines" | "arena" | "analytics"
+    "jobs" | "explorer" | "pipelines" | "arena" | "analytics"
   >(() => {
     const params = new URLSearchParams(window.location.search);
     const v = params.get("view");
+    if (v === "explorer" || v === "repos" || v === "files") return "explorer";
     if (v === "pipelines") return "pipelines";
     if (v === "arena") return "arena";
     if (v === "analytics") return "analytics";
@@ -229,6 +231,10 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [newJobOpen, setNewJobOpen] = useState(false);
   const [initialTemplate, setInitialTemplate] = useState<JobTemplate | null>(null);
+  const [initialJobRepo, setInitialJobRepo] = useState<{
+    repoPath: string;
+    baseBranch: string | null;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
   const [templates, setTemplates] = useState<JobTemplate[]>(loadJobTemplates);
@@ -1295,6 +1301,18 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setWorkspaceMode("explorer")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "explorer"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <FolderGit2 className="h-3.5 w-3.5" />
+                <span>Explorer</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setWorkspaceMode("pipelines")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "pipelines"
@@ -1491,7 +1509,17 @@ export function App() {
       </header>
 
       {/* Main Split Workspace */}
-      {workspaceMode === "pipelines" ? (
+      {workspaceMode === "explorer" ? (
+        <RepoExplorerView
+          me={me}
+          onLaunchJob={(repoPath, baseBranch) => {
+            setInitialTemplate(null);
+            setInitialJobRepo({ repoPath, baseBranch: baseBranch ?? null });
+            setNewJobOpen(true);
+          }}
+          onOpenGitAuthSettings={() => openSettingsTab("git-auth")}
+        />
+      ) : workspaceMode === "pipelines" ? (
         <PipelinesPane
           me={me}
           serverInfo={serverInfo}
@@ -1689,17 +1717,28 @@ export function App() {
                 built-in Native Rust agent. Inspect code, review diffs, attach a persistent PTY
                 shell, and steer or approve actions live.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setInitialTemplate(null);
-                  setNewJobOpen(true);
-                }}
-                className="mt-5 inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
-              >
-                <Plus className="h-4 w-4" />
-                Launch First Job
-              </button>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitialTemplate(null);
+                    setInitialJobRepo(null);
+                    setNewJobOpen(true);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400"
+                >
+                  <Plus className="h-4 w-4" />
+                  Launch First Job
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMode("explorer")}
+                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-semibold text-zinc-200 hover:border-amber-500/50 hover:bg-zinc-800"
+                >
+                  <FolderGit2 className="h-4 w-4 text-amber-400" />
+                  Browse Repositories
+                </button>
+              </div>
             </div>
           ) : (
             <>
@@ -2114,9 +2153,18 @@ export function App() {
           defaultMaxCostUsd={serverInfo.default_max_cost_usd}
           templates={templates}
           initialTemplate={initialTemplate}
+          initialRepoPath={initialJobRepo?.repoPath}
+          initialBaseBranch={initialJobRepo?.baseBranch}
           onSaveTemplate={handleSaveTemplate}
-          onClose={() => setNewJobOpen(false)}
-          onSubmit={handleCreateJob}
+          onClose={() => {
+            setNewJobOpen(false);
+            setInitialJobRepo(null);
+          }}
+          onSubmit={async (req) => {
+            await handleCreateJob(req);
+            setInitialJobRepo(null);
+            setWorkspaceMode("jobs");
+          }}
         />
       )}
     </div>

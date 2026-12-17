@@ -29,7 +29,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, type WorkspaceScope } from "../api";
 import {
   LspClient,
   lspLanguageForPath,
@@ -40,7 +40,9 @@ import {
 import type { FileEntry, WorkspaceSearchMatch } from "../types";
 
 interface Props {
-  jobId: string;
+  jobId?: string;
+  repoId?: string;
+  readOnly?: boolean;
   openFileRequest?: { path: string; nonce: number } | null;
   searchFocusNonce?: number;
 }
@@ -71,7 +73,18 @@ function parentDirOf(path: string): string {
   return idx === -1 ? "." : path.slice(0, idx) || ".";
 }
 
-export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: Props) {
+export function CodeExplorerPane({
+  jobId,
+  repoId,
+  readOnly = false,
+  openFileRequest,
+  searchFocusNonce,
+}: Props) {
+  const target = useMemo<WorkspaceScope>(
+    () => (repoId ? { kind: "repo", id: repoId } : { kind: "job", id: jobId ?? "" }),
+    [jobId, repoId]
+  );
+  const targetKey = `${target.kind}:${target.id}`;
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("files");
   const [dirMap, setDirMap] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["."]));
@@ -117,10 +130,11 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
 
   const loadDir = useCallback(
     async (dirPath: string) => {
+      if (!target.id) return;
       setLoadingTree(true);
       setError(null);
       try {
-        const entries = await api.listFiles(jobId, dirPath);
+        const entries = await api.listFiles(target, dirPath);
         setDirMap((prev) => ({ ...prev, [dirPath]: entries }));
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to list workspace files");
@@ -128,7 +142,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
         setLoadingTree(false);
       }
     },
-    [jobId]
+    [target]
   );
 
   const refreshExpandedDirs = useCallback(async () => {
@@ -138,8 +152,18 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   }, [expanded, loadDir]);
 
   useEffect(() => {
+    setDirMap({});
+    setExpanded(new Set(["."]));
+    setSelectedPath(null);
+    setContent("");
+    setSavedContent("");
+    setIsBinary(false);
+    setSearchMatches([]);
+    setCreateKind(null);
+    setRenamingPath(null);
+    setConfirmDeletePath(null);
     void loadDir(".");
-  }, [loadDir]);
+  }, [targetKey, loadDir]);
 
   // Triggered by Cmd/Ctrl+Shift+F from App
   useEffect(() => {
@@ -166,7 +190,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     setSearching(true);
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.searchFiles(jobId, trimmed, 200);
+        const res = await api.searchFiles(target, trimmed, 200);
         if (!cancelled) {
           setSearchMatches(res.matches);
           setSearchTruncated(res.truncated);
@@ -186,7 +210,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [jobId, sidebarMode, searchQuery]);
+  }, [target, sidebarMode, searchQuery]);
 
   const jumpToPosition = useCallback((lineZeroBased: number, characterZeroBased: number) => {
     const view = cmRef.current?.view;
@@ -219,7 +243,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
       setError(null);
       setStatusMsg(null);
       try {
-        const res = await api.readFile(jobId, filePath);
+        const res = await api.readFile(target, filePath);
         setIsBinary(res.is_binary);
         setContent(res.content);
         setSavedContent(res.content);
@@ -229,7 +253,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
         setLoadingFile(false);
       }
     },
-    [jobId, selectedPath, loadingFile, jumpToPosition]
+    [target, selectedPath, loadingFile, jumpToPosition]
   );
 
   // Apply deferred go-to-definition / search jump once the target file finishes rendering
@@ -253,8 +277,14 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     setActiveDiags([]);
     setLspConnState("idle");
 
+    if (!target.id || readOnly) {
+      setLspSupported(false);
+      setLspServers([]);
+      return;
+    }
+
     api
-      .getLspStatus(jobId)
+      .getLspStatus(target)
       .then((res) => {
         if (cancelled) return;
         setLspSupported(res.supported);
@@ -275,7 +305,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
       for (const c of clients.values()) c.dispose();
       clients.clear();
     };
-  }, [jobId]);
+  }, [target, readOnly]);
 
   const applyDiagnosticsToEditor = useCallback((diags: LspDiagnostic[]) => {
     const view = cmRef.current?.view;
@@ -331,7 +361,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
 
     let client = lspClientsRef.current.get(langInfo.language);
     if (!client) {
-      client = new LspClient(jobId, langInfo.language);
+      client = new LspClient(target, langInfo.language);
       lspClientsRef.current.set(langInfo.language, client);
     }
 
@@ -365,7 +395,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
       unsubDiag();
     };
   }, [
-    jobId,
+    target,
     selectedPath,
     loadingFile,
     isBinary,
@@ -397,11 +427,11 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   };
 
   const handleSave = useCallback(async () => {
-    if (!selectedPath || isBinary || !isDirty) return;
+    if (readOnly || !selectedPath || isBinary || !isDirty) return;
     setSaving(true);
     setError(null);
     try {
-      await api.writeFile(jobId, selectedPath, content);
+      await api.writeFile(target, selectedPath, content);
       setSavedContent(content);
       const langInfo = lspLanguageForPath(selectedPath);
       if (langInfo) {
@@ -414,30 +444,31 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     } finally {
       setSaving(false);
     }
-  }, [jobId, selectedPath, isBinary, isDirty, content]);
+  }, [readOnly, target, selectedPath, isBinary, isDirty, content]);
 
   const handleCreateSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const target = createPath.trim().replace(/^\/+/, "");
-    if (!target || !createKind) return;
+    if (readOnly) return;
+    const targetPath = createPath.trim().replace(/^\/+/, "");
+    if (!targetPath || !createKind) return;
     setFsBusy(true);
     setError(null);
     try {
       if (createKind === "dir") {
-        await api.createDirectory(jobId, target);
+        await api.createDirectory(target, targetPath);
       } else {
-        await api.writeFile(jobId, target, "");
+        await api.writeFile(target, targetPath, "");
       }
       setCreateKind(null);
       setCreatePath("");
-      const parent = parentDirOf(target);
+      const parent = parentDirOf(targetPath);
       setExpanded((prev) => new Set(prev).add(".").add(parent));
       await loadDir(".");
       if (parent !== ".") {
         await loadDir(parent);
       }
       if (createKind === "file") {
-        await openFile(target);
+        await openFile(targetPath);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create path");
@@ -448,7 +479,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
 
   const handleRenameSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!renamingPath) return;
+    if (readOnly || !renamingPath) return;
     const to = renameValue.trim().replace(/^\/+/, "");
     if (!to || to === renamingPath) {
       setRenamingPath(null);
@@ -457,7 +488,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
     setFsBusy(true);
     setError(null);
     try {
-      await api.renamePath(jobId, renamingPath, to);
+      await api.renamePath(target, renamingPath, to);
       if (selectedPath === renamingPath) {
         setSelectedPath(to);
       }
@@ -471,10 +502,11 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
   };
 
   const handleDelete = async (targetPath: string) => {
+    if (readOnly) return;
     setFsBusy(true);
     setError(null);
     try {
-      await api.deletePath(jobId, targetPath);
+      await api.deletePath(target, targetPath);
       if (selectedPath === targetPath || selectedPath?.startsWith(`${targetPath}/`)) {
         setSelectedPath(null);
         setContent("");
@@ -632,7 +664,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
         );
       }
 
-      const actions = (
+      const actions = readOnly ? null : (
         <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
           {isConfirmDel ? (
             <>
@@ -777,36 +809,40 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
 
           {sidebarMode === "files" && (
             <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateKind((k) => (k === "file" ? null : "file"));
-                  setCreatePath("");
-                }}
-                className={`rounded p-1 transition ${
-                  createKind === "file"
-                    ? "bg-amber-500/20 text-amber-300"
-                    : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                }`}
-                title="New file"
-              >
-                <FilePlus className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCreateKind((k) => (k === "dir" ? null : "dir"));
-                  setCreatePath("");
-                }}
-                className={`rounded p-1 transition ${
-                  createKind === "dir"
-                    ? "bg-amber-500/20 text-amber-300"
-                    : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                }`}
-                title="New folder"
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-              </button>
+              {!readOnly && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateKind((k) => (k === "file" ? null : "file"));
+                      setCreatePath("");
+                    }}
+                    className={`rounded p-1 transition ${
+                      createKind === "file"
+                        ? "bg-amber-500/20 text-amber-300"
+                        : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    }`}
+                    title="New file"
+                  >
+                    <FilePlus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreateKind((k) => (k === "dir" ? null : "dir"));
+                      setCreatePath("");
+                    }}
+                    className={`rounded p-1 transition ${
+                      createKind === "dir"
+                        ? "bg-amber-500/20 text-amber-300"
+                        : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    }`}
+                    title="New folder"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1001,7 +1037,7 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
                 </>
               );
             })()}
-            {selectedPath && !isBinary && (
+            {selectedPath && !isBinary && !readOnly && (
               <button
                 type="button"
                 disabled={!isDirty || saving}
@@ -1011,6 +1047,11 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
                 <Save className="h-3.5 w-3.5" />
                 {saving ? "Saving…" : "Save"}
               </button>
+            )}
+            {selectedPath && !isBinary && readOnly && (
+              <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">
+                Read-only
+              </span>
             )}
           </div>
         </div>
@@ -1041,6 +1082,8 @@ export function CodeExplorerPane({ jobId, openFileRequest, searchFocusNonce }: P
             <CodeMirror
               ref={cmRef}
               value={content}
+              readOnly={readOnly}
+              editable={!readOnly}
               height="100%"
               theme={oneDark}
               extensions={extensions}

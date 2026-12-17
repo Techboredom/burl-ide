@@ -365,6 +365,7 @@ export interface GitLogResponse {
 // --- Phase 7B: Managed Repositories & Settings ---
 
 export interface RepoSummary {
+  id: string;
   name: string;
   path: string;
   remote_url: string | null;

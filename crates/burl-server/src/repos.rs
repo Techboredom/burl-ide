@@ -11,6 +11,7 @@ use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoSummary {
+    pub id: String,
     pub name: String,
     pub path: String,
     pub remote_url: Option<String>,
@@ -156,6 +157,42 @@ async fn validate_remote_git_url_ssrf(url: &str) -> Result<()> {
     Ok(())
 }
 
+fn safe_repo_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        "repo".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn validate_repo_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.len() > 160
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid repository identifier '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
     if !path.join(".git").exists() {
         return None;
@@ -166,6 +203,7 @@ async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
         .and_then(|n| n.to_str())
         .unwrap_or("repo")
         .to_string();
+    let id = safe_repo_id(&name);
 
     let branch = sanitized_git()
         .arg("-C")
@@ -194,6 +232,7 @@ async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
         .filter(|s| !s.is_empty());
 
     Some(RepoSummary {
+        id,
         name,
         path: canonical.display().to_string(),
         remote_url,
@@ -291,7 +330,60 @@ pub async fn discover_repos(
             .cmp(&b.source)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+
+    // Guarantee unique IDs even if two local roots contain identically named repositories.
+    let mut used_ids: HashSet<String> = HashSet::new();
+    for repo in &mut results {
+        if !used_ids.insert(repo.id.clone()) {
+            let suffix = &sha256_hex(repo.path.as_bytes())[..8];
+            repo.id = format!("{}-{suffix}", repo.id);
+            used_ids.insert(repo.id.clone());
+        }
+    }
+
     results
+}
+
+/// Strictly resolves a repository by its discovered `id` (never accepts raw arbitrary paths).
+pub async fn resolve_repo_by_id(
+    repos_dir: &Path,
+    allowed_roots: &[PathBuf],
+    default_repo: &Path,
+    repo_id: &str,
+) -> Result<RepoSummary> {
+    let clean_id = validate_repo_id(repo_id)?;
+    let repos = discover_repos(repos_dir, allowed_roots, default_repo).await;
+    repos
+        .into_iter()
+        .find(|r| r.id == clean_id)
+        .ok_or_else(|| BurlError::InvalidRequest(format!("repository '{clean_id}' not found")))
+}
+
+/// Deletes a managed cached repository strictly inside `repos_dir` (refuses local host repos).
+pub async fn delete_cached_repo(repos_dir: &Path, repo_id: &str) -> Result<bool> {
+    let clean_id = validate_repo_id(repo_id)?;
+    let Ok(canon_root) = std::fs::canonicalize(repos_dir) else {
+        return Ok(false);
+    };
+    let candidate = canon_root.join(&clean_id);
+    if !candidate.exists() {
+        return Ok(false);
+    }
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
+        BurlError::InvalidRequest(format!("failed to resolve repository '{clean_id}': {e}"))
+    })?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(BurlError::Forbidden(
+            "cannot delete repository outside managed shared repos directory".to_string(),
+        ));
+    }
+    if !canon_target.join(".git").exists() {
+        return Err(BurlError::InvalidState(format!(
+            "directory '{clean_id}' is not a managed git repository"
+        )));
+    }
+    tokio::fs::remove_dir_all(&canon_target).await?;
+    Ok(true)
 }
 
 /// Clones a remote Git URL into `<repos_dir>/<slug>`, or fetches updates if already cloned.
@@ -430,5 +522,30 @@ mod tests {
             "my-custom-name"
         );
         assert!(derive_repo_slug("https://github.com/a/b", Some("..")).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolves_and_deletes_only_managed_cached_repos() {
+        let tmp = std::env::temp_dir().join(format!("burl-repos-test-{}", uuid::Uuid::new_v4()));
+        let repos_dir = tmp.join("repos");
+        let repo_a = repos_dir.join("acme-demo");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+
+        let found = resolve_repo_by_id(&repos_dir, &[], &tmp.join("nonexistent"), "acme-demo")
+            .await
+            .unwrap();
+        assert_eq!(found.id, "acme-demo");
+        assert_eq!(found.source, "cached");
+
+        // Reject path traversal
+        assert!(resolve_repo_by_id(&repos_dir, &[], &tmp, "../repos").await.is_err());
+        assert!(delete_cached_repo(&repos_dir, "../repos").await.is_err());
+
+        // Delete cached repo cleanly
+        assert!(delete_cached_repo(&repos_dir, "acme-demo").await.unwrap());
+        assert!(!repo_a.exists());
+        assert!(!delete_cached_repo(&repos_dir, "acme-demo").await.unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

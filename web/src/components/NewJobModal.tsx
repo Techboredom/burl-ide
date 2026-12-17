@@ -34,6 +34,8 @@ interface Props {
   defaultMaxCostUsd?: number | null;
   templates: JobTemplate[];
   initialTemplate?: JobTemplate | null;
+  initialRepoPath?: string | null;
+  initialBaseBranch?: string | null;
   onSaveTemplate: (tpl: Omit<JobTemplate, "id">) => void;
   onClose: () => void;
   onSubmit: (req: CreateJobRequest) => Promise<void>;
@@ -47,6 +49,8 @@ export function NewJobModal({
   defaultMaxCostUsd,
   templates,
   initialTemplate,
+  initialRepoPath,
+  initialBaseBranch,
   onSaveTemplate,
   onClose,
   onSubmit,
@@ -98,6 +102,16 @@ export function NewJobModal({
       applyTemplate(initialTemplate);
     }
   }, [open, initialTemplate]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialRepoPath) {
+      setRepoPath(initialRepoPath);
+    }
+    if (initialBaseBranch !== undefined) {
+      setBaseBranch(initialBaseBranch ?? "");
+    }
+  }, [open, initialRepoPath, initialBaseBranch]);
 
   useEffect(() => {
     if (!open) return;

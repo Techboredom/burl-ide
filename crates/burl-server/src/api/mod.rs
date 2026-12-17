@@ -264,6 +264,76 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{id}/git/forge", get(workspace::git_forge_info))
         .route("/repos", get(workspace::list_repos))
         .route("/repos/clone", post(workspace::clone_repo))
+        .route("/repos/{repo_id}", delete(workspace::delete_repo))
+        .route("/repos/{repo_id}/files", get(workspace::repo_list_files))
+        .route(
+            "/repos/{repo_id}/files/index",
+            get(workspace::repo_list_file_index),
+        )
+        .route(
+            "/repos/{repo_id}/files/search",
+            get(workspace::repo_search_files),
+        )
+        .route("/repos/{repo_id}/files/mkdir", post(workspace::repo_mkdir))
+        .route(
+            "/repos/{repo_id}/files/rename",
+            post(workspace::repo_rename_path),
+        )
+        .route(
+            "/repos/{repo_id}/file",
+            get(workspace::repo_read_file)
+                .put(workspace::repo_write_file)
+                .delete(workspace::repo_delete_file),
+        )
+        .route(
+            "/repos/{repo_id}/git/status",
+            get(workspace::repo_git_status),
+        )
+        .route("/repos/{repo_id}/git/diff", get(workspace::repo_git_diff))
+        .route(
+            "/repos/{repo_id}/git/stage",
+            post(workspace::repo_git_stage),
+        )
+        .route(
+            "/repos/{repo_id}/git/unstage",
+            post(workspace::repo_git_unstage),
+        )
+        .route(
+            "/repos/{repo_id}/git/discard",
+            post(workspace::repo_git_discard),
+        )
+        .route(
+            "/repos/{repo_id}/git/branches",
+            get(workspace::repo_git_branches),
+        )
+        .route(
+            "/repos/{repo_id}/git/checkout",
+            post(workspace::repo_git_checkout),
+        )
+        .route(
+            "/repos/{repo_id}/git/fetch",
+            post(workspace::repo_git_fetch),
+        )
+        .route("/repos/{repo_id}/git/pull", post(workspace::repo_git_pull))
+        .route("/repos/{repo_id}/git/log", get(workspace::repo_git_log))
+        .route(
+            "/repos/{repo_id}/git/commit",
+            post(workspace::repo_git_commit),
+        )
+        .route("/repos/{repo_id}/git/push", post(workspace::repo_git_push))
+        .route("/repos/{repo_id}/git/pr", post(workspace::repo_git_create_pr))
+        .route(
+            "/repos/{repo_id}/git/forge",
+            get(workspace::repo_git_forge_info),
+        )
+        .route(
+            "/repos/{repo_id}/lsp/status",
+            get(workspace::repo_lsp_status),
+        )
+        .route(
+            "/repos/{repo_id}/lsp/{language}",
+            get(workspace::repo_lsp_ws),
+        )
         .route("/models", get(settings::discover_models))
         .route(
             "/settings/git-credentials",

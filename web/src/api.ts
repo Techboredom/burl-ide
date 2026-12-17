@@ -194,6 +194,19 @@ export function buildPreviewUrl(jobId: string, port: number, rawPath = "/"): str
   }
 }
 
+export type WorkspaceScope =
+  | { kind: "job"; id: string }
+  | { kind: "repo"; id: string };
+
+export function workspaceBasePath(target: string | WorkspaceScope): string {
+  if (typeof target === "string") {
+    return `/api/v1/jobs/${enc(target)}`;
+  }
+  return target.kind === "repo"
+    ? `/api/v1/repos/${enc(target.id)}`
+    : `/api/v1/jobs/${enc(target.id)}`;
+}
+
 export function buildWsUrl(path: string, params?: Record<string, string | number>): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const url = new URL(`${proto}//${window.location.host}${path}`);
@@ -304,99 +317,130 @@ export const api = {
     }),
 
   // --- Workspace Files & Search ---
-  listFiles: async (id: string, path = "."): Promise<FileEntry[]> => {
+  listFiles: async (target: string | WorkspaceScope, path = "."): Promise<FileEntry[]> => {
     const q = new URLSearchParams({ path });
-    const res = await apiFetch<{ entries: FileEntry[] }>(`/api/v1/jobs/${enc(id)}/files?${q}`);
+    const res = await apiFetch<{ entries: FileEntry[] }>(`${workspaceBasePath(target)}/files?${q}`);
     return res.entries;
   },
-  fileIndex: async (id: string): Promise<string[]> => {
-    const res = await apiFetch<{ files: string[] }>(`/api/v1/jobs/${enc(id)}/files/index`);
+  fileIndex: async (target: string | WorkspaceScope): Promise<string[]> => {
+    const res = await apiFetch<{ files: string[] }>(`${workspaceBasePath(target)}/files/index`);
     return res.files;
   },
-  searchFiles: (id: string, query: string, limit = 200): Promise<WorkspaceSearchResponse> => {
+  searchFiles: (
+    target: string | WorkspaceScope,
+    query: string,
+    limit = 200
+  ): Promise<WorkspaceSearchResponse> => {
     const q = new URLSearchParams({ q: query, limit: String(limit) });
-    return apiFetch<WorkspaceSearchResponse>(`/api/v1/jobs/${enc(id)}/files/search?${q}`);
+    return apiFetch<WorkspaceSearchResponse>(`${workspaceBasePath(target)}/files/search?${q}`);
   },
-  readFile: (id: string, path: string): Promise<FileContentResponse> => {
+  readFile: (target: string | WorkspaceScope, path: string): Promise<FileContentResponse> => {
     const q = new URLSearchParams({ path });
-    return apiFetch<FileContentResponse>(`/api/v1/jobs/${enc(id)}/file?${q}`);
+    return apiFetch<FileContentResponse>(`${workspaceBasePath(target)}/file?${q}`);
   },
-  writeFile: (id: string, path: string, content: string): Promise<{ ok: boolean }> =>
-    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/file`, {
+  writeFile: (
+    target: string | WorkspaceScope,
+    path: string,
+    content: string
+  ): Promise<{ ok: boolean }> =>
+    apiFetch<{ ok: boolean }>(`${workspaceBasePath(target)}/file`, {
       method: "PUT",
       body: JSON.stringify({ path, content }),
     }),
-  createDirectory: (id: string, path: string): Promise<{ ok: boolean; path: string }> =>
-    apiFetch<{ ok: boolean; path: string }>(`/api/v1/jobs/${enc(id)}/files/mkdir`, {
+  createDirectory: (
+    target: string | WorkspaceScope,
+    path: string
+  ): Promise<{ ok: boolean; path: string }> =>
+    apiFetch<{ ok: boolean; path: string }>(`${workspaceBasePath(target)}/files/mkdir`, {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  renamePath: (id: string, from: string, to: string): Promise<{ ok: boolean }> =>
-    apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/files/rename`, {
+  renamePath: (
+    target: string | WorkspaceScope,
+    from: string,
+    to: string
+  ): Promise<{ ok: boolean }> =>
+    apiFetch<{ ok: boolean }>(`${workspaceBasePath(target)}/files/rename`, {
       method: "POST",
       body: JSON.stringify({ from, to }),
     }),
-  deletePath: (id: string, path: string): Promise<{ ok: boolean }> => {
+  deletePath: (target: string | WorkspaceScope, path: string): Promise<{ ok: boolean }> => {
     const q = new URLSearchParams({ path });
-    return apiFetch<{ ok: boolean }>(`/api/v1/jobs/${enc(id)}/file?${q}`, {
+    return apiFetch<{ ok: boolean }>(`${workspaceBasePath(target)}/file?${q}`, {
       method: "DELETE",
     });
   },
 
   // --- Git Operations ---
-  gitStatus: (id: string): Promise<GitStatusResponse> =>
-    apiFetch<GitStatusResponse>(`/api/v1/jobs/${enc(id)}/git/status`),
-  gitDiff: (id: string, path?: string): Promise<GitDiffResponse> => {
+  gitStatus: (target: string | WorkspaceScope): Promise<GitStatusResponse> =>
+    apiFetch<GitStatusResponse>(`${workspaceBasePath(target)}/git/status`),
+  gitDiff: (target: string | WorkspaceScope, path?: string): Promise<GitDiffResponse> => {
     const q = path ? `?${new URLSearchParams({ path })}` : "";
-    return apiFetch<GitDiffResponse>(`/api/v1/jobs/${enc(id)}/git/diff${q}`);
+    return apiFetch<GitDiffResponse>(`${workspaceBasePath(target)}/git/diff${q}`);
   },
-  gitStage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/stage`, {
+  gitStage: (
+    target: string | WorkspaceScope,
+    path?: string,
+    all = false
+  ): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/stage`, {
       method: "POST",
       body: JSON.stringify({ path: path ?? null, all }),
     }),
-  gitUnstage: (id: string, path?: string, all = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/unstage`, {
+  gitUnstage: (
+    target: string | WorkspaceScope,
+    path?: string,
+    all = false
+  ): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/unstage`, {
       method: "POST",
       body: JSON.stringify({ path: path ?? null, all }),
     }),
-  gitDiscard: (id: string, path: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/discard`, {
+  gitDiscard: (target: string | WorkspaceScope, path: string): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/discard`, {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  gitBranches: (id: string): Promise<GitBranchesResponse> =>
-    apiFetch<GitBranchesResponse>(`/api/v1/jobs/${enc(id)}/git/branches`),
-  gitCheckout: (id: string, branch: string, create = false): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/checkout`, {
+  gitBranches: (target: string | WorkspaceScope): Promise<GitBranchesResponse> =>
+    apiFetch<GitBranchesResponse>(`${workspaceBasePath(target)}/git/branches`),
+  gitCheckout: (
+    target: string | WorkspaceScope,
+    branch: string,
+    create = false
+  ): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/checkout`, {
       method: "POST",
       body: JSON.stringify({ branch, create }),
     }),
-  gitFetch: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/fetch`, {
+  gitFetch: (target: string | WorkspaceScope): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/fetch`, {
       method: "POST",
     }),
-  gitPull: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/pull`, {
+  gitPull: (target: string | WorkspaceScope): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/pull`, {
       method: "POST",
     }),
-  gitLog: (id: string, limit = 30): Promise<GitLogResponse> => {
+  gitLog: (target: string | WorkspaceScope, limit = 30): Promise<GitLogResponse> => {
     const q = new URLSearchParams({ limit: String(limit) });
-    return apiFetch<GitLogResponse>(`/api/v1/jobs/${enc(id)}/git/log?${q}`);
+    return apiFetch<GitLogResponse>(`${workspaceBasePath(target)}/git/log?${q}`);
   },
-  gitCommit: (id: string, message: string, stageAll = true): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/commit`, {
+  gitCommit: (
+    target: string | WorkspaceScope,
+    message: string,
+    stageAll = true
+  ): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/commit`, {
       method: "POST",
       body: JSON.stringify({ message, stage_all: stageAll }),
     }),
-  gitPush: (id: string): Promise<GitActionResponse> =>
-    apiFetch<GitActionResponse>(`/api/v1/jobs/${enc(id)}/git/push`, {
+  gitPush: (target: string | WorkspaceScope): Promise<GitActionResponse> =>
+    apiFetch<GitActionResponse>(`${workspaceBasePath(target)}/git/push`, {
       method: "POST",
     }),
-  gitForgeInfo: (id: string): Promise<ForgeRemoteInfo> =>
-    apiFetch<ForgeRemoteInfo>(`/api/v1/jobs/${enc(id)}/git/forge`),
+  gitForgeInfo: (target: string | WorkspaceScope): Promise<ForgeRemoteInfo> =>
+    apiFetch<ForgeRemoteInfo>(`${workspaceBasePath(target)}/git/forge`),
   gitCreatePr: (
-    id: string,
+    target: string | WorkspaceScope,
     payload: {
       title: string;
       body?: string;
@@ -405,7 +449,7 @@ export const api = {
       forge_kind?: ForgeKind;
     }
   ): Promise<GitCreatePrResponse> =>
-    apiFetch<GitCreatePrResponse>(`/api/v1/jobs/${enc(id)}/git/pr`, {
+    apiFetch<GitCreatePrResponse>(`${workspaceBasePath(target)}/git/pr`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -426,6 +470,10 @@ export const api = {
     });
     return res.repo;
   },
+  deleteRepo: (repoId: string): Promise<void> =>
+    apiFetch<void>(`/api/v1/repos/${enc(repoId)}`, {
+      method: "DELETE",
+    }),
 
   // --- Settings: Git Credentials ---
   listGitCredentials: async (): Promise<GitCredentialPublic[]> => {
@@ -782,7 +830,7 @@ export const api = {
 
   // --- Phase 17B: Per-Workspace LSP Status ---
   getLspStatus: (
-    jobId: string
+    target: string | WorkspaceScope
   ): Promise<{
     supported: boolean;
     servers: Array<{
@@ -791,7 +839,7 @@ export const api = {
       server_name: string;
       binary?: string;
     }>;
-  }> => apiFetch(`/api/v1/jobs/${enc(jobId)}/lsp/status`),
+  }> => apiFetch(`${workspaceBasePath(target)}/lsp/status`),
 
   // --- Phase 10C: MCP Servers & Knowledge Sources ---
   listMcpServers: async (): Promise<McpServerPublic[]> => {
