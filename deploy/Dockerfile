@@ -13,6 +13,8 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
 ARG TARGETARCH
 ARG BUILDARCH
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src
 RUN if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
         case "$TARGETARCH" in \
