@@ -319,7 +319,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burl-agent"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "burl-core",
  "chrono",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "burl-core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-container"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-k8s"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-local"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "burl-server"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "burl-store"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "burl-core",
  "chrono",

@@ -594,6 +594,7 @@ mod tests {
             vec![
                 "exec",
                 "--json",
+                "--full-auto",
                 "--skip-git-repo-check",
                 " --leading-dash prompt",
                 "--model",

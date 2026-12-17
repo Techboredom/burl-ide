@@ -251,6 +251,7 @@ pub fn starter_runtime_plugins() -> Vec<RuntimePluginDef> {
             args_template: vec![
                 "exec".to_string(),
                 "--json".to_string(),
+                "--full-auto".to_string(),
                 "--skip-git-repo-check".to_string(),
                 "{{prompt}}".to_string(),
             ],
@@ -292,6 +293,7 @@ pub fn starter_runtime_plugins() -> Vec<RuntimePluginDef> {
                 "{{prompt}}".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--yolo".to_string(),
             ],
             model_flag: Some("--model".to_string()),
             max_turns_flag: None,

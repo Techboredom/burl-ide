@@ -335,17 +335,20 @@ pub fn build_launch_spec_with_resolution(
     let prompt_arg = safe_cli_prompt_arg(&job.prompt);
 
     let (mut args, trailing_prompt) = match job.agent {
-        AgentKind::ClaudeCode => (
-            vec![
+        AgentKind::ClaudeCode => {
+            let mut a = vec![
                 "-p".to_string(),
                 prompt_arg.clone(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
-            ],
-            false,
-        ),
+            ];
+            if !job.require_approval {
+                a.push("--dangerously-skip-permissions".to_string());
+            }
+            (a, false)
+        }
         AgentKind::OpenCode => (
             vec!["run".to_string(), "--format".to_string(), "json".to_string()],
             true,
@@ -354,15 +357,18 @@ pub fn build_launch_spec_with_resolution(
             vec!["-p".to_string(), "--mode".to_string(), "json".to_string()],
             true,
         ),
-        AgentKind::Antigravity => (
-            vec![
+        AgentKind::Antigravity => {
+            let mut a = vec![
                 "-p".to_string(),
                 prompt_arg.clone(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
-            ],
-            false,
-        ),
+            ];
+            if !job.require_approval {
+                a.push("--dangerously-skip-permissions".to_string());
+            }
+            (a, false)
+        }
         AgentKind::Acp | AgentKind::Native | AgentKind::CustomShell | AgentKind::Plugin => unreachable!(),
     };
     if let Some(model) = validated_model {
@@ -1018,5 +1024,63 @@ mod tests {
         assert_eq!(safe_cli_prompt_arg("- fix bug"), " - fix bug");
         assert_eq!(safe_cli_prompt_arg("--help"), " --help");
         assert_eq!(safe_cli_prompt_arg("normal prompt"), "normal prompt");
+    }
+
+    #[test]
+    fn headless_cli_agents_respect_require_approval_for_skip_permissions() {
+        for kind in [AgentKind::Antigravity, AgentKind::ClaudeCode] {
+            let mut job = Job {
+                id: Uuid::new_v4(),
+                title: "test".to_string(),
+                prompt: "Run tests".to_string(),
+                agent: kind,
+                runtime_plugin_id: None,
+                repo_path: "https://example.com/repo.git".to_string(),
+                base_branch: None,
+                worktree_branch: None,
+                workspace_path: None,
+                command_override: None,
+                model: None,
+                status: burl_core::JobStatus::Queued,
+                exit_code: None,
+                error_message: None,
+                created_at: chrono::Utc::now(),
+                started_at: None,
+                finished_at: None,
+                last_seq: 0,
+                turns: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                estimated_cost_usd: None,
+                has_checkpoint: false,
+                require_approval: false,
+                max_turns: None,
+                max_cost_usd: None,
+                created_by: None,
+                created_by_name: None,
+                visibility: burl_core::JobVisibility::Shared,
+                comparison_id: None,
+            };
+
+            let spec =
+                build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false)
+                    .unwrap();
+            assert!(
+                spec.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+                "expected --dangerously-skip-permissions for {kind:?} when require_approval=false"
+            );
+
+            job.require_approval = true;
+            let strict_spec =
+                build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false)
+                    .unwrap();
+            assert!(
+                !strict_spec
+                    .args
+                    .iter()
+                    .any(|a| a == "--dangerously-skip-permissions"),
+                "did not expect --dangerously-skip-permissions for {kind:?} when require_approval=true"
+            );
+        }
     }
 }
