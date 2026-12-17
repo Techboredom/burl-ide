@@ -24,8 +24,8 @@ on:
         default: ""
 
 concurrency:
-  group: forgejo-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: forgejo-${{ github.workflow }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443
@@ -81,6 +81,7 @@ jobs:
     runs-on: docker
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - name: burl
@@ -110,6 +111,8 @@ jobs:
             fi
             {
               echo "buildkitd_config<<EOF"
+              echo "[worker.oci]"
+              echo "  max-parallelism = 2"
               echo "[registry.\"${REGISTRY}\"]"
               echo "  ca=[\"/tmp/registry-ca.crt\"]"
               echo "EOF"
@@ -117,6 +120,8 @@ jobs:
           elif [ -f "/etc/docker/certs.d/${REGISTRY}/ca.crt" ]; then
             {
               echo "buildkitd_config<<EOF"
+              echo "[worker.oci]"
+              echo "  max-parallelism = 2"
               echo "[registry.\"${REGISTRY}\"]"
               echo "  ca=[\"/etc/docker/certs.d/${REGISTRY}/ca.crt\"]"
               echo "EOF"
@@ -127,6 +132,8 @@ jobs:
             # when REGISTRY_CA_CERT is not supplied.
             {
               echo "buildkitd_config<<EOF"
+              echo "[worker.oci]"
+              echo "  max-parallelism = 2"
               echo "[registry.\"${REGISTRY}\"]"
               echo "  insecure = true"
               echo "EOF"
