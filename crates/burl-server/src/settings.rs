@@ -15,6 +15,7 @@ use burl_store::JobStore;
 use chrono::{DateTime, Utc};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::digest::{digest, SHA256};
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -174,6 +175,18 @@ impl SecretBox {
             })?;
         String::from_utf8(plaintext.to_vec())
             .map_err(|e| BurlError::Store(format!("decrypted secret is not valid UTF-8: {e}")))
+    }
+
+    /// Computes a domain-separated HMAC-SHA256 hex digest using the shared master encryption key.
+    /// Deterministic across HA replicas that share `BURL_ENCRYPTION_KEY`.
+    pub fn hmac_hex(&self, domain: &str, message: &str) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.raw_secret_for_redactor.as_bytes());
+        let mut ctx = hmac::Context::with_key(&key);
+        ctx.update(domain.as_bytes());
+        ctx.update(b":");
+        ctx.update(message.as_bytes());
+        let tag = ctx.sign();
+        burl_core::hex_encode(tag.as_ref())
     }
 }
 
@@ -556,6 +569,23 @@ impl SettingsService {
         let plain = self.secret_box.decrypt(ciphertext)?;
         self.redactor.register_secret(&plain);
         Ok(plain)
+    }
+
+    /// Derives a job-scoped ephemeral container-exec token (deterministic across HA replicas).
+    pub fn derive_job_exec_token(&self, job_id: Uuid) -> String {
+        let tok = format!(
+            "burl_exec_{}",
+            self.secret_box
+                .hmac_hex("burl-job-container-exec-v1", &job_id.to_string())
+        );
+        self.redactor.register_secret(&tok);
+        tok
+    }
+
+    /// Constant-time verification of a job-scoped ephemeral container-exec token.
+    pub fn verify_job_exec_token(&self, job_id: Uuid, provided: &str) -> bool {
+        let expected = self.derive_job_exec_token(job_id);
+        burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
     }
 
     pub fn encrypt_secret_with_aad(

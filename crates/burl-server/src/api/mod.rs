@@ -178,6 +178,10 @@ pub fn router(state: AppState) -> Router {
             post(settings::trigger_forge_webhook),
         )
         .route("/worker/jobs/{id}/bridge", get(ws::worker_bridge_ws))
+        .route(
+            "/worker/jobs/{id}/container-exec",
+            post(ws::worker_container_exec),
+        )
         .route_layer(axum_middleware::from_fn_with_state(
             state.clone(),
             auth_rate_limit_middleware,

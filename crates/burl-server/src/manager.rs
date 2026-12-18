@@ -635,6 +635,197 @@ impl JobManager {
         &self.projects_dir
     }
 
+    pub fn supports_ephemeral_container_exec(&self) -> bool {
+        (self.runner_name == "k8s-pod" && self.k8s_pvc_mount_path.is_some())
+            || self.container_runner.is_some()
+            || self
+                .local_runner
+                .as_ref()
+                .is_some_and(|r| r.container_cli_available())
+    }
+
+    pub fn inject_container_exec_env(&self, job_id: Uuid, env: &mut HashMap<String, String>) {
+        if self.supports_ephemeral_container_exec() {
+            let exec_token = self.settings.derive_job_exec_token(job_id);
+            env.insert(
+                "BURL_CONTROL_PLANE_URL".to_string(),
+                self.control_plane_url.clone(),
+            );
+            env.insert("BURL_JOB_ID".to_string(), job_id.to_string());
+            env.insert("BURL_JOB_EXEC_TOKEN".to_string(), exec_token);
+            env.insert("BURL_CONTAINER_EXEC_ENABLED".to_string(), "1".to_string());
+            env.insert(
+                "BURL_TOOLCHAIN_HINT".to_string(),
+                "Run builds/tests in ephemeral toolchain pods mounted on /workspace via: burl container-run --image rust|python|gcc|node|go|<oci-image> -- <command>"
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Executes an ephemeral build/test container/Pod on behalf of an active job.
+    /// Authenticated via a job-scoped HMAC token (valid across all HA replicas while the job is active),
+    /// policy-checked, audited in `job_command_runs`, and surfaced on the job timeline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_ephemeral_container_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+        image_input: &str,
+        command: &str,
+        workdir: Option<String>,
+        env: HashMap<String, String>,
+        timeout_secs: Option<u64>,
+        cpu_limit: Option<String>,
+        memory_limit: Option<String>,
+    ) -> Result<burl_core::ContainerExecResult> {
+        if !self.settings.verify_job_exec_token(job_id, raw_token) {
+            return Err(BurlError::Unauthorized(
+                "invalid job container-exec token".to_string(),
+            ));
+        }
+        let job = self
+            .store
+            .get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))?;
+        if !job.status.is_active() {
+            return Err(BurlError::InvalidState(format!(
+                "job '{job_id}' is no longer active (status: {})",
+                job.status
+            )));
+        }
+
+        let cmd_trimmed = command.trim();
+        if cmd_trimmed.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "container-exec command cannot be empty".to_string(),
+            ));
+        }
+
+        let resolved_image = burl_core::resolve_container_exec_image(image_input)?;
+
+        let policy = self.settings.policy_engine().await;
+        let decision = policy.evaluate_command(cmd_trimmed);
+        if decision.action == PolicyAction::Deny {
+            let reason = if decision.reason.trim().is_empty() {
+                "blocked by execution policy".to_string()
+            } else {
+                decision.reason.clone()
+            };
+            let _ = self
+                .audit
+                .record_command(NewCommandRun {
+                    job_id,
+                    job_title: job.title.clone(),
+                    repo_path: job.repo_path.clone(),
+                    agent: job.agent,
+                    event_seq: None,
+                    turn: None,
+                    tool_call_id: None,
+                    tool_name: "run_in_container".to_string(),
+                    command: format!("[{resolved_image}] {cmd_trimmed}"),
+                    working_dir: workdir.clone(),
+                    started_at: Utc::now(),
+                    finished_at: Some(Utc::now()),
+                    duration_ms: Some(0),
+                    exit_code: Some(126),
+                    output_excerpt: Some(reason.clone()),
+                    approval_outcome: ApprovalOutcome::PolicyDenied,
+                    policy_action: Some(PolicyAction::Deny),
+                    policy_rule: decision.rule_name,
+                    actor_id: job.created_by,
+                    actor_name: job.created_by_name.clone(),
+                })
+                .await;
+            return Err(BurlError::Forbidden(format!(
+                "container-exec command denied by policy: {reason}"
+            )));
+        }
+
+        let workspace_path = match self.resolve_job_workspace_target(job_id).await {
+            Ok(WorkspaceTarget::Local(p)) => p,
+            _ => PathBuf::from("/workspace"),
+        };
+
+        let exec_id = Uuid::new_v4();
+        let started_at = Utc::now();
+        let cmd_preview: String = cmd_trimmed.chars().take(180).collect();
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: format!("[container-exec] Spawning {resolved_image}: {cmd_preview}"),
+                },
+            )
+            .await;
+
+        let spec = burl_core::ContainerExecSpec {
+            job_id,
+            exec_id,
+            image: resolved_image.clone(),
+            command: cmd_trimmed.to_string(),
+            workdir: workdir.clone(),
+            workspace_path,
+            env,
+            timeout_secs: timeout_secs.unwrap_or(600).clamp(10, 1800),
+            cpu_limit,
+            memory_limit,
+        };
+
+        let mut result = self.runner.run_ephemeral_container(spec).await?;
+        result.output = self.redactor.redact_str(&result.output);
+        let finished_at = Utc::now();
+
+        let excerpt: String = result.output.chars().take(4000).collect();
+        let _ = self
+            .audit
+            .record_command(NewCommandRun {
+                job_id,
+                job_title: job.title.clone(),
+                repo_path: job.repo_path.clone(),
+                agent: job.agent,
+                event_seq: None,
+                turn: None,
+                tool_call_id: None,
+                tool_name: "run_in_container".to_string(),
+                command: format!("[{resolved_image}] {cmd_trimmed}"),
+                working_dir: workdir,
+                started_at,
+                finished_at: Some(finished_at),
+                duration_ms: Some(result.duration_ms as i64),
+                exit_code: Some(result.exit_code),
+                output_excerpt: (!excerpt.is_empty()).then_some(excerpt),
+                approval_outcome: ApprovalOutcome::Auto,
+                policy_action: Some(decision.action),
+                policy_rule: decision.rule_name,
+                actor_id: job.created_by,
+                actor_name: job.created_by_name.clone(),
+            })
+            .await;
+
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: if result.exit_code == 0 {
+                        NoticeLevel::Info
+                    } else {
+                        NoticeLevel::Warn
+                    },
+                    message: format!(
+                        "[container-exec] {} finished (exit {}, {:.1}s)",
+                        resolved_image,
+                        result.exit_code,
+                        result.duration_ms as f64 / 1000.0
+                    ),
+                },
+            )
+            .await;
+
+        Ok(result)
+    }
+
     pub fn allowed_repo_roots(&self) -> &[PathBuf] {
         &self.allowed_repo_roots
     }
@@ -2719,7 +2910,8 @@ impl JobManager {
             .await;
         let auth_subpath = auth_env.auth_subpath.clone();
         let auth_env_vars = auth_env.env_vars;
-        let job_env_clone = job_extra_env.clone();
+        let mut job_env_clone = job_extra_env.clone();
+        self.inject_container_exec_env(job_id, &mut job_env_clone);
         let acp_task = tokio::spawn(async move {
             let (bin_ov, extra_args, runtime_env) = if let Some(p) = plugin {
                 let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
@@ -3046,6 +3238,7 @@ impl JobManager {
                     env_vars.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
                     env_vars.insert("BURL_JOB_ID".to_string(), job_id.to_string());
                     env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
+                    mgr.inject_container_exec_env(job_id, &mut env_vars);
                     env_vars.insert(
                         "BURL_WORKSPACE_DIR".to_string(),
                         handle_clone.path.display().to_string(),
@@ -3118,6 +3311,11 @@ impl JobManager {
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
+                    let mut exec_env = HashMap::new();
+                    mgr.inject_container_exec_env(job_id, &mut exec_env);
+                    for (k, v) in exec_env {
+                        cmd.env(k, v);
+                    }
                     let mut child = cmd.spawn().map_err(|e| {
                         BurlError::Agent(format!("failed to spawn burl worker subprocess: {e}"))
                     })?;
@@ -3178,7 +3376,8 @@ impl JobManager {
 
             let job_clone = job.clone();
             let ws_path = handle.path.clone();
-            let extra_env_clone = job_extra_env.clone();
+            let mut extra_env_clone = job_extra_env.clone();
+            self.inject_container_exec_env(job_id, &mut extra_env_clone);
             tokio::spawn(async move {
                 burl_agent::native::run_native_job_with_mcp_and_env(
                     &job_clone,
@@ -3557,6 +3756,7 @@ impl JobManager {
                 launch_spec.env.insert(k.clone(), v.clone());
             }
         }
+        self.inject_container_exec_env(job_id, &mut launch_spec.env);
 
         let mut custom_shell_audit: Option<CustomShellAuditCtx> = None;
         if job.agent == AgentKind::CustomShell {

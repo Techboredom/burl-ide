@@ -1,8 +1,10 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, scrub_std_command_env, validate_env_key,
-    validate_git_ref_name, BurlError, JobRunner, LaunchSpec, OutputChunk, OutputStream,
-    RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
+    resolve_docker_host_path, scrub_std_command_env, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, BurlError, ContainerExecResult, ContainerExecSpec,
+    JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
+    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,6 +86,38 @@ impl LocalWorktreeRunner {
             worktrees_dir,
             active: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Detects an available container CLI (`BURL_CONTAINER_BIN`, `docker`, or `podman`) on PATH.
+    /// For `docker`, verifies either `DOCKER_HOST` is set or `/var/run/docker.sock` exists.
+    pub fn detect_container_cli() -> Option<String> {
+        if let Ok(explicit) = std::env::var("BURL_CONTAINER_BIN") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && find_in_path(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+        let docker_sock_ready = std::env::var("DOCKER_HOST")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || Path::new("/var/run/docker.sock").exists()
+            || std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| PathBuf::from(d).join("docker.sock").exists())
+                .unwrap_or(false)
+            || std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".docker/run/docker.sock").exists())
+                .unwrap_or(false);
+        if find_in_path("docker") && docker_sock_ready {
+            return Some("docker".to_string());
+        }
+        if find_in_path("podman") {
+            return Some("podman".to_string());
+        }
+        None
+    }
+
+    pub fn container_cli_available(&self) -> bool {
+        Self::detect_container_cli().is_some()
     }
 
     /// Removes orphaned UUID worktree directories under `worktrees_dir` that do not belong to any
@@ -404,39 +438,72 @@ impl JobRunner for LocalWorktreeRunner {
             active.get(&job_id).copied()
         };
 
-        let Some(pid) = pid else {
-            return Ok(());
-        };
+        if let Some(pid) = pid {
+            #[cfg(unix)]
+            {
+                // Signal the entire process group (negative PID)
+                let pgid = format!("-{pid}");
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", &pgid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
 
-        #[cfg(unix)]
-        {
-            // Signal the entire process group (negative PID)
-            let pgid = format!("-{pid}");
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &pgid])
-                .stdout(Stdio::null())
+                let active_ref = Arc::clone(&self.active);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let still_running = active_ref.lock().await.contains_key(&job_id);
+                    if still_running {
+                        let _ = Command::new("/bin/kill")
+                            .args(["-KILL", &pgid])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                });
+            }
+
+            #[cfg(not(unix))]
+            {
+                warn!(job_id = %job_id, pid = pid, "cancel not implemented for non-unix host");
+            }
+        }
+
+        // Also stop and remove any ephemeral build/test containers spawned for this job.
+        if let Some(bin) = Self::detect_container_cli() {
+            let label_filter = format!("label=burl.dev/parent-job-id={job_id}");
+            let mut ps = Command::new(&bin);
+            scrub_std_command_env(ps.as_std_mut());
+            if let Ok(out) = ps
+                .args(["ps", "-aq", "--filter", &label_filter])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .status()
-                .await;
-
-            let active_ref = Arc::clone(&self.active);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                let still_running = active_ref.lock().await.contains_key(&job_id);
-                if still_running {
-                    let _ = Command::new("/bin/kill")
-                        .args(["-KILL", &pgid])
+                .output()
+                .await
+            {
+                let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if !ids.is_empty() {
+                    let mut rm = Command::new(&bin);
+                    scrub_std_command_env(rm.as_std_mut());
+                    let _ = rm
+                        .arg("rm")
+                        .arg("-f")
+                        .args(&ids)
+                        .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status()
                         .await;
                 }
-            });
-        }
-
-        #[cfg(not(unix))]
-        {
-            warn!(job_id = %job_id, pid = pid, "cancel not implemented for non-unix host");
+            }
         }
 
         Ok(())
@@ -491,6 +558,200 @@ impl JobRunner for LocalWorktreeRunner {
     async fn active_pid(&self, job_id: Uuid) -> Option<u32> {
         self.active.lock().await.get(&job_id).copied()
     }
+
+    async fn run_ephemeral_container(
+        &self,
+        spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult> {
+        let started = std::time::Instant::now();
+        let bin = Self::detect_container_cli().ok_or_else(|| {
+            BurlError::InvalidState(
+                "ephemeral build/test containers in local mode require Docker (/var/run/docker.sock) or Podman on PATH"
+                    .to_string(),
+            )
+        })?;
+        validate_container_image_ref(&spec.image)?;
+        if !spec.workspace_path.exists() {
+            return Err(BurlError::InvalidState(format!(
+                "workspace path does not exist: {}",
+                spec.workspace_path.display()
+            )));
+        }
+
+        let workdir = match spec
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            Some(rel) => {
+                let clean = normalize_lexical_rel_path(rel)?;
+                if clean == "." || clean.is_empty() {
+                    "/workspace".to_string()
+                } else {
+                    format!("/workspace/{clean}")
+                }
+            }
+            None => "/workspace".to_string(),
+        };
+
+        let container_name = format!(
+            "burl-exec-{}-{}",
+            &spec.job_id.simple().to_string()[..8],
+            &spec.exec_id.simple().to_string()[..8]
+        );
+        let host_ws = resolve_docker_host_path(&spec.workspace_path);
+        let mut args = vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            container_name.clone(),
+            "--label".to_string(),
+            "app.kubernetes.io/managed-by=burl".to_string(),
+            "--label".to_string(),
+            format!("burl.dev/parent-job-id={}", spec.job_id),
+            "--label".to_string(),
+            format!("burl.dev/exec-id={}", spec.exec_id),
+            "--security-opt=no-new-privileges".to_string(),
+            "--cap-drop=ALL".to_string(),
+            "--read-only".to_string(),
+            "--pids-limit".to_string(),
+            "512".to_string(),
+            "--memory".to_string(),
+            spec.memory_limit.clone().unwrap_or_else(|| "4g".to_string()),
+            "--cpus".to_string(),
+            spec.cpu_limit.clone().unwrap_or_else(|| "4".to_string()),
+            "--tmpfs".to_string(),
+            "/tmp:rw,exec,size=4g".to_string(),
+        ];
+
+        if bin.contains("podman") {
+            args.push("--userns=keep-id".to_string());
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(meta) = std::fs::metadata("/proc/self")
+                    .or_else(|_| std::fs::metadata(&self.worktrees_dir))
+                {
+                    args.push("--user".to_string());
+                    args.push(format!("{}:{}", meta.uid(), meta.gid()));
+                }
+            }
+        }
+
+        args.push("-v".to_string());
+        args.push(format!("{}:/workspace:rw", host_ws.display()));
+        args.push("-w".to_string());
+        args.push(workdir);
+
+        for (k, v) in [
+            ("HOME", "/tmp/home"),
+            ("CARGO_HOME", "/tmp/cargo"),
+            ("PIP_CACHE_DIR", "/tmp/pip-cache"),
+            ("UV_CACHE_DIR", "/tmp/uv-cache"),
+            ("GOCACHE", "/tmp/go-cache"),
+            ("GOMODCACHE", "/tmp/go-mod"),
+            ("XDG_CACHE_HOME", "/tmp/.cache"),
+            ("XDG_CONFIG_HOME", "/tmp/.config"),
+            ("npm_config_cache", "/tmp/npm-cache"),
+            ("NO_COLOR", "1"),
+            ("TERM", "dumb"),
+        ] {
+            args.push("-e".to_string());
+            args.push(format!("{k}={v}"));
+        }
+
+        for (k, v) in &spec.env {
+            if validate_env_key(k).is_ok()
+                && !is_control_plane_secret_env(k)
+                && !is_blocked_child_env(k)
+                && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+                && !v.contains('\0')
+            {
+                args.push("-e".to_string());
+                args.push(format!("{k}={v}"));
+            }
+        }
+
+        args.push(spec.image.clone());
+        args.push("/bin/sh".to_string());
+        args.push("-c".to_string());
+        args.push(
+            "mkdir -p /tmp/home /tmp/cargo /tmp/pip-cache /tmp/uv-cache /tmp/.cache /tmp/.config /tmp/go-cache /tmp/go-mod /tmp/npm-cache && exec /bin/sh -c \"$1\""
+                .to_string(),
+        );
+        args.push("burl-exec".to_string());
+        args.push(spec.command.clone());
+
+        let timeout_dur = std::time::Duration::from_secs(spec.timeout_secs.clamp(10, 1800));
+        let mut cmd = Command::new(&bin);
+        scrub_std_command_env(cmd.as_std_mut());
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        match tokio::time::timeout(timeout_dur, cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                if combined.len() > 256 * 1024 {
+                    combined.truncate(256 * 1024);
+                    combined.push_str("\n… [truncated]");
+                }
+                Ok(ContainerExecResult {
+                    image: spec.image,
+                    exit_code: out.status.code().unwrap_or(1),
+                    output: combined,
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                })
+            }
+            Ok(Err(e)) => Err(BurlError::Runner(format!(
+                "failed to run ephemeral container '{}': {e}",
+                spec.image
+            ))),
+            Err(_) => {
+                let mut rm = Command::new(&bin);
+                scrub_std_command_env(rm.as_std_mut());
+                let _ = rm
+                    .args(["rm", "-f", &container_name])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                Ok(ContainerExecResult {
+                    image: spec.image,
+                    exit_code: 124,
+                    output: format!(
+                        "[burl container-exec timed out after {}s]",
+                        timeout_dur.as_secs()
+                    ),
+                    timed_out: true,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                })
+            }
+        }
+    }
+}
+
+fn find_in_path(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(program).is_file())
 }
 
 #[cfg(test)]

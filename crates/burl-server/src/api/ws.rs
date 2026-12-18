@@ -624,6 +624,60 @@ pub(super) async fn worker_bridge_ws(
     ws.on_upgrade(move |socket| handle_worker_bridge_socket(id, socket, attached))
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct WorkerContainerExecRequest {
+    image: String,
+    command: String,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    cpu_limit: Option<String>,
+    #[serde(default)]
+    memory_limit: Option<String>,
+}
+
+/// Spawns an ephemeral build/test container/Pod mounted on the active job's `/workspace`.
+/// Authenticated strictly by the job-scoped HMAC token (`BURL_JOB_EXEC_TOKEN`).
+pub(super) async fn worker_container_exec(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<WorkerContainerExecRequest>,
+) -> Result<Json<burl_core::ContainerExecResult>, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return Err(ApiError(burl_core::BurlError::Unauthorized(
+            "missing job container-exec bearer token".to_string(),
+        )));
+    }
+
+    let result = state
+        .manager
+        .execute_ephemeral_container_for_job(
+            id,
+            token,
+            &req.image,
+            &req.command,
+            req.workdir,
+            req.env,
+            req.timeout_secs,
+            req.cpu_limit,
+            req.memory_limit,
+        )
+        .await?;
+
+    Ok(Json(result))
+}
+
 async fn handle_worker_bridge_socket(
     job_id: Uuid,
     socket: WebSocket,

@@ -397,6 +397,20 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "run_in_container",
+            "description": "Spawn an ephemeral build/test container (or Kubernetes Pod) mounted on the current /workspace with a specific toolchain image. Use this whenever Rust, Python, GCC/C++, Go, or another toolchain is not installed in the agent pod. Presets: 'rust' (rust:1-bookworm), 'python' (python:3.12-bookworm), 'gcc' (gcc:14-bookworm), 'node' (node:22-bookworm), 'go' (golang:1.23-bookworm), or any valid OCI container image reference.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "image": { "type": "string", "description": "Toolchain preset ('rust', 'python', 'gcc', 'node', 'go') or full OCI image reference (e.g. 'rust:1-bookworm', 'python:3.12-slim')" },
+                    "command": { "type": "string", "description": "Shell command to run inside the ephemeral build/test container" },
+                    "workdir": { "type": "string", "description": "Optional workspace-relative subdirectory to run in (default: workspace root)" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 600, max 1800)" }
+                },
+                "required": ["image", "command"]
+            }
+        }),
+        json!({
             "name": "spawn_subagent",
             "description": "Delegate a focused read-only research, codebase exploration, or verification task to an isolated sub-agent with its own context window. Returns a concise summary report.",
             "input_schema": {
@@ -443,6 +457,7 @@ pub async fn execute_tool_with_env(
         }
         "web_fetch" => tool_web_fetch(input).await,
         "run_command" => tool_run_command(workspace_root, input, extra_env).await,
+        "run_in_container" => tool_run_in_container(input, extra_env).await,
         other => Err(BurlError::Agent(format!("unknown tool: {other}"))),
     };
 
@@ -1357,6 +1372,108 @@ async fn tool_run_command(
         }
     }
     Ok(combined)
+}
+
+async fn tool_run_in_container(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let image = input
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BurlError::InvalidRequest(
+                "run_in_container requires 'image' (preset: rust, python, gcc, node, go, or OCI image)"
+                    .into(),
+            )
+        })?;
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("run_in_container requires 'command'".into()))?;
+    let workdir = input
+        .get("workdir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let timeout_secs = input.get("timeout_secs").and_then(Value::as_u64);
+
+    let lookup_env = |key: &str| -> Option<String> {
+        extra_env
+            .get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let control_url = lookup_env("BURL_CONTROL_PLANE_URL").ok_or_else(|| {
+        BurlError::InvalidState(
+            "run_in_container is not configured in this environment (missing BURL_CONTROL_PLANE_URL); use run_command directly instead"
+                .into(),
+        )
+    })?;
+    let job_id = lookup_env("BURL_JOB_ID").ok_or_else(|| {
+        BurlError::InvalidState("run_in_container requires BURL_JOB_ID in environment".into())
+    })?;
+    let exec_token = lookup_env("BURL_JOB_EXEC_TOKEN").ok_or_else(|| {
+        BurlError::InvalidState(
+            "run_in_container is disabled on this runner (requires Kubernetes shared RWX PVC or Docker/Podman)"
+                .into(),
+        )
+    })?;
+
+    let url = format!(
+        "{}/api/v1/worker/jobs/{}/container-exec",
+        control_url.trim_end_matches('/'),
+        job_id
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(
+            timeout_secs.unwrap_or(600).clamp(10, 1800) + 60,
+        ))
+        .build()
+        .map_err(|e| BurlError::Agent(format!("failed to construct HTTP client: {e}")))?;
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&exec_token)
+        .json(&json!({
+            "image": image,
+            "command": command,
+            "workdir": workdir,
+            "timeout_secs": timeout_secs,
+        }))
+        .send()
+        .await
+        .map_err(|e| BurlError::Agent(format!("container-exec request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(BurlError::Agent(format!(
+            "container-exec rejected ({status}): {body}"
+        )));
+    }
+
+    let res: burl_core::ContainerExecResult = resp
+        .json()
+        .await
+        .map_err(|e| BurlError::Agent(format!("invalid container-exec response: {e}")))?;
+
+    Ok(format!(
+        "image: {}\nexit_code: {}\nduration_secs: {:.1}\n--- output ---\n{}",
+        res.image,
+        res.exit_code,
+        res.duration_ms as f64 / 1000.0,
+        res.output
+    ))
 }
 
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {

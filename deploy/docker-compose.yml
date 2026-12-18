@@ -1,3 +1,8 @@
+# BurlIDE Docker Compose deployment (default local runner).
+# To allow agents to spawn ephemeral Rust/Python/GCC/Node/Go build & test containers
+# via the host Docker daemon, start with the sandbox overlay:
+#   BURL_HOST_DATA_DIR=$PWD/.burl-data BURL_HOST_REPO=$PWD \
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.sandbox.yml up -d
 services:
   postgres:
     image: postgres:16-alpine

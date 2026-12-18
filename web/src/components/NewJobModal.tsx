@@ -28,6 +28,7 @@ import type {
 } from "../types";
 import type { JobTemplate } from "../utils/templates";
 import { BurlMark } from "./BurlBrand";
+import type { SuggestedJobDraft } from "./SuggestedActionsPanel";
 
 interface Props {
   open: boolean;
@@ -37,6 +38,7 @@ interface Props {
   defaultMaxCostUsd?: number | null;
   templates: JobTemplate[];
   initialTemplate?: JobTemplate | null;
+  initialDraft?: SuggestedJobDraft | null;
   initialRepoPath?: string | null;
   initialBaseBranch?: string | null;
   projects?: ProjectSummary[];
@@ -55,6 +57,7 @@ export function NewJobModal({
   defaultMaxCostUsd,
   templates,
   initialTemplate,
+  initialDraft,
   initialRepoPath,
   initialBaseBranch,
   projects = [],
@@ -147,7 +150,20 @@ export function NewJobModal({
     if (initialBaseBranch !== undefined) {
       setBaseBranch(initialBaseBranch ?? "");
     }
-  }, [open, initialRepoPath, initialBaseBranch, initialProjectId, initialTask, projects]);
+    if (initialDraft) {
+      setTitle(initialDraft.title);
+      setPrompt(initialDraft.prompt);
+      setAgent(initialDraft.agent);
+      setRuntimePluginId(initialDraft.runtimePluginId ?? null);
+      setModel(initialDraft.model ?? "");
+      setRepoPath(initialDraft.repoPath);
+      setBaseBranch(initialDraft.baseBranch ?? "");
+      setProjectId(initialDraft.projectId ?? "");
+      setTaskId("");
+      setRequireApproval(initialDraft.requireApproval);
+      setVisibility(initialDraft.visibility);
+    }
+  }, [open, initialRepoPath, initialBaseBranch, initialProjectId, initialTask, initialDraft, projects]);
 
   useEffect(() => {
     if (!open || !projectId) {

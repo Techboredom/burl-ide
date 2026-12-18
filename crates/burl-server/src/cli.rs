@@ -151,6 +151,49 @@ pub struct AttachArgs {
     pub job_id: String,
 }
 
+#[derive(Args, Clone, Debug)]
+pub struct ContainerRunArgs {
+    /// Toolchain preset ('rust', 'python', 'gcc', 'node', 'go') or full OCI container image reference
+    #[arg(short, long)]
+    pub image: String,
+
+    /// Optional workspace-relative working directory (e.g. 'crates/app')
+    #[arg(short, long)]
+    pub workdir: Option<String>,
+
+    /// Timeout in seconds (default 600, max 1800)
+    #[arg(long, default_value_t = 600)]
+    pub timeout: u64,
+
+    /// Optional CPU limit override (e.g. '4')
+    #[arg(long)]
+    pub cpu: Option<String>,
+
+    /// Optional memory limit override (e.g. '4Gi')
+    #[arg(long)]
+    pub memory: Option<String>,
+
+    /// Control-plane base URL (auto-populated inside Burl agent Pods via BURL_CONTROL_PLANE_URL)
+    #[arg(long, env = "BURL_CONTROL_PLANE_URL")]
+    pub control_plane_url: String,
+
+    /// Parent Job UUID (auto-populated inside Burl agent Pods via BURL_JOB_ID)
+    #[arg(long, env = "BURL_JOB_ID")]
+    pub job_id: Uuid,
+
+    /// Scoped job exec token (auto-populated inside Burl agent Pods via BURL_JOB_EXEC_TOKEN)
+    #[arg(long, env = "BURL_JOB_EXEC_TOKEN")]
+    pub exec_token: String,
+
+    /// Emit JSON response instead of raw output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+
+    /// Shell command to execute inside the ephemeral container (pass after `--`)
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct JobsEnvelope {
     jobs: Vec<Job>,
@@ -1265,6 +1308,65 @@ pub async fn cmd_attach(args: AttachArgs) -> Result<()> {
         eprintln!("\r\nDetached from job {}.", short_id(job_id));
     } else {
         eprintln!("\r\nTerminal session closed.");
+    }
+    Ok(())
+}
+
+pub async fn cmd_container_run(args: ContainerRunArgs) -> Result<()> {
+    let command = if args.command.len() == 1 {
+        args.command[0].clone()
+    } else {
+        args.command
+            .iter()
+            .map(|a| burl_core::shell_single_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let base = normalize_base_url(&args.control_plane_url)?;
+    let url = format!("{base}/api/v1/worker/jobs/{}/container-exec", args.job_id);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(args.timeout.clamp(10, 1800) + 60))
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(args.exec_token.trim())
+        .json(&serde_json::json!({
+            "image": args.image,
+            "command": command,
+            "workdir": args.workdir,
+            "timeout_secs": args.timeout,
+            "cpu_limit": args.cpu,
+            "memory_limit": args.memory,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("failed to contact Burl control plane at {url}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("container-run failed ({status}): {text}");
+    }
+
+    let res: burl_core::ContainerExecResult = resp
+        .json()
+        .await
+        .context("failed to parse container-exec response")?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        print!("{}", res.output);
+        if !res.output.is_empty() && !res.output.ends_with('\n') {
+            println!();
+        }
+    }
+
+    if res.exit_code != 0 {
+        std::process::exit(res.exit_code);
     }
     Ok(())
 }

@@ -518,8 +518,17 @@ pub async fn run_native_job_with_mcp_and_env(
             .await;
     }
 
+    let container_exec_enabled = extra_env
+        .get("BURL_CONTAINER_EXEC_ENABLED")
+        .is_some_and(|v| v.trim() == "1")
+        || std::env::var("BURL_CONTAINER_EXEC_ENABLED")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
     let mut system_prompt =
         build_system_prompt(&workspace_dir, &routing, project_instructions.as_ref());
+    if container_exec_enabled && !system_prompt.contains("Ephemeral Build/Test Containers:") {
+        system_prompt.push_str(CONTAINER_EXEC_SYSTEM_HINT);
+    }
     if mcp_manager.has_tools() {
         let mcp_list: Vec<String> = mcp_manager
             .tools()
@@ -532,6 +541,9 @@ pub async fn run_native_job_with_mcp_and_env(
         ));
     }
     let mut tools = tool_definitions();
+    if !container_exec_enabled {
+        tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("run_in_container"));
+    }
     tools.extend(mcp_manager.tool_definitions());
     let compact_threshold = routing
         .compact_threshold_tokens
@@ -846,7 +858,7 @@ pub async fn run_native_job_with_mcp_and_env(
             let call = response.tool_calls[idx].clone();
             idx += 1;
 
-            let is_cmd_tool = call.name == "run_command";
+            let is_cmd_tool = call.name == "run_command" || call.name == "run_in_container";
             let is_fetch_tool = call.name == "web_fetch";
             let is_file_tool = is_file_mutating_tool(&call.name);
             let mcp_tool_def = mcp_manager.lookup(&call.name).cloned();
@@ -1184,6 +1196,10 @@ pub fn load_project_instructions(workspace_dir: &Path) -> Option<(String, String
     None
 }
 
+const CONTAINER_EXEC_SYSTEM_HINT: &str = "\n\nEphemeral Build/Test Containers: The control plane can spawn isolated toolchain Pods/containers \
+             mounted on /workspace via `run_in_container` (presets: `rust`, `python`, `gcc`, `node`, `go`, or any OCI image). \
+             Use `run_in_container` for Rust (`cargo build`/`cargo test`), Python (`pytest`/`python3`), or C/C++ (`gcc`/`cmake`/`make`) builds and tests.";
+
 /// Composes the system prompt from the selected profile, optional custom instructions,
 /// and repository-local `AGENTS.md`.
 pub fn build_system_prompt(
@@ -1202,12 +1218,17 @@ pub fn build_system_prompt(
         "reviewer" => {
             "You are Burl, a meticulous code reviewer operating inside the workspace. \
              Prioritize inspecting git_status, git_diff, and relevant source files to identify bugs, \
-             security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked."
+             security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked. \
+             When recommending concrete follow-up fixes or tasks, end your final response with a \
+             `## Suggested Actions` Markdown section containing concise standalone bullet items \
+             (`- **Short title**: actionable details`) so each can be turned into a follow-up job."
         }
         "researcher" => {
             "You are Burl, a codebase research and architecture analyst operating inside the workspace. \
              Use find_files, grep_search, read_file, git_diff, and spawn_subagent to trace code paths \
-             thoroughly and deliver well-cited, accurate explanations."
+             thoroughly and deliver well-cited, accurate explanations. When there are concrete next steps \
+             or follow-up work worth doing in separate jobs, conclude with a `## Suggested Actions` \
+             Markdown section with concise standalone bullet items (`- **Short title**: actionable details`)."
         }
         "minimal" => {
             "You are Burl, an autonomous software engineering agent. Be terse, accurate, and verify changes."
@@ -1218,7 +1239,10 @@ pub fn build_system_prompt(
              write_file, edit_file, apply_patch, delete_file, run_command, web_fetch, spawn_subagent) \
              to inspect the codebase, make clean minimal changes, and verify your work with tests/builds. \
              Batch independent read-only lookups in parallel and delegate broad read-only exploration to \
-             spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown."
+             spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown. \
+             When there are worthwhile follow-up improvements, fixes, or next steps outside the current scope, \
+             end with a `## Suggested Actions` section using concise standalone bullet items \
+             (`- **Short title**: actionable details`)."
         }
     };
 
@@ -1226,6 +1250,12 @@ pub fn build_system_prompt(
         "{role_guidance}\nWorkspace root: {}",
         workspace_dir.display()
     );
+    if std::env::var("BURL_CONTAINER_EXEC_ENABLED")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+    {
+        prompt.push_str(CONTAINER_EXEC_SYSTEM_HINT);
+    }
 
     if let Some((source_file, body)) = project_instructions {
         prompt.push_str(&format!(

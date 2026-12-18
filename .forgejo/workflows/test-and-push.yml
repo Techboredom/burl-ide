@@ -197,3 +197,211 @@ jobs:
             CARGO_BUILD_JOBS=4
           tags: ${{ steps.meta-agent.outputs.tags }}
           labels: ${{ steps.meta-agent.outputs.labels }}
+
+  release:
+    name: Build Binaries & Publish Forgejo Release
+    needs: [check, containers]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: docker
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Linux Binaries (amd64 & arm64) and Helm Package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          rm -rf release-dist
+          mkdir -p release-dist
+
+          DOCKER_BUILDKIT=1 docker build --progress=plain \
+            --output type=local,dest=release-dist \
+            --build-arg "TAG=${TAG}" \
+            --build-arg "VERSION=${VERSION}" \
+            -f - . <<'EOF'
+          # syntax=docker/dockerfile:1.7
+
+          FROM node:22-alpine AS web-builder
+          WORKDIR /src/web
+          COPY web/package.json web/package-lock.json ./
+          RUN npm ci
+          COPY web/ ./
+          RUN npm run build
+
+          FROM rust:1-bookworm AS binary-builder
+          ARG TAG
+          ARG CARGO_BUILD_JOBS=4
+          ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+          WORKDIR /src
+          RUN dpkg --print-architecture > /tmp/host_arch && \
+              HOST_ARCH="$(cat /tmp/host_arch)" && \
+              apt-get update && \
+              if [ "$HOST_ARCH" = "amd64" ]; then \
+                apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+              elif [ "$HOST_ARCH" = "arm64" ]; then \
+                apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
+              fi && \
+              rm -rf /var/lib/apt/lists/* && \
+              rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          COPY Cargo.toml Cargo.lock README.md ./
+          COPY crates/ ./crates/
+          COPY --from=web-builder /src/web/dist ./web/dist
+          RUN mkdir -p /out && \
+              HOST_ARCH="$(cat /tmp/host_arch)" && \
+              for TARGET in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
+                if { [ "$HOST_ARCH" = "amd64" ] && [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; } || \
+                   { [ "$HOST_ARCH" = "arm64" ] && [ "$TARGET" = "aarch64-unknown-linux-gnu" ]; }; then \
+                  CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p burl-server --target "$TARGET"; \
+                else \
+                  CARGO_PROFILE_RELEASE_STRIP=symbols \
+                  CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+                  AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+                  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+                  CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+                  AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+                  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+                  cargo build --release --locked -p burl-server --target "$TARGET"; \
+                fi && \
+                PKG_DIR="burl-${TAG}-${TARGET}" && \
+                mkdir -p "/tmp/${PKG_DIR}" && \
+                cp "target/${TARGET}/release/burl" "/tmp/${PKG_DIR}/burl" && \
+                cp README.md "/tmp/${PKG_DIR}/README.md" && \
+                tar -C /tmp -czf "/out/${PKG_DIR}.tar.gz" "${PKG_DIR}" && \
+                rm -rf "/tmp/${PKG_DIR}"; \
+              done
+
+          FROM alpine/helm:latest AS helm-pkg
+          ARG VERSION
+          WORKDIR /src
+          COPY deploy/helm/burl ./deploy/helm/burl
+          RUN mkdir -p /out && \
+              helm package deploy/helm/burl \
+                --version "${VERSION}" \
+                --app-version "${VERSION}" \
+                --destination /out
+
+          FROM scratch AS export
+          COPY --from=binary-builder /out/ /
+          COPY --from=helm-pkg /out/ /
+          EOF
+
+          (cd release-dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-dist
+
+      - name: Publish Forgejo Release & Upload Binary Assets
+        env:
+          FORGEJO_API_URL: ${{ github.api_url }}
+          FORGEJO_REPO: ${{ github.repository }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_RELEASE_TOKEN || github.token }}
+          REGISTRY_CA_CERT: ${{ secrets.REGISTRY_CA_CERT }}
+          TAG: ${{ github.ref_name }}
+          IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+        run: |
+          set -euo pipefail
+          if [ -n "${REGISTRY_CA_CERT:-}" ] && command -v update-ca-certificates >/dev/null 2>&1; then
+            printf '%s\n' "$REGISTRY_CA_CERT" > /tmp/internal-ca.crt
+            if [ "$(id -u)" -eq 0 ]; then
+              cp /tmp/internal-ca.crt /usr/local/share/ca-certificates/burl-internal-ca.crt
+              update-ca-certificates >/dev/null
+            elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              sudo cp /tmp/internal-ca.crt /usr/local/share/ca-certificates/burl-internal-ca.crt
+              sudo update-ca-certificates >/dev/null
+            fi
+          fi
+          VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          if [ -n "$PREV_TAG" ]; then
+            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..${TAG}" || true)"
+          else
+            CHANGELOG="$(git log -n 20 --no-merges --pretty=format:'- %s (%h)' "${TAG}" || true)"
+          fi
+
+          export VERSION IS_PRERELEASE CHANGELOG
+          PAYLOAD="$(node -e '
+            const tag = process.env.TAG;
+            const version = process.env.VERSION;
+            const prefix = process.env.IMAGE_PREFIX;
+            const prerelease = process.env.IS_PRERELEASE === "true";
+            const changelog = (process.env.CHANGELOG || "").trim();
+            const body = [
+              "## Deployment Artifacts",
+              "",
+              "### Prebuilt Linux Binaries (`amd64` & `arm64`)",
+              "Download the archive matching your platform below and verify with `SHA256SUMS.txt`:",
+              "```bash",
+              `tar -xzf burl-${tag}-x86_64-unknown-linux-gnu.tar.gz`,
+              `./burl-${tag}-x86_64-unknown-linux-gnu/burl serve`,
+              "```",
+              "",
+              "### Container Images (`linux/amd64` & `linux/arm64`)",
+              "```bash",
+              `docker pull ${prefix}/burl:${version}`,
+              `docker pull ${prefix}/burl-agent:${version}`,
+              "```",
+              "",
+              "### Helm Chart Archive",
+              `Attached as \`burl-${version}.tgz\`.`,
+              ...(changelog ? ["", "## Changes", "", changelog] : []),
+            ].join("\n");
+            process.stdout.write(JSON.stringify({
+              tag_name: tag,
+              name: `Burl ${tag}`,
+              body,
+              draft: false,
+              prerelease,
+            }));
+          ')"
+
+          API_BASE="${FORGEJO_API_URL%/}/repos/${FORGEJO_REPO}"
+          AUTH_HEADER="Authorization: token ${FORGEJO_TOKEN}"
+
+          HTTP_CODE="$(curl -sS -o /tmp/existing-release.json -w '%{http_code}' \
+            -H "$AUTH_HEADER" \
+            "${API_BASE}/releases/tags/${TAG}")"
+
+          if [ "$HTTP_CODE" = "200" ]; then
+            RELEASE_ID="$(node -e 'const r = JSON.parse(require("fs").readFileSync("/tmp/existing-release.json","utf8")); console.log(r.id);')"
+            echo "Updating existing Forgejo release id=${RELEASE_ID} for ${TAG}"
+            curl -fsS -X PATCH \
+              -H "$AUTH_HEADER" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD" \
+              "${API_BASE}/releases/${RELEASE_ID}" > /dev/null
+          else
+            echo "Creating Forgejo release for ${TAG}"
+            curl -fsS -X POST \
+              -H "$AUTH_HEADER" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD" \
+              "${API_BASE}/releases" > /tmp/existing-release.json
+            RELEASE_ID="$(node -e 'const r = JSON.parse(require("fs").readFileSync("/tmp/existing-release.json","utf8")); console.log(r.id);')"
+          fi
+
+          # Upload every artifact in release-dist (replacing any existing asset with the same name)
+          for FILE in release-dist/*; do
+            NAME="$(basename "$FILE")"
+            EXISTING_ASSET_ID="$(node -e '
+              const r = JSON.parse(require("fs").readFileSync("/tmp/existing-release.json","utf8"));
+              const hit = (r.assets || []).find((a) => a.name === process.argv[1]);
+              if (hit) console.log(hit.id);
+            ' "$NAME")"
+            if [ -n "$EXISTING_ASSET_ID" ]; then
+              echo "Deleting previous asset ${NAME} (id=${EXISTING_ASSET_ID})"
+              curl -fsS -X DELETE -H "$AUTH_HEADER" "${API_BASE}/releases/${RELEASE_ID}/assets/${EXISTING_ASSET_ID}" > /dev/null
+            fi
+            echo "Uploading release asset ${NAME}..."
+            curl -fsS -X POST \
+              -H "$AUTH_HEADER" \
+              -F "attachment=@${FILE}" \
+              "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}" > /dev/null
+          done
+          echo "Published Forgejo release ${TAG} (id=${RELEASE_ID})"

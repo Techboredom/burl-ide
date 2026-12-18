@@ -62,6 +62,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /bin/bash burl
 
+COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=rust-builder /usr/local/bin/burl-out /usr/local/bin/burl
 
 RUN mkdir -p /data /workspace && chown -R burl:burl /data /workspace

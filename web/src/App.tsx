@@ -62,6 +62,10 @@ import { PreviewPane } from "./components/PreviewPane";
 import { ProjectsView } from "./components/ProjectsView";
 import { RepoExplorerView } from "./components/RepoExplorerView";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
+import {
+  SuggestedActionsPanel,
+  type SuggestedJobDraft,
+} from "./components/SuggestedActionsPanel";
 import { roleBadgeClass } from "./components/TeamAndAuditTab";
 import { StatusBadge } from "./components/StatusBadge";
 import { TerminalPane } from "./components/TerminalPane";
@@ -251,6 +255,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [newJobOpen, setNewJobOpen] = useState(false);
   const [initialTemplate, setInitialTemplate] = useState<JobTemplate | null>(null);
+  const [initialJobDraft, setInitialJobDraft] = useState<SuggestedJobDraft | null>(null);
   const [initialJobRepo, setInitialJobRepo] = useState<{
     repoPath: string;
     baseBranch: string | null;
@@ -1212,6 +1217,41 @@ export function App() {
           onRewindTurn={
             canWriteSelectedJob && selectedJob.agent === "native" ? handleRewindTurn : undefined
           }
+        />
+
+        {/* Suggested Actions -> 1-click follow-up jobs & project tasks */}
+        <SuggestedActionsPanel
+          job={selectedJob}
+          events={events}
+          projects={projects}
+          canCreateJobs={canCreateJobs}
+          onJobSpawned={(newJob, projId) => {
+            if (projId) {
+              void reloadProjects();
+            }
+            const projName = projId ? projectsById.get(projId)?.name : null;
+            setApplyNotice(
+              projName
+                ? `Started job "${newJob.title}" in project ${projName}`
+                : `Started follow-up job "${newJob.title}"`
+            );
+            window.setTimeout(() => setApplyNotice(null), 5000);
+          }}
+          onTasksChanged={() => {
+            void reloadProjects();
+          }}
+          onOpenJob={(jobId) => {
+            setSelectedJobId(jobId);
+            setActiveTab("timeline");
+            setWorkspaceMode("jobs");
+          }}
+          onCustomizeDraft={(draft) => {
+            setInitialTemplate(null);
+            setInitialJobRepo(null);
+            setInitialJobProject(null);
+            setInitialJobDraft(draft);
+            setNewJobOpen(true);
+          }}
         />
 
         {/* Live Steering Composer for active Native/ACP jobs */}
@@ -2383,6 +2423,7 @@ export function App() {
           defaultMaxCostUsd={serverInfo.default_max_cost_usd}
           templates={templates}
           initialTemplate={initialTemplate}
+          initialDraft={initialJobDraft}
           initialRepoPath={initialJobRepo?.repoPath}
           initialBaseBranch={initialJobRepo?.baseBranch}
           projects={projects}
@@ -2393,11 +2434,13 @@ export function App() {
             setNewJobOpen(false);
             setInitialJobRepo(null);
             setInitialJobProject(null);
+            setInitialJobDraft(null);
           }}
           onSubmit={async (req) => {
             await handleCreateJob(req);
             setInitialJobRepo(null);
             setInitialJobProject(null);
+            setInitialJobDraft(null);
             void reloadProjects();
             setWorkspaceMode("jobs");
           }}

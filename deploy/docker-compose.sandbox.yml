@@ -1,0 +1,24 @@
+# Opt-in Docker Compose overlay that enables ephemeral build/test containers
+# (`run_in_container` / `burl container-run`) via the host Docker daemon.
+#
+# Usage (from repository root):
+#   mkdir -p .burl-data && chmod 777 .burl-data  # or chown 10001:10001 .burl-data
+#   DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
+#   BURL_HOST_DATA_DIR="$PWD/.burl-data" \
+#   BURL_HOST_REPO="$PWD" \
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.sandbox.yml up -d
+#
+# Why host paths are required:
+#   Ephemeral build/test containers are sibling containers started by the host Docker daemon,
+#   so bind-mount sources must be absolute paths on the Docker host.
+services:
+  burl:
+    group_add:
+      - "${DOCKER_GID:-999}"
+    environment:
+      BURL_DOCKER_HOST_DATA_DIR: ${BURL_HOST_DATA_DIR:?Set BURL_HOST_DATA_DIR to an absolute host path (e.g. $PWD/.burl-data)}
+      BURL_DOCKER_HOST_WORKSPACE_DIR: ${BURL_HOST_REPO:?Set BURL_HOST_REPO to an absolute host path (e.g. $PWD)}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${BURL_HOST_DATA_DIR:?Set BURL_HOST_DATA_DIR to an absolute host path}:/data
+      - ${BURL_HOST_REPO:?Set BURL_HOST_REPO to an absolute host path}:/workspace

@@ -1,5 +1,6 @@
-use crate::error::Result;
+use crate::error::{BurlError, Result};
 use crate::event::OutputStream;
+use crate::security::validate_container_image_ref;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -154,6 +155,168 @@ pub trait JobRunner: Send + Sync {
     /// Returns the root OS PID for an active local job process group, if tracked.
     async fn active_pid(&self, _job_id: Uuid) -> Option<u32> {
         None
+    }
+
+    /// Spawns an ephemeral build/test container or Kubernetes Pod sharing the job's `/workspace`
+    /// (e.g. `rust:1-bookworm`, `python:3.12-bookworm`, `gcc:14-bookworm`), runs a command,
+    /// collects output + exit code, and removes the ephemeral container/Pod on completion.
+    async fn run_ephemeral_container(
+        &self,
+        _spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult> {
+        Err(BurlError::InvalidState(
+            "ephemeral build/test container execution is not supported by the active runner"
+                .to_string(),
+        ))
+    }
+}
+
+/// Specification for spawning an ephemeral toolchain build/test Pod or container mounted on a job's `/workspace`.
+#[derive(Debug, Clone)]
+pub struct ContainerExecSpec {
+    pub job_id: Uuid,
+    pub exec_id: Uuid,
+    pub image: String,
+    pub command: String,
+    /// Optional validated workspace-relative subdirectory (e.g. `backend`).
+    pub workdir: Option<String>,
+    /// Local workspace path (used by Docker/Podman container runner).
+    pub workspace_path: PathBuf,
+    pub env: HashMap<String, String>,
+    pub timeout_secs: u64,
+    pub cpu_limit: Option<String>,
+    pub memory_limit: Option<String>,
+}
+
+/// Output captured from an ephemeral toolchain build/test container run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerExecResult {
+    pub image: String,
+    pub exit_code: i32,
+    pub output: String,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
+/// Resolves friendly toolchain preset names (`rust`, `python`, `gcc`, `node`, `go`) or validates
+/// an explicit OCI container image reference.
+pub fn resolve_container_exec_image(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BurlError::InvalidRequest(
+            "container image or preset name cannot be empty (presets: rust, python, gcc, node, go)"
+                .to_string(),
+        ));
+    }
+    let resolved = match trimmed.to_ascii_lowercase().as_str() {
+        "rust" | "cargo" => "rust:1-bookworm".to_string(),
+        "python" | "python3" | "py" => "python:3.12-bookworm".to_string(),
+        "gcc" | "c" | "cpp" | "c++" => "gcc:14-bookworm".to_string(),
+        "node" | "nodejs" | "js" | "ts" => "node:22-bookworm".to_string(),
+        "go" | "golang" => "golang:1.23-bookworm".to_string(),
+        _ => {
+            validate_container_image_ref(trimmed)?;
+            trimmed.to_string()
+        }
+    };
+    Ok(resolved)
+}
+
+/// Translates a container-local path (e.g. `/data/worktrees/job-1`) to its corresponding host path
+/// when `burl` itself runs inside a Docker container and spawns sibling containers via `/var/run/docker.sock`.
+/// Controlled by optional `BURL_DOCKER_HOST_DATA_DIR` (paired with `BURL_DATA_DIR`, default `/data`)
+/// and `BURL_DOCKER_HOST_WORKSPACE_DIR` (paired with `/workspace`). Returns `path` unchanged on hosts.
+pub fn resolve_docker_host_path(path: &std::path::Path) -> PathBuf {
+    let data_dir = std::env::var("BURL_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/data".to_string());
+    let host_data = std::env::var("BURL_DOCKER_HOST_DATA_DIR").ok();
+    let host_ws = std::env::var("BURL_DOCKER_HOST_WORKSPACE_DIR").ok();
+    resolve_docker_host_path_with(path, &data_dir, host_data.as_deref(), host_ws.as_deref())
+}
+
+fn resolve_docker_host_path_with(
+    path: &std::path::Path,
+    data_dir: &str,
+    host_data: Option<&str>,
+    host_ws: Option<&str>,
+) -> PathBuf {
+    if let Some(host_data) = host_data.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(rel) = path.strip_prefix(data_dir) {
+            return PathBuf::from(host_data).join(rel);
+        }
+    }
+    if let Some(host_ws) = host_ws.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(rel) = path.strip_prefix("/workspace") {
+            return PathBuf::from(host_ws).join(rel);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_container_exec_presets_and_validates_custom_images() {
+        assert_eq!(resolve_container_exec_image("rust").unwrap(), "rust:1-bookworm");
+        assert_eq!(
+            resolve_container_exec_image("python").unwrap(),
+            "python:3.12-bookworm"
+        );
+        assert_eq!(resolve_container_exec_image("gcc").unwrap(), "gcc:14-bookworm");
+        assert_eq!(resolve_container_exec_image("node").unwrap(), "node:22-bookworm");
+        assert_eq!(
+            resolve_container_exec_image("go").unwrap(),
+            "golang:1.23-bookworm"
+        );
+        assert_eq!(
+            resolve_container_exec_image("ctr.int.techboredom.com:8443/custom/rust:1.85").unwrap(),
+            "ctr.int.techboredom.com:8443/custom/rust:1.85"
+        );
+        assert!(resolve_container_exec_image("").is_err());
+        assert!(resolve_container_exec_image("--privileged").is_err());
+        assert!(resolve_container_exec_image("rust; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn translates_container_paths_to_docker_host_paths() {
+        use std::path::Path;
+
+        assert_eq!(
+            resolve_docker_host_path_with(
+                Path::new("/data/worktrees/job-123"),
+                "/data",
+                Some("/srv/burl-data"),
+                Some("/srv/repo"),
+            ),
+            PathBuf::from("/srv/burl-data/worktrees/job-123")
+        );
+        assert_eq!(
+            resolve_docker_host_path_with(
+                Path::new("/workspace"),
+                "/data",
+                Some("/srv/burl-data"),
+                Some("/srv/repo"),
+            ),
+            PathBuf::from("/srv/repo")
+        );
+        assert_eq!(
+            resolve_docker_host_path_with(
+                Path::new("/workspace/sub"),
+                "/data",
+                None,
+                Some("/srv/repo"),
+            ),
+            PathBuf::from("/srv/repo/sub")
+        );
+        assert_eq!(
+            resolve_docker_host_path_with(Path::new("/home/alice/repo"), "/data", None, None),
+            PathBuf::from("/home/alice/repo")
+        );
     }
 }
 

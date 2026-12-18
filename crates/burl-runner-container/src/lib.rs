@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, validate_auth_subpath,
-    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
-    BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint,
-    RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
-    WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
+    resolve_docker_host_path, validate_auth_subpath, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, AuthTerminalSpec, BurlError, ContainerExecResult,
+    ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream,
+    PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec,
+    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_local::LocalWorktreeRunner;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -526,7 +527,8 @@ pub fn build_container_run_invocation(
     // Host repository `.git` directories are NEVER bind-mounted into containers;
     // ContainerRunner::provision creates a self-contained clone inside `handle.path`.
     args.push("-v".to_string());
-    args.push(format_bind_mount(&handle.path, "/workspace", relabel)?);
+    let host_ws = resolve_docker_host_path(&handle.path);
+    args.push(format_bind_mount(&host_ws, "/workspace", relabel)?);
 
     // Optional pipeline artifacts directory bind-mount — strictly scoped to the current run_id
     if let Some(ref artifacts_dir) = config.artifacts_dir {
@@ -935,6 +937,34 @@ impl JobRunner for ContainerRunner {
 
     async fn cancel(&self, job_id: Uuid) -> Result<()> {
         let bin = self.cli_bin();
+        // Clean up any ephemeral build/test containers spawned for this job
+        if let Ok(out) = scrubbed_command(bin)
+            .args([
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label=burl.dev/parent-job-id={job_id}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        {
+            for cid in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = scrubbed_command(bin)
+                    .args(["rm", "-f", cid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
         let container_name = container_name_for_job(job_id);
         let _ = Command::new(bin)
             .args(["stop", "-t", "5", &container_name])
@@ -1473,6 +1503,200 @@ impl JobRunner for ContainerRunner {
         Err(BurlError::InvalidState(format!(
             "container '{container_name}' has no routable container network IP for preview"
         )))
+    }
+
+    async fn run_ephemeral_container(
+        &self,
+        spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult> {
+        let started = std::time::Instant::now();
+        validate_container_image_ref(&spec.image)?;
+        if !spec.workspace_path.exists() {
+            return Err(BurlError::InvalidState(format!(
+                "workspace path does not exist: {}",
+                spec.workspace_path.display()
+            )));
+        }
+
+        let workdir = match spec
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            Some(rel) => {
+                let clean = normalize_lexical_rel_path(rel)?;
+                if clean == "." || clean.is_empty() {
+                    "/workspace".to_string()
+                } else {
+                    format!("/workspace/{clean}")
+                }
+            }
+            None => "/workspace".to_string(),
+        };
+
+        let container_name = format!(
+            "burl-exec-{}-{}",
+            &spec.job_id.simple().to_string()[..8],
+            &spec.exec_id.simple().to_string()[..8]
+        );
+        let pids = self.config.pids_limit.unwrap_or(DEFAULT_CONTAINER_PIDS);
+        let memory = spec
+            .memory_limit
+            .clone()
+            .or_else(|| self.config.memory_limit.clone())
+            .unwrap_or_else(|| DEFAULT_CONTAINER_MEMORY.to_string());
+        let cpus = spec
+            .cpu_limit
+            .clone()
+            .or_else(|| self.config.cpu_limit.clone())
+            .unwrap_or_else(|| DEFAULT_CONTAINER_CPUS.to_string());
+
+        let mut args = vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            container_name.clone(),
+            "--label".to_string(),
+            format!("{MANAGED_BY_LABEL}=burl"),
+            "--label".to_string(),
+            format!("burl.dev/parent-job-id={}", spec.job_id),
+            "--label".to_string(),
+            format!("burl.dev/exec-id={}", spec.exec_id),
+            "--security-opt=no-new-privileges".to_string(),
+            "--cap-drop=ALL".to_string(),
+            "--read-only".to_string(),
+            "--pids-limit".to_string(),
+            pids.to_string(),
+            "--memory".to_string(),
+            memory,
+            "--cpus".to_string(),
+            cpus,
+            "--tmpfs".to_string(),
+            "/tmp:rw,exec,size=4g".to_string(),
+        ];
+
+        if let Some(ref net) = self.config.network {
+            let trimmed = net.trim();
+            if !trimmed.is_empty() {
+                args.push("--network".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
+
+        match self.config.engine {
+            ContainerEngine::Podman => {
+                if self.config.podman_userns_keep_id {
+                    args.push("--userns=keep-id".to_string());
+                } else {
+                    args.push("--user".to_string());
+                    args.push(DEFAULT_CONTAINER_USER.to_string());
+                }
+            }
+            ContainerEngine::Docker => {
+                args.push("--user".to_string());
+                args.push(DEFAULT_CONTAINER_USER.to_string());
+            }
+        }
+
+        let host_ws = resolve_docker_host_path(&spec.workspace_path);
+        let relabel = self.config.selinux_relabel.as_deref().map(|_| "z");
+        args.push("-v".to_string());
+        args.push(format_bind_mount(&host_ws, "/workspace", relabel)?);
+        args.push("-w".to_string());
+        args.push(workdir);
+
+        for (k, v) in [
+            ("HOME", "/tmp/home"),
+            ("CARGO_HOME", "/tmp/cargo"),
+            ("PIP_CACHE_DIR", "/tmp/pip-cache"),
+            ("UV_CACHE_DIR", "/tmp/uv-cache"),
+            ("GOCACHE", "/tmp/go-cache"),
+            ("GOMODCACHE", "/tmp/go-mod"),
+            ("XDG_CACHE_HOME", "/tmp/.cache"),
+            ("XDG_CONFIG_HOME", "/tmp/.config"),
+            ("NO_COLOR", "1"),
+            ("TERM", "dumb"),
+        ] {
+            args.push("-e".to_string());
+            args.push(format!("{k}={v}"));
+        }
+
+        for (k, v) in &spec.env {
+            if validate_env_key(k).is_ok()
+                && !is_control_plane_secret_env(k)
+                && !is_blocked_child_env(k)
+                && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+                && !v.contains('\0')
+            {
+                args.push("-e".to_string());
+                args.push(format!("{k}={v}"));
+            }
+        }
+
+        args.push(spec.image.clone());
+        args.push("/bin/sh".to_string());
+        args.push("-c".to_string());
+        args.push(
+            "mkdir -p /tmp/home /tmp/cargo /tmp/pip-cache /tmp/uv-cache /tmp/.cache /tmp/.config /tmp/go-cache /tmp/go-mod && exec /bin/sh -c \"$1\""
+                .to_string(),
+        );
+        args.push("burl-exec".to_string());
+        args.push(spec.command.clone());
+
+        let timeout_dur = std::time::Duration::from_secs(spec.timeout_secs.clamp(10, 1800));
+        let mut cmd = scrubbed_command(self.cli_bin());
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let run_res = tokio::time::timeout(timeout_dur, cmd.output()).await;
+        match run_res {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                if combined.len() > 256 * 1024 {
+                    combined.truncate(256 * 1024);
+                    combined.push_str("\n… [truncated]");
+                }
+                Ok(ContainerExecResult {
+                    image: spec.image,
+                    exit_code: out.status.code().unwrap_or(1),
+                    output: combined,
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                })
+            }
+            Ok(Err(e)) => Err(BurlError::Runner(format!(
+                "failed to run ephemeral container '{}': {e}",
+                spec.image
+            ))),
+            Err(_) => {
+                let _ = scrubbed_command(self.cli_bin())
+                    .args(["rm", "-f", &container_name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                Ok(ContainerExecResult {
+                    image: spec.image,
+                    exit_code: 124,
+                    output: format!(
+                        "[burl container-exec timed out after {}s]",
+                        timeout_dur.as_secs()
+                    ),
+                    timed_out: true,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                })
+            }
+        }
     }
 }
 

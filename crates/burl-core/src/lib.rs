@@ -57,7 +57,8 @@ pub use project::{
     UploadProjectFilesResponse, UploadedProjectFile,
 };
 pub use runner::{
-    AuthTerminalSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
+    resolve_container_exec_image, resolve_docker_host_path, AuthTerminalSpec, ContainerExecResult,
+    ContainerExecSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
     PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess,
     WorkspaceHandle,
 };

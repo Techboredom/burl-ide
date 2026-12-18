@@ -89,6 +89,9 @@ enum Commands {
     Cancel(cli::CancelArgs),
     /// Attach an interactive terminal to a job's PTY, Docker/Podman container, or Kubernetes Pod shell
     Attach(cli::AttachArgs),
+    /// Spawn an ephemeral toolchain build/test container mounted on the current job's /workspace
+    #[command(alias = "sandbox")]
+    ContainerRun(cli::ContainerRunArgs),
     /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods and Docker/Podman containers)
     Worker(worker::WorkerArgs),
 }
@@ -572,6 +575,7 @@ async fn main() -> Result<()> {
         Some(Commands::Logs(a)) => cli::cmd_logs(a).await,
         Some(Commands::Cancel(a)) => cli::cmd_cancel(a).await,
         Some(Commands::Attach(a)) => cli::cmd_attach(a).await,
+        Some(Commands::ContainerRun(a)) => cli::cmd_container_run(a).await,
         Some(Commands::Worker(a)) => {
             tracing_subscriber::fmt()
                 .with_env_filter(

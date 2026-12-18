@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, validate_auth_subpath,
-    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
-    BurlError, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint,
-    RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec, RunningProcess,
-    WorkspaceHandle,
+    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
+    validate_auth_subpath, validate_container_image_ref, validate_env_key, validate_git_ref_name,
+    AuthTerminalSpec, BurlError, ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner,
+    LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState,
+    RemoteTerminal, Result, RunSpec, RunningProcess, WorkspaceHandle,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
@@ -26,8 +26,11 @@ use uuid::Uuid;
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const JOB_ID_LABEL: &str = "burl.dev/job-id";
+const PARENT_JOB_ID_LABEL: &str = "burl.dev/parent-job-id";
+const EXEC_ID_LABEL: &str = "burl.dev/exec-id";
 const WORKSPACE_MOUNT_PATH: &str = "/workspace";
 const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTAINER_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct K8sRunnerConfig {
@@ -633,6 +636,208 @@ fn auth_pod_name(session_id: Uuid) -> String {
     format!("burl-auth-{short}")
 }
 
+fn ephemeral_exec_pod_name(job_id: Uuid, exec_id: Uuid) -> String {
+    let j = &job_id.simple().to_string()[..8];
+    let e = &exec_id.simple().to_string()[..8];
+    format!("burl-exec-{j}-{e}")
+}
+
+/// Pure builder for an ephemeral build/test Pod that shares the parent job's RWX PVC `/workspace`
+/// subpath, runs hardened non-root (UID 10001) with writable `/tmp` toolchain caches, and receives
+/// zero K8s RBAC, zero LLM secrets, and zero job-exec tokens.
+fn build_ephemeral_container_pod_spec(
+    config: &K8sRunnerConfig,
+    spec: &ContainerExecSpec,
+) -> Result<Pod> {
+    let pvc = config
+        .pvc_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BurlError::InvalidState(
+                "spawning ephemeral build/test Pods in Kubernetes requires a shared RWX PVC (configure BURL_K8S_PVC_NAME)"
+                    .to_string(),
+            )
+        })?;
+
+    validate_container_image_ref(&spec.image)?;
+
+    let working_dir = match spec
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(rel) => {
+            let clean = normalize_lexical_rel_path(rel)?;
+            if clean == "." || clean.is_empty() {
+                WORKSPACE_MOUNT_PATH.to_string()
+            } else {
+                format!("{WORKSPACE_MOUNT_PATH}/{clean}")
+            }
+        }
+        None => WORKSPACE_MOUNT_PATH.to_string(),
+    };
+
+    let pod_name = ephemeral_exec_pod_name(spec.job_id, spec.exec_id);
+    let mut labels = BTreeMap::new();
+    labels.insert(MANAGED_BY_LABEL.to_string(), "burl".to_string());
+    // Reuse `agent-job` component label so `burl-agent-isolation` NetworkPolicy applies identically.
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "agent-job".to_string(),
+    );
+    // Intentionally use `parent-job-id` (NOT `burl.dev/job-id`) so startup reconcile() ignores ephemeral exec pods.
+    labels.insert(PARENT_JOB_ID_LABEL.to_string(), spec.job_id.to_string());
+    labels.insert(EXEC_ID_LABEL.to_string(), spec.exec_id.to_string());
+
+    let default_env: &[(&str, &str)] = &[
+        ("HOME", "/tmp/home"),
+        ("CARGO_HOME", "/tmp/cargo"),
+        ("PIP_CACHE_DIR", "/tmp/pip-cache"),
+        ("UV_CACHE_DIR", "/tmp/uv-cache"),
+        ("GOCACHE", "/tmp/go-cache"),
+        ("GOMODCACHE", "/tmp/go-mod"),
+        ("XDG_CACHE_HOME", "/tmp/.cache"),
+        ("XDG_CONFIG_HOME", "/tmp/.config"),
+        ("npm_config_cache", "/tmp/npm-cache"),
+        ("NO_COLOR", "1"),
+        ("TERM", "dumb"),
+        ("BURL_WORKSPACE_DIR", WORKSPACE_MOUNT_PATH),
+    ];
+
+    let mut env_map: BTreeMap<String, String> = default_env
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+
+    for (k, v) in &spec.env {
+        if validate_env_key(k).is_ok()
+            && !is_control_plane_secret_env(k)
+            && !is_blocked_child_env(k)
+            && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+            && !v.contains('\0')
+        {
+            env_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    let env_vars: Vec<EnvVar> = env_map
+        .into_iter()
+        .map(|(name, value)| EnvVar {
+            name,
+            value: Some(value),
+            ..Default::default()
+        })
+        .collect();
+
+    let cpu_lim = spec
+        .cpu_limit
+        .as_deref()
+        .map(|v| validate_k8s_quantity(v, &config.cpu_limit))
+        .unwrap_or_else(|| config.cpu_limit.clone());
+    let mem_lim = spec
+        .memory_limit
+        .as_deref()
+        .map(|v| validate_k8s_quantity(v, &config.memory_limit))
+        .unwrap_or_else(|| config.memory_limit.clone());
+
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_string(), Quantity(config.cpu_request.clone()));
+    requests.insert("memory".to_string(), Quantity(config.memory_request.clone()));
+    let mut limits = BTreeMap::new();
+    limits.insert("cpu".to_string(), Quantity(cpu_lim));
+    limits.insert("memory".to_string(), Quantity(mem_lim));
+
+    let shell_wrapper =
+        "mkdir -p /tmp/home /tmp/cargo /tmp/pip-cache /tmp/uv-cache /tmp/.cache /tmp/.config /tmp/go-cache /tmp/go-mod /tmp/npm-cache && exec /bin/sh -c \"$1\"";
+
+    let container = Container {
+        name: "runner".to_string(),
+        image: Some(spec.image.clone()),
+        image_pull_policy: Some(config.image_pull_policy.clone()),
+        command: Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            shell_wrapper.to_string(),
+            "burl-exec".to_string(),
+            spec.command.clone(),
+        ]),
+        working_dir: Some(working_dir),
+        env: Some(env_vars),
+        // Never mount LLM API secrets into ephemeral build/test pods
+        env_from: None,
+        security_context: Some(hardened_container_security_context()),
+        resources: Some(ResourceRequirements {
+            requests: Some(requests),
+            limits: Some(limits),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "workspace".to_string(),
+                mount_path: WORKSPACE_MOUNT_PATH.to_string(),
+                sub_path: Some(workspace_subpath_for_job(spec.job_id)),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: "tmp".to_string(),
+                mount_path: "/tmp".to_string(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    };
+
+    Ok(Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name),
+            namespace: Some(config.namespace.clone()),
+            labels: Some(labels),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            restart_policy: Some("Never".to_string()),
+            active_deadline_seconds: Some(spec.timeout_secs.clamp(10, 1800) as i64),
+            service_account_name: config.service_account.clone(),
+            automount_service_account_token: Some(false),
+            security_context: Some(PodSecurityContext {
+                run_as_non_root: Some(true),
+                run_as_user: Some(10001),
+                run_as_group: Some(10001),
+                fs_group: Some(10001),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            containers: vec![container],
+            volumes: Some(vec![
+                Volume {
+                    name: "workspace".to_string(),
+                    persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                        claim_name: pvc.to_string(),
+                        read_only: Some(false),
+                    }),
+                    ..Default::default()
+                },
+                Volume {
+                    name: "tmp".to_string(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity("4Gi".to_string())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
 /// Pure builder for an ephemeral interactive provider-auth CLI login Pod backed by the shared PVC.
 fn build_auth_login_pod_spec(config: &K8sRunnerConfig, spec: &AuthTerminalSpec) -> Result<Pod> {
     let auth_pvc = config
@@ -910,6 +1115,18 @@ impl JobRunner for K8sPodRunner {
 
     async fn cancel(&self, job_id: Uuid) -> Result<()> {
         let pods = self.pods_api();
+        // Best-effort cleanup of any ephemeral build/test pods spawned by this job
+        let child_lp = ListParams::default().labels(&format!(
+            "{MANAGED_BY_LABEL}=burl,{PARENT_JOB_ID_LABEL}={job_id}"
+        ));
+        if let Ok(children) = pods.list(&child_lp).await {
+            for child in children.items {
+                if let Some(name) = child.metadata.name {
+                    let _ = pods.delete(&name, &DeleteParams::default()).await;
+                }
+            }
+        }
+
         let pod_name = pod_name_for_job(job_id);
         match pods.delete(&pod_name, &DeleteParams::default()).await {
             Ok(_) => {
@@ -1342,6 +1559,147 @@ impl JobRunner for K8sPodRunner {
             ))
         })?;
         Ok(PreviewEndpoint::PodIp(ip))
+    }
+
+    async fn run_ephemeral_container(
+        &self,
+        spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult> {
+        let started = std::time::Instant::now();
+        let pods = self.pods_api();
+        let pod = build_ephemeral_container_pod_spec(&self.config, &spec)?;
+        let pod_name = pod
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| ephemeral_exec_pod_name(spec.job_id, spec.exec_id));
+
+        info!(
+            job_id = %spec.job_id,
+            exec_id = %spec.exec_id,
+            pod = %pod_name,
+            image = %spec.image,
+            "spawning ephemeral build/test Kubernetes Pod"
+        );
+
+        pods.create(&PostParams::default(), &pod)
+            .await
+            .map_err(|e| {
+                BurlError::Runner(format!(
+                    "failed to create ephemeral pod '{pod_name}' ({}): {e}",
+                    spec.image
+                ))
+            })?;
+
+        let timeout_dur = Duration::from_secs(spec.timeout_secs.clamp(10, 1800));
+        let deadline = tokio::time::Instant::now() + timeout_dur;
+        let mut timed_out = false;
+        let mut exit_code: i32 = -1;
+        let mut failure_reason: Option<String> = None;
+
+        // Poll until container finishes or deadline elapses
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = true;
+                exit_code = 124;
+                break;
+            }
+            let current = match pods.get(&pod_name).await {
+                Ok(p) => p,
+                Err(e) => {
+                    failure_reason = Some(format!("failed to inspect pod '{pod_name}': {e}"));
+                    break;
+                }
+            };
+
+            if let Some(status) = &current.status {
+                if let Some(c_statuses) = &status.container_statuses {
+                    if let Some(cs) = c_statuses.iter().find(|c| c.name == "runner") {
+                        if let Some(term) = cs.state.as_ref().and_then(|s| s.terminated.as_ref()) {
+                            exit_code = term.exit_code;
+                            if term.exit_code != 0 {
+                                failure_reason = term.message.clone().or_else(|| term.reason.clone());
+                            }
+                            break;
+                        }
+                        if let Some(wait) = cs.state.as_ref().and_then(|s| s.waiting.as_ref()) {
+                            let reason = wait.reason.as_deref().unwrap_or("");
+                            if matches!(
+                                reason,
+                                "ErrImagePull"
+                                    | "ImagePullBackOff"
+                                    | "InvalidImageName"
+                                    | "CreateContainerConfigError"
+                                    | "CreateContainerError"
+                            ) {
+                                exit_code = 125;
+                                failure_reason = Some(format!(
+                                    "{reason}: {}",
+                                    wait.message.as_deref().unwrap_or("failed to start container")
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                match status.phase.as_deref() {
+                    Some("Succeeded") => {
+                        exit_code = 0;
+                        break;
+                    }
+                    Some("Failed") => {
+                        if status.reason.as_deref() == Some("DeadlineExceeded") {
+                            timed_out = true;
+                            exit_code = 124;
+                        } else {
+                            exit_code = 1;
+                            failure_reason =
+                                status.message.clone().or_else(|| status.reason.clone());
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        // Collect container logs before deleting the ephemeral Pod
+        let log_params = LogParams {
+            container: Some("runner".to_string()),
+            limit_bytes: Some(MAX_CONTAINER_EXEC_OUTPUT_BYTES as i64),
+            ..Default::default()
+        };
+        let mut output = pods
+            .logs(&pod_name, &log_params)
+            .await
+            .unwrap_or_default();
+
+        if output.trim().is_empty() {
+            if let Some(reason) = failure_reason {
+                output = reason;
+            }
+        }
+        if timed_out {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[burl container-exec timed out after {}s]",
+                timeout_dur.as_secs()
+            ));
+        }
+
+        // Always delete ephemeral Pod cleanly
+        let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+
+        Ok(ContainerExecResult {
+            image: spec.image,
+            exit_code,
+            output,
+            timed_out,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -1831,6 +2189,74 @@ mod tests {
         assert_eq!(lc.name, "auth");
         assert!(lc.volume_mounts.as_ref().unwrap().iter().any(|m| {
             m.mount_path == "/burl-auth" && m.sub_path.as_deref() == Some("provider-auth/shared")
+        }));
+    }
+
+    #[test]
+    fn builds_hardened_ephemeral_container_exec_pod_sharing_job_pvc_subpath() {
+        let job_id = Uuid::new_v4();
+        let exec_id = Uuid::new_v4();
+        let spec = ContainerExecSpec {
+            job_id,
+            exec_id,
+            image: "rust:1-bookworm".to_string(),
+            command: "cargo test".to_string(),
+            workdir: Some("crates/demo".to_string()),
+            workspace_path: PathBuf::from("/workspace"),
+            env: HashMap::from([
+                ("RUST_BACKTRACE".to_string(), "1".to_string()),
+                ("BURL_JOB_EXEC_TOKEN".to_string(), "secret-should-strip".to_string()),
+                ("BURL_TOKEN".to_string(), "admin-should-strip".to_string()),
+            ]),
+            timeout_secs: 300,
+            cpu_limit: Some("4".to_string()),
+            memory_limit: Some("4Gi".to_string()),
+        };
+
+        // Requires PVC
+        assert!(build_ephemeral_container_pod_spec(&K8sRunnerConfig::default(), &spec).is_err());
+
+        let cfg = K8sRunnerConfig {
+            namespace: "burl".to_string(),
+            pvc_name: Some("burl-workspaces-pvc".to_string()),
+            service_account: Some("burl-agent".to_string()),
+            ..Default::default()
+        };
+        let pod = build_ephemeral_container_pod_spec(&cfg, &spec).unwrap();
+        let labels = pod.metadata.labels.as_ref().unwrap();
+        // Uses parent-job-id (NOT job-id) so reconcile() ignores ephemeral exec pods
+        assert!(labels.get(JOB_ID_LABEL).is_none());
+        assert_eq!(
+            labels.get(PARENT_JOB_ID_LABEL).map(String::as_str),
+            Some(job_id.to_string().as_str())
+        );
+        assert_eq!(
+            labels.get("app.kubernetes.io/component").map(String::as_str),
+            Some("agent-job")
+        );
+
+        let pod_spec = pod.spec.as_ref().unwrap();
+        assert_eq!(pod_spec.automount_service_account_token, Some(false));
+        let c = &pod_spec.containers[0];
+        assert_eq!(c.image.as_deref(), Some("rust:1-bookworm"));
+        assert_eq!(c.working_dir.as_deref(), Some("/workspace/crates/demo"));
+        assert!(c.env_from.is_none());
+        let env_names: Vec<&str> = c
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(env_names.contains(&"CARGO_HOME"));
+        assert!(env_names.contains(&"RUST_BACKTRACE"));
+        assert!(!env_names.contains(&"BURL_JOB_EXEC_TOKEN"));
+        assert!(!env_names.contains(&"BURL_TOKEN"));
+
+        let mounts = c.volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|m| {
+            m.mount_path == "/workspace"
+                && m.sub_path.as_deref() == Some(&workspace_subpath_for_job(job_id))
         }));
     }
 }
