@@ -11,8 +11,10 @@ import {
   Cpu,
   FileDiff,
   FolderGit2,
+  FolderKanban,
   GitBranch,
   GitFork,
+  GitMerge,
   Globe,
   KeyRound,
   Lock,
@@ -42,6 +44,7 @@ import {
 } from "lucide-react";
 import { api, UnauthorizedError } from "./api";
 import { AnalyticsPane } from "./components/AnalyticsPane";
+import { ApplyToProjectModal } from "./components/ApplyToProjectModal";
 import { ArenaPane } from "./components/ArenaPane";
 import { AuditTrailPane } from "./components/AuditTrailPane";
 import { BurlAppIcon, BurlLockup, BurlMark, BurlWordmark } from "./components/BurlBrand";
@@ -56,6 +59,7 @@ import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
 import { PipelinesPane } from "./components/PipelinesPane";
 import { PreviewPane } from "./components/PreviewPane";
+import { ProjectsView } from "./components/ProjectsView";
 import { RepoExplorerView } from "./components/RepoExplorerView";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
 import { roleBadgeClass } from "./components/TeamAndAuditTab";
@@ -71,6 +75,8 @@ import {
   type Job,
   type JobStatus,
   type MeResponse,
+  type ProjectSummary,
+  type ProjectTask,
   type RewindJobRequest,
   type ServerInfo,
   type TurnCheckpointInfo,
@@ -212,16 +218,30 @@ export function App() {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
   const [workspaceMode, setWorkspaceMode] = useState<
-    "jobs" | "explorer" | "pipelines" | "arena" | "analytics"
+    "projects" | "jobs" | "explorer" | "pipelines" | "arena" | "analytics"
   >(() => {
     const params = new URLSearchParams(window.location.search);
     const v = params.get("view");
+    if (v === "projects") return "projects";
     if (v === "explorer" || v === "repos" || v === "files") return "explorer";
     if (v === "pipelines") return "pipelines";
     if (v === "arena") return "arena";
     if (v === "analytics") return "analytics";
     return "jobs";
   });
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("project");
+  });
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [groupByProject, setGroupByProject] = useState<boolean>(false);
+  const [initialJobProject, setInitialJobProject] = useState<{
+    projectId: string;
+    task: ProjectTask | null;
+  } | null>(null);
+  const [applyJobModalOpen, setApplyJobModalOpen] = useState(false);
+  const [applyNotice, setApplyNotice] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("job");
@@ -353,15 +373,17 @@ export function App() {
     try {
       const h = await api.health().catch(() => null);
       if (h) setHealthInfo(h);
-      const [meRes, info, presetList, serverTemplates] = await Promise.all([
+      const [meRes, info, presetList, serverTemplates, projectList] = await Promise.all([
         api.me(),
         api.info(),
         api.agents(),
         api.listMyTemplates().catch(() => [] as UserJobTemplate[]),
+        api.listProjects().catch(() => [] as ProjectSummary[]),
       ]);
       setMe(meRes);
       setServerInfo(info);
       setAgents(presetList);
+      setProjects(projectList);
       if (serverTemplates.length > 0) {
         const mapped = serverTemplates.map(serverTemplateToLocal);
         setTemplates(mapped);
@@ -570,6 +592,24 @@ export function App() {
 
   const currentUserId = me?.user.user_id ?? null;
 
+  const projectsById = useMemo(() => {
+    const m = new Map<string, ProjectSummary>();
+    for (const p of projects) m.set(p.id, p);
+    return m;
+  }, [projects]);
+
+  const reloadProjects = async (preferredId?: string | null) => {
+    try {
+      const list = await api.listProjects();
+      setProjects(list);
+      if (preferredId !== undefined) {
+        setSelectedProjectId(preferredId);
+      }
+    } catch {
+      // ignore background refresh error
+    }
+  };
+
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return jobs.filter((job) => {
@@ -584,16 +624,43 @@ export function App() {
       if (ownerFilter === "team" && currentUserId && job.created_by === currentUserId) {
         return false;
       }
+      if (projectFilter === "none" && job.project_id) return false;
+      if (projectFilter !== "all" && projectFilter !== "none" && job.project_id !== projectFilter) {
+        return false;
+      }
       if (!q) return true;
+      const projName = job.project_id ? projectsById.get(job.project_id)?.name ?? "" : "";
       return (
         job.title.toLowerCase().includes(q) ||
         job.prompt.toLowerCase().includes(q) ||
         job.repo_path.toLowerCase().includes(q) ||
         job.agent.toLowerCase().includes(q) ||
+        projName.toLowerCase().includes(q) ||
         (job.created_by_name ?? "").toLowerCase().includes(q)
       );
     });
-  }, [jobs, filterTab, ownerFilter, currentUserId, searchQuery]);
+  }, [jobs, filterTab, ownerFilter, projectFilter, projectsById, currentUserId, searchQuery]);
+
+  const groupedJobs = useMemo(() => {
+    if (!groupByProject) return null;
+    const groups = new Map<string, { id: string | null; name: string; jobs: Job[] }>();
+    for (const j of filteredJobs) {
+      const pid = j.project_id ?? null;
+      const key = pid ?? "__standalone__";
+      const label = pid ? projectsById.get(pid)?.name ?? "Project" : "Standalone Jobs";
+      let grp = groups.get(key);
+      if (!grp) {
+        grp = { id: pid, name: label, jobs: [] };
+        groups.set(key, grp);
+      }
+      grp.jobs.push(j);
+    }
+    return Array.from(groups.values()).sort((a, b) => {
+      if (a.id === null) return 1;
+      if (b.id === null) return -1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [filteredJobs, groupByProject, projectsById]);
 
   // Deduplicate presence per user+surface for crisp header chips
   const uniqueParticipants = useMemo(() => {
@@ -1289,6 +1356,23 @@ export function App() {
             <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
               <button
                 type="button"
+                onClick={() => setWorkspaceMode("projects")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "projects"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <FolderKanban className="h-3.5 w-3.5" />
+                <span>Projects</span>
+                {projects.length > 0 && (
+                  <span className="rounded bg-zinc-900 px-1 font-mono text-[10px] text-zinc-400">
+                    {projects.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setWorkspaceMode("jobs")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "jobs"
@@ -1509,11 +1593,35 @@ export function App() {
       </header>
 
       {/* Main Split Workspace */}
-      {workspaceMode === "explorer" ? (
+      {workspaceMode === "projects" ? (
+        <ProjectsView
+          me={me}
+          agents={agents}
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          onSelectProject={setSelectedProjectId}
+          onProjectsChanged={reloadProjects}
+          onOpenJob={(jobId) => {
+            setSelectedJobId(jobId);
+            setWorkspaceMode("jobs");
+          }}
+          onLaunchJobForProject={(project, task) => {
+            setInitialTemplate(null);
+            setInitialJobRepo(null);
+            setInitialJobProject({ projectId: project.id, task: task ?? null });
+            setNewJobOpen(true);
+          }}
+          onOpenPipelines={() => setWorkspaceMode("pipelines")}
+          onOpenArena={() => setWorkspaceMode("arena")}
+          onOpenGitAuthSettings={() => openSettingsTab("git-auth")}
+          liveJobs={jobs}
+        />
+      ) : workspaceMode === "explorer" ? (
         <RepoExplorerView
           me={me}
           onLaunchJob={(repoPath, baseBranch) => {
             setInitialTemplate(null);
+            setInitialJobProject(null);
             setInitialJobRepo({ repoPath, baseBranch: baseBranch ?? null });
             setNewJobOpen(true);
           }}
@@ -1523,6 +1631,7 @@ export function App() {
         <PipelinesPane
           me={me}
           serverInfo={serverInfo}
+          projects={projects}
           onOpenJob={(jobId) => {
             setSelectedJobId(jobId);
             setWorkspaceMode("jobs");
@@ -1534,6 +1643,7 @@ export function App() {
           me={me}
           serverInfo={serverInfo}
           agents={agents}
+          projects={projects}
           onOpenJob={(jobId, tab) => {
             setSelectedJobId(jobId);
             if (tab === "diff") {
@@ -1609,6 +1719,36 @@ export function App() {
                 </button>
               ))}
             </div>
+            {projects.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={projectFilter}
+                  onChange={(e) => setProjectFilter(e.target.value)}
+                  className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 focus:border-amber-500/60 focus:outline-none"
+                  title="Filter jobs by project"
+                >
+                  <option value="all">All Projects</option>
+                  <option value="none">Standalone Only</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setGroupByProject((v) => !v)}
+                  className={`shrink-0 rounded-md border px-2 py-1 text-[10px] font-medium transition ${
+                    groupByProject
+                      ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                  title="Group jobs by project"
+                >
+                  Group
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Job cards */}
@@ -1621,11 +1761,60 @@ export function App() {
                   Launch a long-running agent job to monitor its live event stream.
                 </p>
               </div>
+            ) : groupedJobs ? (
+              groupedJobs.map((grp) => (
+                <div key={grp.id ?? "__standalone__"} className="space-y-1 pb-2">
+                  <div className="flex items-center justify-between px-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    <span className="inline-flex items-center gap-1 truncate">
+                      <FolderKanban className="h-3 w-3 text-amber-400/80" />
+                      {grp.name}
+                    </span>
+                    <span className="font-mono">{grp.jobs.length}</span>
+                  </div>
+                  {grp.jobs.map((job) => {
+                    const selected = job.id === selectedJobId;
+                    const totalTok = job.input_tokens + job.output_tokens;
+                    const cost = formatCost(job.estimated_cost_usd);
+                    return (
+                      <button
+                        key={job.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedJobId(job.id);
+                          setMobileSidebarOpen(false);
+                        }}
+                        className={`w-full rounded-lg border p-2.5 text-left transition ${
+                          selected
+                            ? "border-amber-500/60 bg-zinc-800/80 shadow-sm"
+                            : "border-transparent bg-zinc-900/60 hover:border-zinc-800 hover:bg-zinc-900"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="line-clamp-1 text-xs font-medium text-zinc-100">
+                            {job.title}
+                          </span>
+                          <StatusBadge status={job.status} compact />
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-500">
+                          <span className="font-mono text-amber-300/90">
+                            {agentDisplayName(job.agent, job.runtime_plugin_id)}
+                          </span>
+                          <span>
+                            {totalTok > 0 ? `${formatTokens(totalTok)} tok${cost ? ` · ${cost}` : ""} · ` : ""}
+                            {formatRelativeTime(job.created_at, nowMs)}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
             ) : (
               filteredJobs.map((job) => {
                 const selected = job.id === selectedJobId;
                 const totalTok = job.input_tokens + job.output_tokens;
                 const cost = formatCost(job.estimated_cost_usd);
+                const jobProject = job.project_id ? projectsById.get(job.project_id) : undefined;
                 return (
                   <button
                     key={job.id}
@@ -1648,6 +1837,12 @@ export function App() {
                     </div>
 
                     <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-400">
+                      {jobProject && (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                          <FolderKanban className="h-2.5 w-2.5 shrink-0" />
+                          <span className="max-w-[110px] truncate">{jobProject.name}</span>
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1 font-mono text-amber-300/90">
                         <Cpu className="h-3 w-3" />
                         {agentDisplayName(job.agent, job.runtime_plugin_id)}
@@ -1732,6 +1927,14 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setWorkspaceMode("projects")}
+                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-semibold text-zinc-200 hover:border-amber-500/50 hover:bg-zinc-800"
+                >
+                  <FolderKanban className="h-4 w-4 text-amber-400" />
+                  Open Projects
+                </button>
+                <button
+                  type="button"
                   onClick={() => setWorkspaceMode("explorer")}
                   className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-semibold text-zinc-200 hover:border-amber-500/50 hover:bg-zinc-800"
                 >
@@ -1751,6 +1954,20 @@ export function App() {
                         {selectedJob.title}
                       </h1>
                       <StatusBadge status={selectedJob.status} />
+                      {selectedJob.project_id && projectsById.get(selectedJob.project_id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedProjectId(selectedJob.project_id ?? null);
+                            setWorkspaceMode("projects");
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20"
+                          title="Open parent project"
+                        >
+                          <FolderKanban className="h-3 w-3" />
+                          {projectsById.get(selectedJob.project_id)!.name}
+                        </button>
+                      )}
                       {selectedJob.visibility === "private" && (
                         <span
                           className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-300"
@@ -1896,6 +2113,19 @@ export function App() {
                       )
                     ) : (
                       <>
+                        {canCreateJobs &&
+                          selectedJob.project_id &&
+                          projectsById.get(selectedJob.project_id) && (
+                            <button
+                              type="button"
+                              onClick={() => setApplyJobModalOpen(true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+                              title="Merge this job's branch changes back into the project"
+                            >
+                              <GitMerge className="h-3.5 w-3.5" />
+                              Apply to Project
+                            </button>
+                          )}
                         {canCreateJobs && (
                           <button
                             type="button"
@@ -2155,17 +2385,48 @@ export function App() {
           initialTemplate={initialTemplate}
           initialRepoPath={initialJobRepo?.repoPath}
           initialBaseBranch={initialJobRepo?.baseBranch}
+          projects={projects}
+          initialProjectId={initialJobProject?.projectId ?? null}
+          initialTask={initialJobProject?.task ?? null}
           onSaveTemplate={handleSaveTemplate}
           onClose={() => {
             setNewJobOpen(false);
             setInitialJobRepo(null);
+            setInitialJobProject(null);
           }}
           onSubmit={async (req) => {
             await handleCreateJob(req);
             setInitialJobRepo(null);
+            setInitialJobProject(null);
+            void reloadProjects();
             setWorkspaceMode("jobs");
           }}
         />
+      )}
+
+      {/* Apply Job to Project Modal (from Jobs view) */}
+      <ApplyToProjectModal
+        open={applyJobModalOpen}
+        project={
+          selectedJob?.project_id ? projectsById.get(selectedJob.project_id) ?? null : null
+        }
+        job={selectedJob ?? null}
+        onClose={() => setApplyJobModalOpen(false)}
+        onApplied={(res) => {
+          setApplyNotice(res.summary);
+          window.setTimeout(() => setApplyNotice(null), 5000);
+          void reloadProjects();
+        }}
+      />
+
+      {applyNotice && (
+        <div className="fixed bottom-4 right-4 z-50 flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/95 px-3.5 py-2 text-xs text-emerald-200 shadow-xl">
+          <Check className="h-3.5 w-3.5 text-emerald-400" />
+          <span>{applyNotice}</span>
+          <button type="button" onClick={() => setApplyNotice(null)} className="ml-1 text-emerald-400 hover:text-white">
+            <X className="h-3 w-3" />
+          </button>
+        </div>
       )}
     </div>
   );

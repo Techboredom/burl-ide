@@ -9,8 +9,8 @@ pub async fn sqlite_create_comparison(pool: &SqlitePool, cmp: &JobComparison) ->
         r#"
         INSERT INTO job_comparisons (
             id, title, prompt, repo_path, base_branch, winner_job_id,
-            created_by, created_by_name, visibility, created_at, resolved_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            created_by, created_by_name, visibility, created_at, resolved_at, project_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
         "#,
     )
     .bind(cmp.id.to_string())
@@ -24,6 +24,7 @@ pub async fn sqlite_create_comparison(pool: &SqlitePool, cmp: &JobComparison) ->
     .bind(cmp.visibility.as_str())
     .bind(cmp.created_at.to_rfc3339())
     .bind(cmp.resolved_at.map(|t| t.to_rfc3339()))
+    .bind(cmp.project_id.map(|u| u.to_string()))
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("sqlite create_comparison failed: {e}")))?;
@@ -34,7 +35,7 @@ pub async fn sqlite_get_comparison(pool: &SqlitePool, id: Uuid) -> Result<Option
     let row = sqlx::query(
         r#"
         SELECT id, title, prompt, repo_path, base_branch, winner_job_id,
-               created_by, created_by_name, visibility, created_at, resolved_at
+               created_by, created_by_name, visibility, created_at, resolved_at, project_id
         FROM job_comparisons
         WHERE id = ?1
         "#,
@@ -50,7 +51,7 @@ pub async fn sqlite_list_comparisons(pool: &SqlitePool) -> Result<Vec<JobCompari
     let rows = sqlx::query(
         r#"
         SELECT id, title, prompt, repo_path, base_branch, winner_job_id,
-               created_by, created_by_name, visibility, created_at, resolved_at
+               created_by, created_by_name, visibility, created_at, resolved_at, project_id
         FROM job_comparisons
         ORDER BY created_at DESC
         "#,
@@ -100,8 +101,8 @@ pub async fn pg_create_comparison(pool: &PgPool, cmp: &JobComparison) -> Result<
         r#"
         INSERT INTO job_comparisons (
             id, title, prompt, repo_path, base_branch, winner_job_id,
-            created_by, created_by_name, visibility, created_at, resolved_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            created_by, created_by_name, visibility, created_at, resolved_at, project_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         "#,
     )
     .bind(cmp.id.to_string())
@@ -115,6 +116,7 @@ pub async fn pg_create_comparison(pool: &PgPool, cmp: &JobComparison) -> Result<
     .bind(cmp.visibility.as_str())
     .bind(cmp.created_at.to_rfc3339())
     .bind(cmp.resolved_at.map(|t| t.to_rfc3339()))
+    .bind(cmp.project_id.map(|u| u.to_string()))
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("postgres create_comparison failed: {e}")))?;
@@ -125,7 +127,7 @@ pub async fn pg_get_comparison(pool: &PgPool, id: Uuid) -> Result<Option<JobComp
     let row = sqlx::query(
         r#"
         SELECT id, title, prompt, repo_path, base_branch, winner_job_id,
-               created_by, created_by_name, visibility, created_at, resolved_at
+               created_by, created_by_name, visibility, created_at, resolved_at, project_id
         FROM job_comparisons
         WHERE id = $1
         "#,
@@ -141,7 +143,7 @@ pub async fn pg_list_comparisons(pool: &PgPool) -> Result<Vec<JobComparison>> {
     let rows = sqlx::query(
         r#"
         SELECT id, title, prompt, repo_path, base_branch, winner_job_id,
-               created_by, created_by_name, visibility, created_at, resolved_at
+               created_by, created_by_name, visibility, created_at, resolved_at, project_id
         FROM job_comparisons
         ORDER BY created_at DESC
         "#,
@@ -214,6 +216,7 @@ fn sqlite_row_to_comparison(row: sqlx::sqlite::SqliteRow) -> Result<JobCompariso
         visibility: JobVisibility::from_str(&vis_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         resolved_at: resolved_str.as_deref().map(parse_dt).transpose()?,
+        project_id: parse_opt_uuid(row.try_get("project_id").ok().flatten()),
     })
 }
 
@@ -235,5 +238,6 @@ fn pg_row_to_comparison(row: sqlx::postgres::PgRow) -> Result<JobComparison> {
         visibility: JobVisibility::from_str(&vis_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         resolved_at: resolved_str.as_deref().map(parse_dt).transpose()?,
+        project_id: parse_opt_uuid(row.try_get("project_id").ok().flatten()),
     })
 }

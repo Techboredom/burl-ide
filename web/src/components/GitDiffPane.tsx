@@ -35,6 +35,7 @@ import type {
 interface Props {
   jobId?: string;
   repoId?: string;
+  projectId?: string;
   readOnly?: boolean;
   jobTitle?: string;
   canSendReview?: boolean;
@@ -214,6 +215,7 @@ function buildSplitRows(parsed: DiffLine[]): SplitRow[] {
 export function GitDiffPane({
   jobId,
   repoId,
+  projectId,
   readOnly = false,
   jobTitle,
   canSendReview = false,
@@ -222,8 +224,13 @@ export function GitDiffPane({
   refreshNonce = 0,
 }: Props) {
   const target = useMemo<WorkspaceScope>(
-    () => (repoId ? { kind: "repo", id: repoId } : { kind: "job", id: jobId ?? "" }),
-    [jobId, repoId]
+    () =>
+      projectId
+        ? { kind: "project", id: projectId }
+        : repoId
+          ? { kind: "repo", id: repoId }
+          : { kind: "job", id: jobId ?? "" },
+    [jobId, repoId, projectId]
   );
   const targetKey = `${target.kind}:${target.id}`;
   const [status, setStatus] = useState<GitStatusResponse | null>(null);

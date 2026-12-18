@@ -45,6 +45,10 @@ fn sqlite_row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Result<(Pipeline, Op
         created_at: parse_dt(&row.get::<String, _>("created_at"))?,
         updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
         last_run_at: parse_opt_dt(row.get("last_run_at"))?,
+        project_id: parse_opt_uuid(
+            row.try_get::<Option<String>, _>("project_id").ok().flatten(),
+            "pipeline.project_id",
+        )?,
     };
     Ok((pipeline, webhook_secret_enc))
 }
@@ -77,6 +81,10 @@ fn pg_row_to_pipeline(row: &sqlx::postgres::PgRow) -> Result<(Pipeline, Option<S
         created_at: parse_dt(&row.get::<String, _>("created_at"))?,
         updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
         last_run_at: parse_opt_dt(row.get("last_run_at"))?,
+        project_id: parse_opt_uuid(
+            row.try_get::<Option<String>, _>("project_id").ok().flatten(),
+            "pipeline.project_id",
+        )?,
     };
     Ok((pipeline, webhook_secret_enc))
 }
@@ -333,12 +341,12 @@ pub async fn sqlite_upsert_pipeline(
             id, name, description, repo_path, base_branch, source_path,
             definition_json, yaml_source, schedule_cron, schedule_enabled, next_run_at,
             webhook_enabled, webhook_secret_enc, visibility,
-            created_by, created_by_name, created_at, updated_at, last_run_at
+            created_by, created_by_name, created_at, updated_at, last_run_at, project_id
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18, ?19
+            ?15, ?16, ?17, ?18, ?19, ?21
         )
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
@@ -355,7 +363,8 @@ pub async fn sqlite_upsert_pipeline(
             webhook_secret_enc = CASE WHEN ?20 = 1 THEN excluded.webhook_secret_enc ELSE pipelines.webhook_secret_enc END,
             visibility = excluded.visibility,
             updated_at = excluded.updated_at,
-            last_run_at = COALESCE(excluded.last_run_at, pipelines.last_run_at)
+            last_run_at = COALESCE(excluded.last_run_at, pipelines.last_run_at),
+            project_id = excluded.project_id
         "#,
     )
     .bind(pipeline.id.to_string())
@@ -382,6 +391,7 @@ pub async fn sqlite_upsert_pipeline(
     .bind(pipeline.updated_at.to_rfc3339())
     .bind(pipeline.last_run_at.map(|d| d.to_rfc3339()))
     .bind(update_secret_flag)
+    .bind(pipeline.project_id.map(|u| u.to_string()))
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("upsert pipeline failed: {e}")))?;
@@ -852,12 +862,12 @@ pub async fn pg_upsert_pipeline(
             id, name, description, repo_path, base_branch, source_path,
             definition_json, yaml_source, schedule_cron, schedule_enabled, next_run_at,
             webhook_enabled, webhook_secret_enc, visibility,
-            created_by, created_by_name, created_at, updated_at, last_run_at
+            created_by, created_by_name, created_at, updated_at, last_run_at, project_id
         ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11,
             $12, $13, $14,
-            $15, $16, $17, $18, $19
+            $15, $16, $17, $18, $19, $21
         )
         ON CONFLICT(id) DO UPDATE SET
             name = EXCLUDED.name,
@@ -874,7 +884,8 @@ pub async fn pg_upsert_pipeline(
             webhook_secret_enc = CASE WHEN $20 THEN EXCLUDED.webhook_secret_enc ELSE pipelines.webhook_secret_enc END,
             visibility = EXCLUDED.visibility,
             updated_at = EXCLUDED.updated_at,
-            last_run_at = COALESCE(EXCLUDED.last_run_at, pipelines.last_run_at)
+            last_run_at = COALESCE(EXCLUDED.last_run_at, pipelines.last_run_at),
+            project_id = EXCLUDED.project_id
         "#,
     )
     .bind(pipeline.id.to_string())
@@ -897,6 +908,7 @@ pub async fn pg_upsert_pipeline(
     .bind(pipeline.updated_at.to_rfc3339())
     .bind(pipeline.last_run_at.map(|d| d.to_rfc3339()))
     .bind(update_secret_flag)
+    .bind(pipeline.project_id.map(|u| u.to_string()))
     .execute(pool)
     .await
     .map_err(|e| BurlError::Store(format!("pg upsert pipeline failed: {e}")))?;

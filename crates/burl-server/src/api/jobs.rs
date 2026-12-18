@@ -24,15 +24,27 @@ use uuid::Uuid;
 // Jobs CRUD & Lifecycle (RBAC + Visibility + Attribution)
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+pub(super) struct ListJobsQuery {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    task_id: Option<Uuid>,
+}
+
 pub(super) async fn list_jobs(
     State(state): State<AppState>,
     Extension(actor): Extension<ActorContext>,
+    Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let jobs: Vec<Job> = state
-        .manager
-        .store()
-        .list_jobs()
-        .await?
+    let raw_jobs = if let Some(tid) = query.task_id {
+        state.manager.store().list_jobs_for_task(tid).await?
+    } else if let Some(pid) = query.project_id {
+        state.manager.store().list_jobs_for_project(pid).await?
+    } else {
+        state.manager.store().list_jobs().await?
+    };
+    let jobs: Vec<Job> = raw_jobs
         .into_iter()
         .filter(|j| actor_can_view_job(&actor, j))
         .collect();

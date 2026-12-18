@@ -45,6 +45,8 @@ pub struct UpsertPipelineRequest {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub visibility: Option<JobVisibility>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -307,6 +309,7 @@ impl PipelineManager {
             created_at: now,
             updated_at: now,
             last_run_at: None,
+            project_id: req.project_id,
         };
 
         self.store
@@ -374,6 +377,7 @@ impl PipelineManager {
             created_at: existing.created_at,
             updated_at: now,
             last_run_at: existing.last_run_at,
+            project_id: req.project_id.or(existing.project_id),
         };
 
         let secret_arg = secret_update.as_ref().map(|opt| opt.as_deref());
@@ -565,6 +569,7 @@ impl PipelineManager {
                 created_at,
                 updated_at: now,
                 last_run_at,
+                project_id: existing.as_ref().and_then(|e| e.project_id),
             };
 
             let secret_arg = secret_to_set.as_deref().map(Some);
@@ -1347,6 +1352,8 @@ impl PipelineManager {
                 max_turns: step_def.max_turns,
                 max_cost_usd: step_def.max_cost_usd,
                 visibility: run.visibility,
+                project_id: pipeline.project_id,
+                task_id: None,
             };
 
             let created_job = match self

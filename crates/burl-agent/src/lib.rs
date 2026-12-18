@@ -893,6 +893,8 @@ mod tests {
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,
             comparison_id: None,
+            project_id: None,
+            task_id: None,
         }
     }
 
@@ -1060,6 +1062,8 @@ mod tests {
                 created_by_name: None,
                 visibility: burl_core::JobVisibility::Shared,
                 comparison_id: None,
+                project_id: None,
+                task_id: None,
             };
 
             let spec =

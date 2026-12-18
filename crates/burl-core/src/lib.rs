@@ -6,6 +6,7 @@ pub mod identity;
 pub mod job;
 pub mod pipeline;
 pub mod plugin;
+pub mod project;
 pub mod runner;
 pub mod security;
 pub mod webpush;
@@ -47,6 +48,13 @@ pub use pipeline::{
 pub use plugin::{
     starter_runtime_plugins, validate_runtime_plugin, validate_runtime_plugin_id, RuntimePluginDef,
     RuntimePluginProtocol, RuntimePluginPublic, StreamJsonMapping,
+};
+pub use project::{
+    ApplyJobToProjectRequest, ApplyJobToProjectResponse, CreateProjectRequest,
+    CreateProjectTaskRequest, LaunchTaskJobRequest, Project, ProjectJobCounts, ProjectSourceKind,
+    ProjectStats, ProjectSummary, ProjectTask, ProjectTaskCounts, ProjectTaskPriority,
+    ProjectTaskStatus, UpdateProjectRequest, UpdateProjectTaskRequest, UploadProjectFilesRequest,
+    UploadProjectFilesResponse, UploadedProjectFile,
 };
 pub use runner::{
     AuthTerminalSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,

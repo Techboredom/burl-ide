@@ -240,6 +240,10 @@ pub struct Job {
     pub visibility: JobVisibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +265,10 @@ pub struct CreateJobRequest {
     pub max_cost_usd: Option<f64>,
     #[serde(default)]
     pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +351,8 @@ pub struct CreateComparisonRequest {
     pub max_cost_usd: Option<f64>,
     #[serde(default)]
     pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
     pub variants: Vec<ComparisonVariantSpec>,
 }
 
@@ -365,6 +375,8 @@ pub struct JobComparison {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

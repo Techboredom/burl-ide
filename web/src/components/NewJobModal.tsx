@@ -3,6 +3,7 @@ import {
   Bookmark,
   CheckCircle2,
   FolderGit2,
+  FolderKanban,
   GitBranchPlus,
   Globe,
   Loader2,
@@ -21,6 +22,8 @@ import type {
   DiscoveredModel,
   GitCredentialPublic,
   JobVisibility,
+  ProjectSummary,
+  ProjectTask,
   RepoSummary,
 } from "../types";
 import type { JobTemplate } from "../utils/templates";
@@ -36,6 +39,9 @@ interface Props {
   initialTemplate?: JobTemplate | null;
   initialRepoPath?: string | null;
   initialBaseBranch?: string | null;
+  projects?: ProjectSummary[];
+  initialProjectId?: string | null;
+  initialTask?: ProjectTask | null;
   onSaveTemplate: (tpl: Omit<JobTemplate, "id">) => void;
   onClose: () => void;
   onSubmit: (req: CreateJobRequest) => Promise<void>;
@@ -51,6 +57,9 @@ export function NewJobModal({
   initialTemplate,
   initialRepoPath,
   initialBaseBranch,
+  projects = [],
+  initialProjectId,
+  initialTask,
   onSaveTemplate,
   onClose,
   onSubmit,
@@ -64,6 +73,9 @@ export function NewJobModal({
   const [prompt, setPrompt] = useState("");
   const [repoPath, setRepoPath] = useState(defaultRepoPath);
   const [baseBranch, setBaseBranch] = useState("");
+  const [projectId, setProjectId] = useState<string>("");
+  const [taskId, setTaskId] = useState<string>("");
+  const [projectTasks, setProjectTasks] = useState<ProjectTask[]>([]);
   const [model, setModel] = useState("");
   const [commandOverride, setCommandOverride] = useState("");
   const [maxTurns, setMaxTurns] = useState("");
@@ -105,13 +117,56 @@ export function NewJobModal({
 
   useEffect(() => {
     if (!open) return;
+    if (initialProjectId) {
+      setProjectId(initialProjectId);
+      const proj = projects.find((p) => p.id === initialProjectId);
+      if (proj) {
+        setRepoPath(proj.workspace_path);
+        if (proj.default_branch) setBaseBranch(proj.default_branch);
+      }
+    } else if (initialProjectId === null) {
+      setProjectId("");
+    }
+    if (initialTask) {
+      setTaskId(initialTask.id);
+      setTitle(initialTask.title);
+      setPrompt(
+        initialTask.description?.trim()
+          ? `${initialTask.title}\n\n${initialTask.description}`
+          : initialTask.title
+      );
+      if (initialTask.default_agent) setAgent(initialTask.default_agent);
+      if (initialTask.default_model) setModel(initialTask.default_model);
+      if (initialTask.base_branch) setBaseBranch(initialTask.base_branch);
+    } else if (initialTask === null) {
+      setTaskId("");
+    }
     if (initialRepoPath) {
       setRepoPath(initialRepoPath);
     }
     if (initialBaseBranch !== undefined) {
       setBaseBranch(initialBaseBranch ?? "");
     }
-  }, [open, initialRepoPath, initialBaseBranch]);
+  }, [open, initialRepoPath, initialBaseBranch, initialProjectId, initialTask, projects]);
+
+  useEffect(() => {
+    if (!open || !projectId) {
+      setProjectTasks([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listProjectTasks(projectId)
+      .then((list) => {
+        if (!cancelled) setProjectTasks(list);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectTasks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, projectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -219,7 +274,7 @@ export function NewJobModal({
         prompt: prompt.trim(),
         agent,
         runtime_plugin_id: agent === "plugin" ? runtimePluginId ?? undefined : undefined,
-        repo_path: repoPath.trim() || undefined,
+        repo_path: projectId ? undefined : repoPath.trim() || undefined,
         base_branch: baseBranch.trim() || undefined,
         model: model.trim() || undefined,
         command_override: commandOverride.trim() || undefined,
@@ -227,6 +282,8 @@ export function NewJobModal({
         max_turns: parsedTurns,
         max_cost_usd: parsedCost,
         visibility,
+        project_id: projectId || undefined,
+        task_id: projectId && taskId ? taskId : undefined,
       });
       setTitle("");
       setPrompt("");
@@ -412,20 +469,85 @@ export function NewJobModal({
             <div>
               <div className="mb-1 flex items-center justify-between">
                 <label className="text-xs font-medium text-zinc-400">
-                  Repository Path or Git URL
+                  {projectId ? "Project Workspace" : "Repository Path or Git URL"}
                 </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCloneOpen((v) => !v);
-                    setCloneError(null);
-                  }}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300"
-                >
-                  <GitBranchPlus className="h-3 w-3" />
-                  {cloneOpen ? "Hide Clone" : "Clone URL"}
-                </button>
+                {!projectId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCloneOpen((v) => !v);
+                      setCloneError(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300"
+                  >
+                    <GitBranchPlus className="h-3 w-3" />
+                    {cloneOpen ? "Hide Clone" : "Clone URL"}
+                  </button>
+                )}
               </div>
+              {projects.length > 0 && (
+                <div className="mb-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="relative">
+                    <FolderKanban className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-amber-400" />
+                    <select
+                      value={projectId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setProjectId(nextId);
+                        setTaskId("");
+                        const proj = projects.find((p) => p.id === nextId);
+                        if (proj) {
+                          setRepoPath(proj.workspace_path);
+                          if (proj.default_branch) setBaseBranch(proj.default_branch);
+                        }
+                      }}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-2.5 text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    >
+                      <option value="">Standalone (No Project)</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          Project: {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {projectId && (
+                    <select
+                      value={taskId}
+                      onChange={(e) => {
+                        const nextTaskId = e.target.value;
+                        setTaskId(nextTaskId);
+                        const t = projectTasks.find((x) => x.id === nextTaskId);
+                        if (t) {
+                          if (!title.trim()) setTitle(t.title);
+                          if (!prompt.trim()) {
+                            setPrompt(
+                              t.description?.trim() ? `${t.title}\n\n${t.description}` : t.title
+                            );
+                          }
+                          if (t.default_agent) setAgent(t.default_agent);
+                          if (t.default_model) setModel(t.default_model);
+                          if (t.base_branch) setBaseBranch(t.base_branch);
+                        }
+                      }}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-amber-500/70 focus:outline-none"
+                    >
+                      <option value="">Link to Task (optional)</option>
+                      {projectTasks.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          [{t.status}] {t.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+              {projectId ? (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200/90">
+                  Job will run on an isolated branch seeded from this project&apos;s files. You can merge changes back from the Project or Job header.
+                </div>
+              ) : (
+                <>
               <input
                 type="text"
                 list="burl-discovered-repos"
@@ -461,6 +583,8 @@ export function NewJobModal({
                     </button>
                   ))}
                 </div>
+              )}
+                </>
               )}
             </div>
           </div>

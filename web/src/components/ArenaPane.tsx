@@ -36,6 +36,7 @@ import type {
   JobStatus,
   JobVisibility,
   MeResponse,
+  ProjectSummary,
   RepoSummary,
   ServerInfo,
 } from "../types";
@@ -44,6 +45,7 @@ interface ArenaPaneProps {
   me: MeResponse | null;
   serverInfo: ServerInfo | null;
   agents: AgentPresetInfo[];
+  projects?: ProjectSummary[];
   onOpenJob: (jobId: string, tab?: "diff") => void;
 }
 
@@ -182,7 +184,7 @@ function DiffPreviewBlock({ diff }: { diff: string }) {
   );
 }
 
-export function ArenaPane({ me, serverInfo, agents, onOpenJob }: ArenaPaneProps) {
+export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: ArenaPaneProps) {
   const [comparisons, setComparisons] = useState<ComparisonDetail[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<ComparisonDetail | null>(null);
@@ -198,6 +200,7 @@ export function ArenaPane({ me, serverInfo, agents, onOpenJob }: ArenaPaneProps)
   const [prompt, setPrompt] = useState("");
   const [repoPath, setRepoPath] = useState(serverInfo?.default_repo_path ?? "");
   const [baseBranch, setBaseBranch] = useState("");
+  const [projectId, setProjectId] = useState<string>("");
   const [maxTurns, setMaxTurns] = useState("");
   const [maxCostUsd, setMaxCostUsd] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
@@ -413,12 +416,13 @@ export function ArenaPane({ me, serverInfo, agents, onOpenJob }: ArenaPaneProps)
       const created = await api.createComparison({
         title: title.trim() || undefined,
         prompt: prompt.trim(),
-        repo_path: repoPath.trim() || undefined,
+        repo_path: projectId ? undefined : repoPath.trim() || undefined,
         base_branch: baseBranch.trim() || undefined,
         require_approval: requireApproval,
         max_turns: maxTurns.trim() ? Number(maxTurns) : undefined,
         max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : undefined,
         visibility,
+        project_id: projectId || undefined,
         variants: specs,
       });
 
@@ -666,8 +670,32 @@ export function ArenaPane({ me, serverInfo, agents, onOpenJob }: ArenaPaneProps)
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-400">
-                      Repository Path / URL
+                      {projects.length > 0 ? "Project / Repository" : "Repository Path / URL"}
                     </label>
+                    {projects.length > 0 && (
+                      <select
+                        value={projectId}
+                        onChange={(e) => {
+                          const pid = e.target.value;
+                          setProjectId(pid);
+                          const proj = projects.find((p) => p.id === pid);
+                          if (proj) {
+                            setRepoPath(proj.workspace_path);
+                            if (proj.default_branch) setBaseBranch(proj.default_branch);
+                          }
+                        }}
+                        className="mb-1.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500/60 focus:outline-none"
+                      >
+                        <option value="">Standalone Repository</option>
+                        {projects.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            Project: {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {!projectId && (
+                      <>
                     <input
                       type="text"
                       list="arena-repo-options"
@@ -683,6 +711,8 @@ export function ArenaPane({ me, serverInfo, agents, onOpenJob }: ArenaPaneProps)
                         </option>
                       ))}
                     </datalist>
+                      </>
+                    )}
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-400">

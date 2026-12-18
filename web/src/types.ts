@@ -62,6 +62,8 @@ export interface Job {
   created_by_name?: string | null;
   visibility?: JobVisibility;
   comparison_id?: string | null;
+  project_id?: string | null;
+  task_id?: string | null;
 }
 
 export interface TurnCheckpointInfo {
@@ -104,6 +106,8 @@ export interface CreateJobRequest {
   max_turns?: number;
   max_cost_usd?: number;
   visibility?: JobVisibility;
+  project_id?: string;
+  task_id?: string;
 }
 
 export interface PlanEntry {
@@ -802,6 +806,7 @@ export interface Pipeline {
   created_at: string;
   updated_at: string;
   last_run_at?: string | null;
+  project_id?: string | null;
 }
 
 export interface UpsertPipelineRequest {
@@ -812,6 +817,7 @@ export interface UpsertPipelineRequest {
   repo_path?: string;
   base_branch?: string;
   visibility?: JobVisibility;
+  project_id?: string | null;
 }
 
 export interface UpsertPipelineResponse {
@@ -1113,6 +1119,7 @@ export interface CreateComparisonRequest {
   max_turns?: number;
   max_cost_usd?: number;
   visibility?: JobVisibility;
+  project_id?: string;
   variants: ComparisonVariantSpec[];
 }
 
@@ -1128,6 +1135,7 @@ export interface JobComparison {
   visibility?: JobVisibility;
   created_at: string;
   resolved_at?: string | null;
+  project_id?: string | null;
 }
 
 export interface ComparisonVariantSummary {
@@ -1365,4 +1373,164 @@ export interface ImportProviderAccountRequest {
   token?: string;
   credentials_json?: string;
   account_label?: string;
+}
+
+// --- Projects & Tasks ---
+
+export type ProjectSourceKind = "upload" | "git_clone" | "local_path";
+export type ProjectTaskStatus = "todo" | "in_progress" | "blocked" | "done";
+export type ProjectTaskPriority = "low" | "medium" | "high" | "urgent";
+
+export interface ProjectTaskCounts {
+  todo: number;
+  in_progress: number;
+  blocked: number;
+  done: number;
+  total: number;
+}
+
+export interface ProjectJobCounts {
+  active: number;
+  succeeded: number;
+  failed: number;
+  total: number;
+}
+
+export interface ProjectStats {
+  tasks: ProjectTaskCounts;
+  jobs: ProjectJobCounts;
+  pipeline_count: number;
+  comparison_count: number;
+}
+
+export interface ProjectSummary {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string | null;
+  source_kind: ProjectSourceKind;
+  repo_url?: string | null;
+  default_branch?: string | null;
+  workspace_path: string;
+  visibility: JobVisibility;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+  stats: ProjectStats;
+}
+
+export interface ProjectTask {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  status: ProjectTaskStatus;
+  priority: ProjectTaskPriority;
+  labels: string[];
+  default_agent?: AgentKind | null;
+  default_model?: string | null;
+  base_branch?: string | null;
+  latest_job_id?: string | null;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectDetailResponse {
+  project: ProjectSummary;
+  tasks: ProjectTask[];
+  jobs: Job[];
+  pipelines: Pipeline[];
+  comparisons: JobComparison[];
+}
+
+export interface UploadedProjectFile {
+  path: string;
+  content_base64: string;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  description?: string;
+  source_kind: ProjectSourceKind;
+  repo_url?: string;
+  credential_id?: string;
+  local_path?: string;
+  default_branch?: string;
+  visibility?: JobVisibility;
+  files?: UploadedProjectFile[];
+}
+
+export interface UpdateProjectRequest {
+  name?: string;
+  description?: string;
+  default_branch?: string;
+  visibility?: JobVisibility;
+}
+
+export interface UploadProjectFilesRequest {
+  files: UploadedProjectFile[];
+  auto_commit?: boolean;
+  commit_message?: string;
+}
+
+export interface UploadProjectFilesResponse {
+  uploaded_count: number;
+  total_bytes: number;
+  commit_sha?: string | null;
+  files: string[];
+}
+
+export interface CreateProjectTaskRequest {
+  title: string;
+  description?: string;
+  status?: ProjectTaskStatus;
+  priority?: ProjectTaskPriority;
+  labels?: string[];
+  default_agent?: AgentKind | null;
+  default_model?: string | null;
+  base_branch?: string | null;
+}
+
+export interface UpdateProjectTaskRequest {
+  title?: string;
+  description?: string;
+  status?: ProjectTaskStatus;
+  priority?: ProjectTaskPriority;
+  labels?: string[];
+  default_agent?: AgentKind | null;
+  default_model?: string | null;
+  base_branch?: string | null;
+}
+
+export interface LaunchTaskJobRequest {
+  agent?: AgentKind;
+  runtime_plugin_id?: string;
+  model?: string;
+  prompt?: string;
+  base_branch?: string;
+  command_override?: string;
+  require_approval?: boolean;
+  max_turns?: number;
+  max_cost_usd?: number;
+  visibility?: JobVisibility;
+}
+
+export interface ApplyJobToProjectRequest {
+  target_branch?: string;
+  commit_message?: string;
+  squash?: boolean;
+  commit_uncommitted?: boolean;
+  mark_task_done?: boolean;
+}
+
+export interface ApplyJobToProjectResponse {
+  ok: boolean;
+  target_branch: string;
+  source_branch?: string | null;
+  commit_sha?: string | null;
+  summary: string;
+  task_marked_done: boolean;
 }

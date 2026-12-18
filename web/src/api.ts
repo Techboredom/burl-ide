@@ -3,6 +3,8 @@ import type {
   AgentKind,
   AgentPresetInfo,
   ApiTokenPublic,
+  ApplyJobToProjectRequest,
+  ApplyJobToProjectResponse,
   AuditQueryParams,
   CliConfigFileResponse,
   ComparisonDetail,
@@ -11,6 +13,8 @@ import type {
   CreateApiTokenRequest,
   CreateApiTokenResponse,
   CreateJobRequest,
+  CreateProjectRequest,
+  CreateProjectTaskRequest,
   CreatePushSubscriptionRequest,
   CreateUserRequest,
   CreateUserResponse,
@@ -75,10 +79,18 @@ import type {
   PipelineStarterTemplate,
   PipelineStepRun,
   PollProviderOAuthResponse,
+  ProjectDetailResponse,
+  ProjectSummary,
+  ProjectTask,
   ProviderAccountPublic,
   ProviderAccountsListResponse,
   ProviderAuthKind,
   StartProviderOAuthResponse,
+  LaunchTaskJobRequest,
+  UpdateProjectRequest,
+  UpdateProjectTaskRequest,
+  UploadProjectFilesRequest,
+  UploadProjectFilesResponse,
   UpsertKnowledgeSourceRequest,
   UpsertMcpServerRequest,
   UpsertPipelineRequest,
@@ -196,15 +208,20 @@ export function buildPreviewUrl(jobId: string, port: number, rawPath = "/"): str
 
 export type WorkspaceScope =
   | { kind: "job"; id: string }
-  | { kind: "repo"; id: string };
+  | { kind: "repo"; id: string }
+  | { kind: "project"; id: string };
 
 export function workspaceBasePath(target: string | WorkspaceScope): string {
   if (typeof target === "string") {
     return `/api/v1/jobs/${enc(target)}`;
   }
-  return target.kind === "repo"
-    ? `/api/v1/repos/${enc(target.id)}`
-    : `/api/v1/jobs/${enc(target.id)}`;
+  if (target.kind === "repo") {
+    return `/api/v1/repos/${enc(target.id)}`;
+  }
+  if (target.kind === "project") {
+    return `/api/v1/projects/${enc(target.id)}`;
+  }
+  return `/api/v1/jobs/${enc(target.id)}`;
 }
 
 export function buildWsUrl(path: string, params?: Record<string, string | number>): string {
@@ -1067,5 +1084,102 @@ export const api = {
     apiFetch<void>(
       `/api/v1/settings/provider-accounts/${enc(provider)}?personal=${personal ? "true" : "false"}`,
       { method: "DELETE" }
+    ),
+
+  // --- Projects & Tasks ---
+
+  listProjects: async (): Promise<ProjectSummary[]> => {
+    const res = await apiFetch<{ projects: ProjectSummary[] }>("/api/v1/projects");
+    return res.projects;
+  },
+  createProject: async (req: CreateProjectRequest): Promise<ProjectSummary> => {
+    const res = await apiFetch<{ project: ProjectSummary }>("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.project;
+  },
+  getProject: (id: string): Promise<ProjectDetailResponse> =>
+    apiFetch<ProjectDetailResponse>(`/api/v1/projects/${enc(id)}`),
+  updateProject: async (id: string, req: UpdateProjectRequest): Promise<ProjectSummary> => {
+    const res = await apiFetch<{ project: ProjectSummary }>(`/api/v1/projects/${enc(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    });
+    return res.project;
+  },
+  deleteProject: (id: string, deleteFiles = true): Promise<void> =>
+    apiFetch<void>(
+      `/api/v1/projects/${enc(id)}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" }
+    ),
+  uploadProjectFiles: (
+    id: string,
+    req: UploadProjectFilesRequest
+  ): Promise<UploadProjectFilesResponse> =>
+    apiFetch<UploadProjectFilesResponse>(`/api/v1/projects/${enc(id)}/files/upload`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  applyJobToProject: (
+    projectId: string,
+    jobId: string,
+    req: ApplyJobToProjectRequest
+  ): Promise<ApplyJobToProjectResponse> =>
+    apiFetch<ApplyJobToProjectResponse>(
+      `/api/v1/projects/${enc(projectId)}/jobs/${enc(jobId)}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    ),
+  listProjectTasks: async (projectId: string): Promise<ProjectTask[]> => {
+    const res = await apiFetch<{ tasks: ProjectTask[] }>(
+      `/api/v1/projects/${enc(projectId)}/tasks`
+    );
+    return res.tasks;
+  },
+  createProjectTask: async (
+    projectId: string,
+    req: CreateProjectTaskRequest
+  ): Promise<ProjectTask> => {
+    const res = await apiFetch<{ task: ProjectTask }>(
+      `/api/v1/projects/${enc(projectId)}/tasks`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.task;
+  },
+  updateProjectTask: async (
+    projectId: string,
+    taskId: string,
+    req: UpdateProjectTaskRequest
+  ): Promise<ProjectTask> => {
+    const res = await apiFetch<{ task: ProjectTask }>(
+      `/api/v1/projects/${enc(projectId)}/tasks/${enc(taskId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(req),
+      }
+    );
+    return res.task;
+  },
+  deleteProjectTask: (projectId: string, taskId: string): Promise<void> =>
+    apiFetch<void>(`/api/v1/projects/${enc(projectId)}/tasks/${enc(taskId)}`, {
+      method: "DELETE",
+    }),
+  launchProjectTaskJob: (
+    projectId: string,
+    taskId: string,
+    req: LaunchTaskJobRequest = {}
+  ): Promise<{ job: Job; task?: ProjectTask | null }> =>
+    apiFetch<{ job: Job; task?: ProjectTask | null }>(
+      `/api/v1/projects/${enc(projectId)}/tasks/${enc(taskId)}/launch`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
     ),
 };

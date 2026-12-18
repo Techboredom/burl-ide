@@ -57,6 +57,7 @@ import type {
   PipelineStepDef,
   PipelineStepRun,
   PipelineStepStatus,
+  ProjectSummary,
   RepoSummary,
   ServerInfo,
 } from "../types";
@@ -65,6 +66,7 @@ import { formatKeyValueLines, formatRelativeTime, parseKeyValueLines } from "../
 interface Props {
   me: MeResponse | null;
   serverInfo: ServerInfo | null;
+  projects?: ProjectSummary[];
   onOpenJob: (jobId: string) => void;
   onOpenMcpSettings: () => void;
 }
@@ -162,7 +164,13 @@ function statusLabel(status: PipelineRunStatus | PipelineStepStatus): string {
   }
 }
 
-export function PipelinesPane({ me, serverInfo, onOpenJob, onOpenMcpSettings }: Props) {
+export function PipelinesPane({
+  me,
+  serverInfo,
+  projects = [],
+  onOpenJob,
+  onOpenMcpSettings,
+}: Props) {
   const [pipelines, setPipelines] = useState<Pipeline[]>([]);
   const [templates, setTemplates] = useState<PipelineStarterTemplate[]>([]);
   const [repos, setRepos] = useState<RepoSummary[]>([]);
@@ -206,6 +214,7 @@ export function PipelinesPane({ me, serverInfo, onOpenJob, onOpenMcpSettings }: 
   const [yamlDraft, setYamlDraft] = useState("");
   const [repoOverride, setRepoOverride] = useState("");
   const [branchOverride, setBranchOverride] = useState("");
+  const [projectId, setProjectId] = useState<string>("");
   const [scheduleEnabled, setScheduleEnabled] = useState(true);
   const [webhookEnabled, setWebhookEnabled] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>("shared");
@@ -444,6 +453,7 @@ steps:
     );
     setRepoOverride(serverInfo?.default_repo_path ?? "");
     setBranchOverride("");
+    setProjectId("");
     setScheduleEnabled(Boolean(tpl?.definition.schedule_cron));
     setWebhookEnabled(Boolean(tpl?.definition.webhook_enabled));
     setVisibility(tpl?.definition.visibility ?? "shared");
@@ -456,6 +466,7 @@ steps:
     setYamlDraft(p.yaml_source ?? "");
     setRepoOverride(p.repo_path ?? "");
     setBranchOverride(p.base_branch ?? "");
+    setProjectId(p.project_id ?? "");
     setScheduleEnabled(p.schedule_enabled);
     setWebhookEnabled(p.webhook_enabled);
     setVisibility(p.visibility);
@@ -475,6 +486,7 @@ steps:
         schedule_enabled: scheduleEnabled,
         webhook_enabled: webhookEnabled,
         visibility,
+        project_id: projectId || null,
       };
       const res = editingPipeline
         ? await api.updatePipeline(editingPipeline.id, payload)
@@ -1672,6 +1684,34 @@ steps:
                   <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{editorErr}</span>
+                  </div>
+                )}
+
+                {projects.length > 0 && (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">
+                      Project (optional)
+                    </label>
+                    <select
+                      value={projectId}
+                      onChange={(e) => {
+                        const pid = e.target.value;
+                        setProjectId(pid);
+                        const proj = projects.find((p) => p.id === pid);
+                        if (proj) {
+                          setRepoOverride(proj.workspace_path);
+                          if (proj.default_branch) setBranchOverride(proj.default_branch);
+                        }
+                      }}
+                      className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                    >
+                      <option value="">Standalone (No Project)</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 )}
 

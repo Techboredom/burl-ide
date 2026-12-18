@@ -42,6 +42,7 @@ import type { FileEntry, WorkspaceSearchMatch } from "../types";
 interface Props {
   jobId?: string;
   repoId?: string;
+  projectId?: string;
   readOnly?: boolean;
   openFileRequest?: { path: string; nonce: number } | null;
   searchFocusNonce?: number;
@@ -76,13 +77,19 @@ function parentDirOf(path: string): string {
 export function CodeExplorerPane({
   jobId,
   repoId,
+  projectId,
   readOnly = false,
   openFileRequest,
   searchFocusNonce,
 }: Props) {
   const target = useMemo<WorkspaceScope>(
-    () => (repoId ? { kind: "repo", id: repoId } : { kind: "job", id: jobId ?? "" }),
-    [jobId, repoId]
+    () =>
+      projectId
+        ? { kind: "project", id: projectId }
+        : repoId
+          ? { kind: "repo", id: repoId }
+          : { kind: "job", id: jobId ?? "" },
+    [jobId, repoId, projectId]
   );
   const targetKey = `${target.kind}:${target.id}`;
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("files");

@@ -3,6 +3,7 @@ mod jobs;
 mod middleware;
 mod pipelines;
 mod preview;
+mod projects;
 mod provider_auth;
 mod settings;
 mod workspace;
@@ -21,7 +22,7 @@ use crate::pty::PtyManager;
 use crate::ratelimit::IpRateLimiter;
 use crate::settings::SettingsService;
 use crate::webpush::WebPushService;
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware as axum_middleware;
 use axum::response::{IntoResponse, Response};
@@ -333,6 +334,113 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/repos/{repo_id}/lsp/{language}",
             get(workspace::repo_lsp_ws),
+        )
+        .route(
+            "/projects",
+            get(projects::list_projects)
+                .post(projects::create_project)
+                .layer(DefaultBodyLimit::max(72 * 1024 * 1024)),
+        )
+        .route(
+            "/projects/{id}",
+            get(projects::get_project)
+                .patch(projects::update_project)
+                .delete(projects::delete_project),
+        )
+        .route(
+            "/projects/{id}/files/upload",
+            post(projects::upload_project_files).layer(DefaultBodyLimit::max(72 * 1024 * 1024)),
+        )
+        .route(
+            "/projects/{id}/jobs/{job_id}/apply",
+            post(projects::apply_job_to_project),
+        )
+        .route(
+            "/projects/{id}/tasks",
+            get(projects::list_project_tasks).post(projects::create_project_task),
+        )
+        .route(
+            "/projects/{id}/tasks/{task_id}",
+            patch(projects::update_project_task).delete(projects::delete_project_task),
+        )
+        .route(
+            "/projects/{id}/tasks/{task_id}/launch",
+            post(projects::launch_project_task_job),
+        )
+        .route("/projects/{id}/files", get(projects::project_list_files))
+        .route(
+            "/projects/{id}/files/index",
+            get(projects::project_list_file_index),
+        )
+        .route(
+            "/projects/{id}/files/search",
+            get(projects::project_search_files),
+        )
+        .route(
+            "/projects/{id}/files/mkdir",
+            post(projects::project_mkdir),
+        )
+        .route(
+            "/projects/{id}/files/rename",
+            post(projects::project_rename_path),
+        )
+        .route(
+            "/projects/{id}/file",
+            get(projects::project_read_file)
+                .put(projects::project_write_file)
+                .delete(projects::project_delete_file),
+        )
+        .route(
+            "/projects/{id}/git/status",
+            get(projects::project_git_status),
+        )
+        .route("/projects/{id}/git/diff", get(projects::project_git_diff))
+        .route(
+            "/projects/{id}/git/stage",
+            post(projects::project_git_stage),
+        )
+        .route(
+            "/projects/{id}/git/unstage",
+            post(projects::project_git_unstage),
+        )
+        .route(
+            "/projects/{id}/git/discard",
+            post(projects::project_git_discard),
+        )
+        .route(
+            "/projects/{id}/git/branches",
+            get(projects::project_git_branches),
+        )
+        .route(
+            "/projects/{id}/git/checkout",
+            post(projects::project_git_checkout),
+        )
+        .route(
+            "/projects/{id}/git/fetch",
+            post(projects::project_git_fetch),
+        )
+        .route("/projects/{id}/git/pull", post(projects::project_git_pull))
+        .route("/projects/{id}/git/log", get(projects::project_git_log))
+        .route(
+            "/projects/{id}/git/commit",
+            post(projects::project_git_commit),
+        )
+        .route("/projects/{id}/git/push", post(projects::project_git_push))
+        .route(
+            "/projects/{id}/git/pr",
+            post(projects::project_git_create_pr),
+        )
+        .route(
+            "/projects/{id}/git/forge",
+            get(projects::project_git_forge_info),
+        )
+        .route(
+            "/projects/{id}/lsp/status",
+            get(projects::project_lsp_status),
+        )
+        .route(
+            "/projects/{id}/lsp/{language}",
+            get(projects::project_lsp_ws),
         )
         .route("/models", get(settings::discover_models))
         .route(

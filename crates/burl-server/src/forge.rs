@@ -936,6 +936,8 @@ impl ForgeService {
             max_turns: None,
             max_cost_usd: None,
             visibility: JobVisibility::Shared,
+            project_id: None,
+            task_id: None,
         };
 
         let job = self.jobs.create_and_start_job(req, &actor).await?;

@@ -60,6 +60,7 @@ pub struct JobManagerConfig {
     pub k8s_pvc_mount_path: Option<PathBuf>,
     pub default_repo_path: PathBuf,
     pub repos_dir: PathBuf,
+    pub projects_dir: PathBuf,
     pub allowed_repo_roots: Vec<PathBuf>,
     pub settings: Arc<SettingsService>,
     pub provider_auth: Arc<ProviderAuthService>,
@@ -118,6 +119,7 @@ pub struct JobManager {
     metrics: Arc<Metrics>,
     default_repo_path: PathBuf,
     repos_dir: PathBuf,
+    projects_dir: PathBuf,
     allowed_repo_roots: Vec<PathBuf>,
     settings: Arc<SettingsService>,
     provider_auth: Arc<ProviderAuthService>,
@@ -173,6 +175,7 @@ impl JobManager {
             metrics: config.metrics,
             default_repo_path: config.default_repo_path,
             repos_dir: config.repos_dir,
+            projects_dir: config.projects_dir,
             allowed_repo_roots,
             settings: config.settings,
             provider_auth: config.provider_auth,
@@ -628,6 +631,10 @@ impl JobManager {
         &self.repos_dir
     }
 
+    pub fn projects_dir(&self) -> &PathBuf {
+        &self.projects_dir
+    }
+
     pub fn allowed_repo_roots(&self) -> &[PathBuf] {
         &self.allowed_repo_roots
     }
@@ -677,7 +684,10 @@ impl JobManager {
         })?;
         let repos_root = std::fs::canonicalize(&self.repos_dir)
             .unwrap_or_else(|_| self.repos_dir.clone());
+        let projects_root = std::fs::canonicalize(&self.projects_dir)
+            .unwrap_or_else(|_| self.projects_dir.clone());
         if canonical.starts_with(&repos_root)
+            || canonical.starts_with(&projects_root)
             || self
                 .allowed_repo_roots
                 .iter()
@@ -1086,11 +1096,63 @@ impl JobManager {
             )));
         }
 
+        // Resolve optional Project & Task linkage before repository resolution
+        let mut resolved_project_id = req.project_id;
+        let resolved_task_id = req.task_id;
+        let mut linked_task = None;
+        if let Some(tid) = resolved_task_id {
+            let task = self
+                .store
+                .get_project_task(tid)
+                .await?
+                .ok_or_else(|| BurlError::NotFound(format!("project task '{tid}' not found")))?;
+            if let Some(pid) = resolved_project_id {
+                if task.project_id != pid {
+                    return Err(BurlError::InvalidRequest(
+                        "task does not belong to the specified project".to_string(),
+                    ));
+                }
+            } else {
+                resolved_project_id = Some(task.project_id);
+            }
+            linked_task = Some(task);
+        }
+
+        let linked_project = if let Some(pid) = resolved_project_id {
+            let proj = self
+                .store
+                .get_project(pid)
+                .await?
+                .ok_or_else(|| BurlError::NotFound(format!("project '{pid}' not found")))?;
+            if !actor
+                .role
+                .can_view_job(proj.visibility, actor.owns_job(proj.created_by))
+            {
+                return Err(BurlError::Forbidden(
+                    "you do not have permission to run jobs in this private project".to_string(),
+                ));
+            }
+            Some(proj)
+        } else {
+            None
+        };
+
         let base_branch = match req
             .base_branch
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-        {
+            .or_else(|| {
+                linked_task
+                    .as_ref()
+                    .and_then(|t| t.base_branch.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                linked_project
+                    .as_ref()
+                    .and_then(|p| p.default_branch.clone())
+                    .filter(|s| !s.trim().is_empty())
+            }) {
             Some(b) => {
                 validate_git_ref_name(&b)?;
                 Some(b)
@@ -1116,7 +1178,24 @@ impl JobManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
+            .or_else(|| linked_project.as_ref().map(|p| p.workspace_path.clone()))
             .unwrap_or_else(|| self.default_repo_path.display().to_string());
+
+        if let Some(ref proj) = linked_project {
+            if self.runner_name == "k8s-pod"
+                && self.k8s_pvc_mount_path.is_none()
+                && !crate::repos::is_remote_git_url(&repo_path)
+            {
+                if let Some(ref remote_url) = proj.repo_url {
+                    repo_path = remote_url.clone();
+                } else {
+                    return Err(BurlError::InvalidState(
+                        "running jobs against uploaded projects in Kubernetes mode requires a shared RWX PVC (configure BURL_K8S_PVC_NAME and BURL_K8S_PVC_MOUNT_PATH)"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
 
         if repo_path.starts_with('-') {
             return Err(BurlError::InvalidRequest(
@@ -1214,9 +1293,22 @@ impl JobManager {
             created_by_name: Some(actor.display_name.clone()),
             visibility: req.visibility,
             comparison_id,
+            project_id: resolved_project_id,
+            task_id: resolved_task_id,
         };
 
         self.store.create_job(&job).await?;
+        if let Some(pid) = resolved_project_id {
+            let _ = self.store.touch_project(pid).await;
+        }
+        if let Some(mut task) = linked_task {
+            task.latest_job_id = Some(job.id);
+            if task.status == burl_core::ProjectTaskStatus::Todo {
+                task.status = burl_core::ProjectTaskStatus::InProgress;
+            }
+            task.updated_at = Utc::now();
+            let _ = self.store.update_project_task(&task).await;
+        }
         {
             let mut map = self.job_channels.write().await;
             map.entry(job.id)
@@ -1287,12 +1379,37 @@ impl JobManager {
             ));
         }
 
+        let cmp_project = if let Some(pid) = req.project_id {
+            let proj = self
+                .store
+                .get_project(pid)
+                .await?
+                .ok_or_else(|| BurlError::NotFound(format!("project '{pid}' not found")))?;
+            if !actor
+                .role
+                .can_view_job(proj.visibility, actor.owns_job(proj.created_by))
+            {
+                return Err(BurlError::Forbidden(
+                    "you do not have permission to run comparisons in this private project"
+                        .to_string(),
+                ));
+            }
+            Some(proj)
+        } else {
+            None
+        };
+
         let base_branch = match req
             .base_branch
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .or_else(|| {
+                cmp_project
+                    .as_ref()
+                    .and_then(|p| p.default_branch.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            }) {
             Some(b) => {
                 validate_git_ref_name(b)?;
                 Some(b.to_string())
@@ -1306,6 +1423,7 @@ impl JobManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
+            .or_else(|| cmp_project.as_ref().map(|p| p.workspace_path.clone()))
             .unwrap_or_else(|| self.default_repo_path.display().to_string());
 
         if repo_path.starts_with('-') {
@@ -1460,6 +1578,7 @@ impl JobManager {
             visibility: req.visibility,
             created_at: Utc::now(),
             resolved_at: None,
+            project_id: req.project_id,
         };
 
         self.store.create_comparison(&comparison).await?;
@@ -1478,6 +1597,8 @@ impl JobManager {
                 max_turns: req.max_turns,
                 max_cost_usd: req.max_cost_usd,
                 visibility: req.visibility,
+                project_id: req.project_id,
+                task_id: None,
             };
             self.create_and_start_job_internal(
                 job_req,
@@ -2416,7 +2537,54 @@ impl JobManager {
                 };
 
                 match self.runner.provision(&run_spec).await {
-                    Ok(h) => h,
+                    Ok(h) => {
+                        // In K8s mode with a shared RWX PVC, seed the isolated job subpath from
+                        // local project/cached repository directories so agent Pods receive the
+                        // project's files (including uploaded files) on an isolated git branch.
+                        if self.runner_name == "k8s-pod" && !repos::is_remote_git_url(&job.repo_path)
+                        {
+                            if let Some(ref pvc_mount) = self.k8s_pvc_mount_path {
+                                let src = Path::new(&job.repo_path);
+                                if src.is_dir() {
+                                    let job_dir = pvc_mount.join(workspace_subpath_for_job(job_id));
+                                    let remote_origin = if let Some(pid) = job.project_id {
+                                        self.store
+                                            .get_project(pid)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|p| p.repo_url)
+                                    } else {
+                                        crate::projects::detect_git_remote_origin(src).await
+                                    };
+                                    let branch_name = h
+                                        .branch
+                                        .clone()
+                                        .unwrap_or_else(|| format!("burl/{}", &job_id.simple().to_string()[..8]));
+                                    if let Err(e) =
+                                        crate::projects::seed_k8s_pvc_workspace_from_local_repo(
+                                            src,
+                                            &job_dir,
+                                            job.base_branch.as_deref(),
+                                            &branch_name,
+                                            remote_origin.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        self.fail_job_with_notice(
+                                            job_id,
+                                            Some(JobStatus::Provisioning),
+                                            "Project workspace seeding failed",
+                                            &e.to_string(),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        h
+                    }
                     Err(e) => {
                         self.fail_job_with_notice(
                             job_id,
@@ -3945,6 +4113,8 @@ impl JobManager {
             max_turns: existing.max_turns,
             max_cost_usd: existing.max_cost_usd,
             visibility: existing.visibility,
+            project_id: existing.project_id,
+            task_id: existing.task_id,
         };
 
         self.create_and_start_job(req, actor).await

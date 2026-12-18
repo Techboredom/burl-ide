@@ -2576,6 +2576,8 @@ mod tests {
             created_by_name: None,
             visibility: JobVisibility::Shared,
             comparison_id: None,
+            project_id: None,
+            task_id: None,
         }
     }
 

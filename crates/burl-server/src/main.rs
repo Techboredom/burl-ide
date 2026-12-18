@@ -12,6 +12,7 @@ mod notify;
 mod oidc;
 mod pipelines;
 mod preview;
+mod projects;
 mod provider_auth;
 mod pty;
 mod ratelimit;
@@ -315,6 +316,11 @@ struct ServeArgs {
     /// (defaults to `<k8s-pvc-mount-path>/repos` when a shared PVC is mounted, or `<data-dir>/repos`)
     #[arg(long, env = "BURL_REPOS_DIR")]
     repos_dir: Option<PathBuf>,
+
+    /// Optional explicit directory for managed Projects (uploaded files and cloned project repos)
+    /// (defaults to `<k8s-pvc-mount-path>/projects` when a shared PVC is mounted, or `<data-dir>/projects`)
+    #[arg(long, env = "BURL_PROJECTS_DIR")]
+    projects_dir: Option<PathBuf>,
 
     /// CPU request per agent Pod
     #[arg(long, env = "BURL_K8S_CPU_REQUEST", default_value = "250m")]
@@ -965,6 +971,21 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         warn!(path = %repos_dir.display(), error = %e, "could not pre-create shared repos directory");
     }
 
+    let projects_dir = if let Some(explicit) = args
+        .projects_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        explicit
+    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
+        pvc_mount.join("projects")
+    } else {
+        args.data_dir.join("projects")
+    };
+    if let Err(e) = std::fs::create_dir_all(&projects_dir) {
+        warn!(path = %projects_dir.display(), error = %e, "could not pre-create projects directory");
+    }
+
     let webpush = WebPushService::new(store.clone(), Arc::clone(&settings), public_url.clone());
 
     let notifier = Notifier::new(
@@ -1064,6 +1085,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             k8s_pvc_mount_path: k8s_pvc_mount_path.clone(),
             default_repo_path: default_repo.clone(),
             repos_dir: repos_dir.clone(),
+            projects_dir: projects_dir.clone(),
             allowed_repo_roots,
             settings: Arc::clone(&settings),
             provider_auth: Arc::clone(&provider_auth),

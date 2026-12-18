@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 11;
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -741,6 +741,110 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 11, name = "0011_security_integrity_indexes", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&12) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 12 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("project_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN project_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 12 (jobs.project_id) failed: {e}"))
+                })?;
+        }
+        if !job_cols.contains("task_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN task_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 12 (jobs.task_id) failed: {e}"))
+                })?;
+        }
+
+        let pipe_cols = sqlite_table_columns(&mut tx, "pipelines").await?;
+        if !pipe_cols.contains("project_id") {
+            sqlx::query("ALTER TABLE pipelines ADD COLUMN project_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 12 (pipelines.project_id) failed: {e}"
+                    ))
+                })?;
+        }
+
+        let cmp_cols = sqlite_table_columns(&mut tx, "job_comparisons").await?;
+        if !cmp_cols.contains("project_id") {
+            sqlx::query("ALTER TABLE job_comparisons ADD COLUMN project_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 12 (job_comparisons.project_id) failed: {e}"
+                    ))
+                })?;
+        }
+
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT,
+                source_kind TEXT NOT NULL DEFAULT 'upload',
+                repo_url TEXT,
+                default_branch TEXT,
+                workspace_path TEXT NOT NULL,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS project_tasks (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'todo',
+                priority TEXT NOT NULL DEFAULT 'medium',
+                labels_json TEXT NOT NULL DEFAULT '[]',
+                default_agent TEXT,
+                default_model TEXT,
+                base_branch TEXT,
+                latest_job_id TEXT,
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_project_tasks_project ON project_tasks(project_id, updated_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_project_id ON jobs(project_id);",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_task_id ON jobs(task_id);",
+            "CREATE INDEX IF NOT EXISTS idx_pipelines_project_id ON pipelines(project_id);",
+            "CREATE INDEX IF NOT EXISTS idx_job_comparisons_project_id ON job_comparisons(project_id);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 12 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 12, "0012_projects_and_tasks").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 12 failed: {e}")))?;
+        info!(version = 12, name = "0012_projects_and_tasks", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1276,6 +1380,63 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 11, "0011_security_integrity_indexes").await?;
         info!(version = 11, name = "0011_security_integrity_indexes", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&12) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS project_id TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS task_id TEXT",
+            "ALTER TABLE pipelines ADD COLUMN IF NOT EXISTS project_id TEXT",
+            "ALTER TABLE job_comparisons ADD COLUMN IF NOT EXISTS project_id TEXT",
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY NOT NULL,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT,
+                source_kind TEXT NOT NULL DEFAULT 'upload',
+                repo_url TEXT,
+                default_branch TEXT,
+                workspace_path TEXT NOT NULL,
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS project_tasks (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'todo',
+                priority TEXT NOT NULL DEFAULT 'medium',
+                labels_json TEXT NOT NULL DEFAULT '[]',
+                default_agent TEXT,
+                default_model TEXT,
+                base_branch TEXT,
+                latest_job_id TEXT,
+                created_by TEXT,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_project_tasks_project ON project_tasks(project_id, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_project_id ON jobs(project_id)",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_task_id ON jobs(task_id)",
+            "CREATE INDEX IF NOT EXISTS idx_pipelines_project_id ON pipelines(project_id)",
+            "CREATE INDEX IF NOT EXISTS idx_job_comparisons_project_id ON job_comparisons(project_id)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 12 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 12, "0012_projects_and_tasks").await?;
+        info!(version = 12, name = "0012_projects_and_tasks", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

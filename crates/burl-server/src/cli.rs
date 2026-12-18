@@ -53,6 +53,14 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub repo: Option<String>,
 
+    /// Optional Project UUID to group this job under (inherits project files & default branch)
+    #[arg(long)]
+    pub project: Option<Uuid>,
+
+    /// Optional Project Task UUID to link this job to
+    #[arg(long)]
+    pub task: Option<Uuid>,
+
     /// Base git branch/ref to branch the worktree from
     #[arg(short, long)]
     pub branch: Option<String>,
@@ -588,6 +596,8 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         max_turns: args.max_turns,
         max_cost_usd: args.max_cost_usd,
         visibility: burl_core::JobVisibility::Shared,
+        project_id: args.project,
+        task_id: args.task,
     };
 
     let job = client.create_job(&req).await?;
@@ -1295,6 +1305,8 @@ mod tests {
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,
             comparison_id: None,
+            project_id: None,
+            task_id: None,
         }
     }
 

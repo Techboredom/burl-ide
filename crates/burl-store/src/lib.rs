@@ -5,6 +5,7 @@ mod identity;
 mod migrations;
 mod pipelines;
 mod postgres;
+mod projects;
 
 pub use analytics::UsageAnalyticsFilter;
 pub use migrations::{AppliedMigration, LATEST_SCHEMA_VERSION};
@@ -16,8 +17,8 @@ use burl_core::{
     JobEvent,
     JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
     NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
-    PipelineStepRun, Result, Role, SessionRecord, TurnCheckpointInfo, UsageAnalyticsBuckets, User,
-    UserJobTemplate,
+    PipelineStepRun, Project, ProjectTask, Result, Role, SessionRecord, TurnCheckpointInfo,
+    UsageAnalyticsBuckets, User, UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -194,6 +195,113 @@ impl JobStore {
         match self {
             Self::Sqlite(s) => s.list_jobs_for_comparison(comparison_id).await,
             Self::Postgres(p) => p.list_jobs_for_comparison(comparison_id).await,
+        }
+    }
+
+    pub async fn list_jobs_for_project(&self, project_id: Uuid) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => s.list_jobs_for_project(project_id).await,
+            Self::Postgres(p) => p.list_jobs_for_project(project_id).await,
+        }
+    }
+
+    pub async fn list_jobs_for_task(&self, task_id: Uuid) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => s.list_jobs_for_task(task_id).await,
+            Self::Postgres(p) => p.list_jobs_for_task(task_id).await,
+        }
+    }
+
+    // --- Projects & Project Tasks ---
+
+    pub async fn create_project(&self, project: &Project) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_create_project(&s.pool, project).await,
+            Self::Postgres(p) => projects::pg_create_project(p.pool(), project).await,
+        }
+    }
+
+    pub async fn get_project(&self, id: Uuid) -> Result<Option<Project>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_get_project(&s.pool, id).await,
+            Self::Postgres(p) => projects::pg_get_project(p.pool(), id).await,
+        }
+    }
+
+    pub async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_get_project_by_slug(&s.pool, slug).await,
+            Self::Postgres(p) => projects::pg_get_project_by_slug(p.pool(), slug).await,
+        }
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_list_projects(&s.pool).await,
+            Self::Postgres(p) => projects::pg_list_projects(p.pool()).await,
+        }
+    }
+
+    pub async fn update_project(&self, project: &Project) -> Result<Option<Project>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_update_project(&s.pool, project).await,
+            Self::Postgres(p) => projects::pg_update_project(p.pool(), project).await,
+        }
+    }
+
+    pub async fn touch_project(&self, id: Uuid) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_touch_project(&s.pool, id).await,
+            Self::Postgres(p) => projects::pg_touch_project(p.pool(), id).await,
+        }
+    }
+
+    pub async fn delete_project(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_delete_project(&s.pool, id).await,
+            Self::Postgres(p) => projects::pg_delete_project(p.pool(), id).await,
+        }
+    }
+
+    pub async fn create_project_task(&self, task: &ProjectTask) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_create_project_task(&s.pool, task).await,
+            Self::Postgres(p) => projects::pg_create_project_task(p.pool(), task).await,
+        }
+    }
+
+    pub async fn get_project_task(&self, id: Uuid) -> Result<Option<ProjectTask>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_get_project_task(&s.pool, id).await,
+            Self::Postgres(p) => projects::pg_get_project_task(p.pool(), id).await,
+        }
+    }
+
+    pub async fn list_project_tasks(&self, project_id: Uuid) -> Result<Vec<ProjectTask>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_list_project_tasks(&s.pool, project_id).await,
+            Self::Postgres(p) => projects::pg_list_project_tasks(p.pool(), project_id).await,
+        }
+    }
+
+    pub async fn list_all_project_tasks(&self) -> Result<Vec<ProjectTask>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_list_all_project_tasks(&s.pool).await,
+            Self::Postgres(p) => projects::pg_list_all_project_tasks(p.pool()).await,
+        }
+    }
+
+    pub async fn update_project_task(&self, task: &ProjectTask) -> Result<Option<ProjectTask>> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_update_project_task(&s.pool, task).await,
+            Self::Postgres(p) => projects::pg_update_project_task(p.pool(), task).await,
+        }
+    }
+
+    pub async fn delete_project_task(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => projects::sqlite_delete_project_task(&s.pool, id).await,
+            Self::Postgres(p) => projects::pg_delete_project_task(p.pool(), id).await,
         }
     }
 
@@ -1102,14 +1210,16 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29
+                ?25, ?26, ?27, ?28, ?29,
+                ?30, ?31
             )
             "#,
         )
@@ -1142,6 +1252,8 @@ impl SqliteStore {
         .bind(job.visibility.as_str())
         .bind(&job.runtime_plugin_id)
         .bind(job.comparison_id.map(|u| u.to_string()))
+        .bind(job.project_id.map(|u| u.to_string()))
+        .bind(job.task_id.map(|u| u.to_string()))
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -1159,7 +1271,8 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1182,7 +1295,8 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1204,7 +1318,8 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
-                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
             FROM jobs
             WHERE comparison_id = ?1
             ORDER BY created_at ASC
@@ -1214,6 +1329,56 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("list_jobs_for_comparison failed: {e}")))?;
+
+        rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn list_jobs_for_project(&self, project_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, title, prompt, agent, repo_path, base_branch,
+                worktree_branch, workspace_path, command_override, model,
+                status, exit_code, error_message, created_at, started_at,
+                finished_at, last_seq, turns, input_tokens, output_tokens,
+                estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
+            FROM jobs
+            WHERE project_id = ?1
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(project_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("list_jobs_for_project failed: {e}")))?;
+
+        rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn list_jobs_for_task(&self, task_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, title, prompt, agent, repo_path, base_branch,
+                worktree_branch, workspace_path, command_override, model,
+                status, exit_code, error_message, created_at, started_at,
+                finished_at, last_seq, turns, input_tokens, output_tokens,
+                estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
+                require_approval, max_turns, max_cost_usd,
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id
+            FROM jobs
+            WHERE task_id = ?1
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(task_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("list_jobs_for_task failed: {e}")))?;
 
         rows.into_iter().map(row_to_job).collect()
     }
@@ -1759,6 +1924,16 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .ok()
             .flatten()
             .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        project_id: row
+            .try_get::<Option<String>, _>("project_id")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        task_id: row
+            .try_get::<Option<String>, _>("task_id")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
     })
 }
 
@@ -1840,6 +2015,8 @@ mod tests {
             created_by_name: None,
             visibility: JobVisibility::Shared,
             comparison_id: None,
+            project_id: None,
+            task_id: None,
         }
     }
 
@@ -2299,6 +2476,7 @@ steps:
             created_at: now,
             updated_at: now,
             last_run_at: None,
+            project_id: None,
         };
         store
             .upsert_pipeline(&pipeline, Some(Some("enc-secret")))
@@ -2448,6 +2626,7 @@ steps:
             visibility: JobVisibility::Shared,
             created_at: Utc::now(),
             resolved_at: None,
+            project_id: None,
         };
         store.create_comparison(&cmp).await.unwrap();
 
@@ -2568,6 +2747,75 @@ steps:
             .unwrap();
         assert!((global_spent - 0.70).abs() < 0.001);
         assert!((alice_spent - 0.45).abs() < 0.001);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_projects_and_tasks_crud_and_unlink_on_delete() {
+        let dir = std::env::temp_dir().join(format!("burl-proj-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let store = JobStore::connect_sqlite(&db).await.unwrap();
+
+        let now = Utc::now();
+        let proj = Project {
+            id: Uuid::new_v4(),
+            slug: "demo-app".to_string(),
+            name: "Demo App".to_string(),
+            description: Some("Sample uploaded project".to_string()),
+            source_kind: burl_core::ProjectSourceKind::Upload,
+            repo_url: None,
+            default_branch: Some("main".to_string()),
+            workspace_path: dir.join("demo-app").display().to_string(),
+            visibility: JobVisibility::Shared,
+            created_by: None,
+            created_by_name: Some("Tester".to_string()),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_project(&proj).await.unwrap();
+        assert_eq!(store.list_projects().await.unwrap().len(), 1);
+        assert_eq!(
+            store.get_project_by_slug("demo-app").await.unwrap().unwrap().id,
+            proj.id
+        );
+
+        let task = ProjectTask {
+            id: Uuid::new_v4(),
+            project_id: proj.id,
+            title: "Add health endpoint".to_string(),
+            description: "Expose GET /healthz".to_string(),
+            status: burl_core::ProjectTaskStatus::Todo,
+            priority: burl_core::ProjectTaskPriority::High,
+            labels: vec!["backend".to_string()],
+            default_agent: Some(AgentKind::Native),
+            default_model: None,
+            base_branch: Some("main".to_string()),
+            latest_job_id: None,
+            created_by: None,
+            created_by_name: Some("Tester".to_string()),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_project_task(&task).await.unwrap();
+        assert_eq!(store.list_project_tasks(proj.id).await.unwrap().len(), 1);
+
+        let mut job = make_job(JobStatus::Succeeded, now, Some(now));
+        job.project_id = Some(proj.id);
+        job.task_id = Some(task.id);
+        store.create_job(&job).await.unwrap();
+
+        assert_eq!(store.list_jobs_for_project(proj.id).await.unwrap().len(), 1);
+        assert_eq!(store.list_jobs_for_task(task.id).await.unwrap().len(), 1);
+
+        // Deleting project deletes tasks and unlinks jobs cleanly
+        assert!(store.delete_project(proj.id).await.unwrap());
+        assert!(store.get_project(proj.id).await.unwrap().is_none());
+        assert!(store.list_project_tasks(proj.id).await.unwrap().is_empty());
+        let reloaded_job = store.get_job(job.id).await.unwrap().unwrap();
+        assert_eq!(reloaded_job.project_id, None);
+        assert_eq!(reloaded_job.task_id, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
