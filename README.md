@@ -272,6 +272,158 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 
 ## Deployment
 
+### Standalone Linux Server (Production Binary + systemd)
+
+Run Burl as a single self-contained Rust binary on any Linux VM or bare-metal server—with embedded SQLite WAL (or optional PostgreSQL), local `git worktree` isolation, and automatic Docker/Podman detection for ephemeral `rust`/`python`/`gcc` build & test containers.
+
+#### 1. Install the Prebuilt Binary
+
+Download the release archive matching your architecture (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) from Forgejo/GitHub Releases and verify its checksum:
+
+```bash
+VERSION="v1.5.0"
+ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
+ARCHIVE="burl-${VERSION}-${ARCH}.tar.gz"
+
+# Verify checksum against SHA256SUMS.txt from the same release
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "${ARCHIVE}"
+sudo install -m 0755 "burl-${VERSION}-${ARCH}/burl" /usr/local/bin/burl
+burl --version
+```
+
+#### 2. Create Service User, Directories & Environment File
+
+```bash
+sudo useradd --system --create-home --home-dir /var/lib/burl --shell /bin/bash burl
+sudo mkdir -p /var/lib/burl /srv/repos /etc/burl
+sudo chown -R burl:burl /var/lib/burl /srv/repos
+
+# Optional: allow `burl` to spawn ephemeral build/test containers (or run `--runner docker`)
+sudo usermod -aG docker burl
+```
+
+Create `/etc/burl/burl.env` (`0600`, owned by `burl:burl`):
+
+```bash
+sudo install -o burl -g burl -m 0600 /dev/null /etc/burl/burl.env
+sudo tee /etc/burl/burl.env >/dev/null <<EOF
+# Network & Reverse Proxy
+BURL_HOST=127.0.0.1
+BURL_PORT=3080
+BURL_PUBLIC_URL=https://burl.example.com
+BURL_TRUSTED_PROXY_IPS=127.0.0.1,::1
+
+# Storage & Workspace Boundaries
+BURL_DATA_DIR=/var/lib/burl
+BURL_DEFAULT_REPO=/srv/repos
+BURL_ALLOWED_REPO_ROOTS=/srv/repos
+# Optional: switch from embedded SQLite WAL to PostgreSQL
+# BURL_DATABASE_URL=postgres://burl:password@127.0.0.1:5432/burl
+
+# Auth & Encryption at Rest (generate unique secrets with: openssl rand -hex 32)
+BURL_TOKEN=$(openssl rand -hex 32)
+BURL_ENCRYPTION_KEY=$(openssl rand -hex 32)
+
+# Execution Runner
+# - `local` runs jobs in isolated git worktrees and auto-detects Docker/Podman
+#   for ephemeral rust/python/gcc/node/go build & test containers (or uses host toolchains).
+# - `docker` / `podman` runs the agent itself inside hardened containers (set BURL_HOST=0.0.0.0
+#   or BURL_CONTROL_PLANE_URL so containers can reach the control plane).
+BURL_RUNNER=local
+
+# Guardrails & Retention
+BURL_MAX_CONCURRENT_JOBS=4
+BURL_MAX_JOB_AGE=30d
+BURL_RATE_LIMIT_RPS=20
+BURL_RATE_LIMIT_BURST=60
+
+# Optional LLM Provider Key (or configure providers in Web UI -> Settings)
+# ANTHROPIC_API_KEY=sk-ant-...
+EOF
+```
+
+#### 3. Configure & Start `systemd`
+
+Create `/etc/systemd/system/burl.service`:
+
+```ini
+[Unit]
+Description=Burl Agentic IDE & Control Plane
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=burl
+Group=burl
+WorkingDirectory=/var/lib/burl
+EnvironmentFile=/etc/burl/burl.env
+ExecStart=/usr/local/bin/burl serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+LimitNOFILE=65536
+
+# Service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/burl /srv/repos
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable, start, and verify the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now burl
+sudo systemctl status burl
+curl -fsS http://127.0.0.1:3080/api/v1/health
+```
+
+#### 4. Terminate TLS with a Reverse Proxy (WebSocket-Enabled)
+
+**Caddy** (automatic HTTPS + WebSockets out of the box):
+
+```caddyfile
+burl.example.com {
+    reverse_proxy 127.0.0.1:3080
+}
+```
+
+**Nginx** (ensure WebSocket upgrade headers and long read timeouts are enabled for live streams & PTYs):
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name burl.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/burl.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/burl.example.com/privkey.pem;
+
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+> **Note:** Because `BURL_PUBLIC_URL` starts with `https://`, Burl automatically marks browser session cookies `Secure`, so always sign in over the HTTPS reverse-proxy URL (or use `BURL_TOKEN` via the CLI).
+
 ### Docker & Docker Compose (with PostgreSQL)
 
 ```bash
@@ -280,6 +432,16 @@ export BURL_TOKEN="replace-with-strong-token"
 export ANTHROPIC_API_KEY="sk-ant-..."
 
 docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+To enable ephemeral `rust`/`python`/`gcc`/`node`/`go` build & test containers from Docker Compose via the host Docker daemon, add the opt-in sandbox overlay:
+
+```bash
+mkdir -p .burl-data && chmod 777 .burl-data
+DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) \
+BURL_HOST_DATA_DIR="$PWD/.burl-data" \
+BURL_HOST_REPO="$PWD" \
+  docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.sandbox.yml up --build -d
 ```
 
 To build standalone images:
@@ -320,10 +482,11 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 
 Burl maintains isolated pipelines for internal Forgejo testing (`.forgejo/workflows/`) and public GitHub releases (`.github/workflows/`). Because Forgejo exclusively reads `.forgejo/workflows/` when present and GitHub exclusively reads `.github/workflows/`, both can coexist in the same repository without interference.
 
-- **Forgejo (`.forgejo/workflows/test-and-push.yml`) — Local Testing & Internal Registry:**
+- **Forgejo (`.forgejo/workflows/test-and-push.yml`) — CI, Internal Registry & Releases:**
   - Runs web typecheck/build, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, and `helm lint`.
   - Builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to `ctr.int.techboredom.com:8443/burl/burl` and `ctr.int.techboredom.com:8443/burl/burl-agent` on pushes and `workflow_dispatch`.
-  - Optional Forgejo repository secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, and `REGISTRY_CA_CERT` (if the registry uses a private CA).
+  - On `v*` tags, builds stripped Linux binaries (`x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`), packages the Helm chart (`burl-<version>.tgz`), generates `SHA256SUMS.txt`, and publishes a Forgejo Release with all assets attached.
+  - Optional Forgejo repository secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `REGISTRY_CA_CERT` (private CA), and `FORGEJO_RELEASE_TOKEN` (defaults to automatic `github.token`).
 - **GitHub CI (`.github/workflows/ci.yml`):**
   - Runs web + Rust tests/clippy, Helm lint/template, and Docker smoke builds on pushes/PRs to `main`.
 - **GitHub Releases (`.github/workflows/release.yml`):**
