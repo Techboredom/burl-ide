@@ -278,14 +278,16 @@ Run Burl as a single self-contained Rust binary on any Linux VM or bare-metal se
 
 #### 1. Install the Prebuilt Binary
 
-Download the release archive matching your architecture (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) from Forgejo/GitHub Releases and verify its checksum:
+Download the release archive matching your architecture (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) from **GitHub Releases** and verify its checksum:
 
 ```bash
+REPO="burl-dev/BurlIDE" # replace with your GitHub org/repo if forked
 VERSION="v1.5.0"
 ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 ARCHIVE="burl-${VERSION}-${ARCH}.tar.gz"
 
-# Verify checksum against SHA256SUMS.txt from the same release
+curl -fsSLO "https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+curl -fsSLO "https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 tar -xzf "${ARCHIVE}"
@@ -478,19 +480,12 @@ helm upgrade --install burl deploy/helm/burl \
 
 The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`), automatic `BURL_CONTROL_PLANE_URL` wiring for headless `burl worker` Pods, dedicated `/api/v1/health/live` & `/api/v1/health/ready` probes, optional shared RWX PVC mounting onto the `burl` Deployment (`/var/lib/burl/workspaces`), optional Prometheus scrape annotations, WebSocket-ready Ingress annotations, and a default `NetworkPolicy` that denies all inbound traffic to agent Pods, allows narrow worker-bridge egress to Burl control-plane Pods, and blocks egress to cloud instance metadata (`169.254.169.254/32`).
 
-### CI/CD & Release Pipelines (Forgejo & GitHub)
+### CI/CD & Release Pipelines (GitHub Actions)
 
-Burl maintains isolated pipelines for internal Forgejo testing (`.forgejo/workflows/`) and public GitHub releases (`.github/workflows/`). Because Forgejo exclusively reads `.forgejo/workflows/` when present and GitHub exclusively reads `.github/workflows/`, both can coexist in the same repository without interference.
-
-- **Forgejo (`.forgejo/workflows/test-and-push.yml`) — CI, Internal Registry & Releases:**
-  - Runs web typecheck/build, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets -- -D warnings`, and `helm lint`.
-  - Builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) images to `ctr.int.techboredom.com:8443/burl/burl` and `ctr.int.techboredom.com:8443/burl/burl-agent` on pushes and `workflow_dispatch`.
-  - On `v*` tags, builds stripped Linux binaries (`x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`), packages the Helm chart (`burl-<version>.tgz`), generates `SHA256SUMS.txt`, and publishes a Forgejo Release with all assets attached.
-  - Optional Forgejo repository secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `REGISTRY_CA_CERT` (private CA), and `FORGEJO_RELEASE_TOKEN` (defaults to automatic `github.token`).
 - **GitHub CI (`.github/workflows/ci.yml`):**
-  - Runs web + Rust tests/clippy, Helm lint/template, and Docker smoke builds on pushes/PRs to `main`.
+  - Runs web typecheck/build, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, Helm lint/template, and Docker smoke builds on pushes and pull requests to `main`.
 - **GitHub Releases (`.github/workflows/release.yml`):**
-  - Triggered by pushing a semver tag (e.g. `git tag v1.1.0 && git push github v1.1.0`) or via `workflow_dispatch`.
+  - Triggered by pushing a semver tag (e.g. `git tag v1.5.0 && git push origin v1.5.0`) or via `workflow_dispatch`.
   - Publishes:
     - **Prebuilt binaries** (`linux/x86_64`, `linux/aarch64`, `macos/aarch64`, `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
     - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` and `ghcr.io/<owner>/burl-agent`.
