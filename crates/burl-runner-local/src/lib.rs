@@ -3,11 +3,11 @@ pub use sandbox::{LocalSandboxConfig, LocalSandboxMode, ResolvedLocalSandbox};
 
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
-    resolve_docker_host_path, scrub_std_command_env, validate_container_image_ref,
-    validate_env_key, validate_git_ref_name, BurlError, ContainerExecResult, ContainerExecSpec,
-    JobRunner, LaunchSpec, OutputChunk, OutputStream, RecoveredJob, Result, RunSpec,
-    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_allowed_launch_env, is_blocked_child_env, is_control_plane_secret_env,
+    normalize_lexical_rel_path, resolve_docker_host_path, scrub_std_command_env,
+    validate_container_image_ref, validate_env_key, validate_git_ref_name, BurlError,
+    ContainerExecResult, ContainerExecSpec, JobRunner, LaunchSpec, OutputChunk, OutputStream,
+    RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -440,7 +440,7 @@ impl JobRunner for LocalWorktreeRunner {
         };
         scrub_std_command_env(&mut std_cmd);
         for (k, v) in &launch.env {
-            if validate_env_key(k).is_ok() && !is_blocked_child_env(k) && !v.contains('\0') {
+            if is_allowed_launch_env(&launch.program, &launch.args, k) && !v.contains('\0') {
                 std_cmd.env(k, v);
             }
         }

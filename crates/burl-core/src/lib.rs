@@ -68,10 +68,11 @@ pub use runner::{
     WorkspaceHandle,
 };
 pub use security::{
-    constant_time_eq, csv_escape_safe, hex_encode, is_blocked_child_env, is_blocked_ssrf_hostname,
-    is_blocked_ssrf_ip, is_blocked_ssrf_v4, is_blocked_ssrf_v6, is_cloud_metadata_ip,
-    is_control_plane_secret_env, normalize_lexical_rel_path, path_contains_git_component,
-    percent_encode_component, scrub_std_command_env, shell_single_quote, validate_auth_subpath,
+    constant_time_eq, csv_escape_safe, hex_encode, is_allowed_launch_env, is_blocked_child_env,
+    is_blocked_ssrf_hostname, is_blocked_ssrf_ip, is_blocked_ssrf_v4, is_blocked_ssrf_v6,
+    is_burl_worker_launch, is_cloud_metadata_ip, is_control_plane_secret_env,
+    normalize_lexical_rel_path, path_contains_git_component, percent_encode_component,
+    scrub_std_command_env, shell_single_quote, validate_auth_subpath,
     validate_container_image_ref, validate_env_key, validate_git_ref_name, validate_model_name,
     CONTROL_PLANE_SECRET_ENVS, DANGEROUS_CHILD_ENV_VARS,
 };

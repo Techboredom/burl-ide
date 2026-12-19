@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
-    validate_auth_subpath, validate_container_image_ref, validate_env_key, validate_git_ref_name,
-    AuthTerminalSpec, BurlError, ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner,
-    LaunchSpec, OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState,
-    RemoteTerminal, Result, RunSpec, RunningProcess, WorkspaceHandle,
+    is_allowed_launch_env, is_blocked_child_env, is_control_plane_secret_env,
+    normalize_lexical_rel_path, validate_auth_subpath, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, AuthTerminalSpec, BurlError, ContainerExecResult,
+    ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream,
+    PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec,
+    RunningProcess, WorkspaceHandle,
 };
 use futures_util::{AsyncBufReadExt, SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::{
@@ -345,9 +346,7 @@ fn build_pod_spec(
         .env
         .iter()
         .filter(|(k, v)| {
-            validate_env_key(k).is_ok()
-                && !is_control_plane_secret_env(k)
-                && !is_blocked_child_env(k)
+            is_allowed_launch_env(&launch.program, &launch.args, k)
                 && !INTERNAL_K8S_OVERRIDE_ENVS
                     .iter()
                     .any(|ik| ik.eq_ignore_ascii_case(k))

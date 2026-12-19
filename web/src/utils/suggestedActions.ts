@@ -13,7 +13,8 @@ export interface SuggestedAction {
 const NON_ACTION_HEADING_PATTERNS: RegExp[] = [
   /\bwhat\s+(?:i'?d|to)\s+leave\s+alone\b/i,
   /\bwhat\s+works?\s+well\b/i,
-  /\bwhat'?s\s+working\b/i,
+  /\bwhat'?s\s+(?:working|already\s+strong|going\s+well|done\s+well)\b/i,
+  /\balready\s+(?:strong|solid|good|working)\b/i,
   /^(?:strengths?|pros|positives?|good\s+parts?|summary|overview|tl;?dr|context|background|conclusion|methodology|scope|files?\s+(?:changed|modified|reviewed)|tests?\s+(?:run|results?)|verification)$/i,
 ];
 
@@ -24,10 +25,13 @@ const ACTION_HEADING_PATTERNS: RegExp[] = [
   /\brecommend(?:ed|ations?)\b/i,
   /\bfollow[- ]?ups?\b/i,
   /\baction\s+items?\b/i,
-  /\b(?:bugs?|issues?|defects?|vulnerabilities|findings?)\b/i,
+  /\b(?:bugs?|issues?|defects?|vulnerabilities|findings?|security|hardening|fix\s+first)\b/i,
   /\b(?:duplicated|duplicate|overly\s+complicated|unneeded|unused|dead|redundant)\s+code\b/i,
-  /\b(?:fixes?|remediation|refactoring(?:\s+opportunities)?|cleanup|tech(?:nical)?\s+debt|code\s+smells?|improvements?|optimizations?|priorities|to[- ]?do|remaining\s+work|future\s+work|quick\s+wins?|proposed\s+changes?|opportunities)\b/i,
+  /\b(?:fixes?|remediation|refactoring(?:\s+opportunities)?|cleanup|tech(?:nical)?\s+debt|code\s+smells?|improvements?|optimizations?|priorities|to[- ]?do|remaining\s+work|future\s+work|quick\s+wins?|proposed\s+changes?|opportunities|hygiene)\b/i,
 ];
+
+const RECOMMENDATION_INTRO_RE =
+  /\b(?:recommendations?|suggested\s+(?:actions?|next\s+steps?|improvements?|changes?|fixes?)|action\s+items?|prioritized\s+(?:findings?|issues?|improvements?|fixes?|list))\b/i;
 
 const ACTIONABLE_TABLE_HEADER_RE =
   /\b(?:suggestion|recommendation|fix|action|remediation|change|refactor|improvement|proposed|solution|mitigation|next\s+step)\b/i;
@@ -49,6 +53,7 @@ function isActionHeading(text: string): boolean {
 
 function stripInlineMarkdown(text: string): string {
   return text
+    .replace(/[\u2018\u2019]/g, "'")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
@@ -192,6 +197,7 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
   let inFence = false;
   let fenceChar = "";
   let inActionSection = false;
+  let sawRecommendationIntro = false;
   let actionHeadingLevel = 0;
   let sectionRootTitle = "Suggested Actions";
   let currentSectionTitle = "Suggested Actions";
@@ -263,7 +269,9 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
       flushPendingSubheading();
       const level = headingMatch[1].length;
       const headingText = headingMatch[2].trim();
-      if (isActionHeading(headingText)) {
+      const isNumberedReviewHeading =
+        sawRecommendationIntro && /^\d+[.)]\s+\S/.test(stripInlineMarkdown(headingText));
+      if (isActionHeading(headingText) || (isNumberedReviewHeading && !isNonActionHeading(headingText))) {
         inActionSection = true;
         actionHeadingLevel = level;
         sectionRootTitle = stripInlineMarkdown(headingText).replace(/:+\s*$/, "");
@@ -376,6 +384,17 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
       actionHeadingLevel = 4;
       currentSectionTitle = stripInlineMarkdown(trimmed).replace(/:+\s*$/, "");
       continue;
+    }
+
+    if (
+      !inActionSection &&
+      !trimmed.startsWith("-") &&
+      !trimmed.startsWith("*") &&
+      !trimmed.startsWith("+") &&
+      RECOMMENDATION_INTRO_RE.test(trimmed) &&
+      trimmed.length <= 220
+    ) {
+      sawRecommendationIntro = true;
     }
 
     const indent = line.length - line.trimStart().length;

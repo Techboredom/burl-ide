@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
-    resolve_docker_host_path, validate_auth_subpath, validate_container_image_ref,
-    validate_env_key, validate_git_ref_name, AuthTerminalSpec, BurlError, ContainerExecResult,
-    ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream,
-    PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result, RunSpec,
-    RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    is_allowed_launch_env, is_blocked_child_env, is_control_plane_secret_env,
+    normalize_lexical_rel_path, resolve_docker_host_path, validate_auth_subpath,
+    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
+    BurlError, ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec,
+    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
+    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_local::LocalWorktreeRunner;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -600,12 +600,10 @@ pub fn build_container_run_invocation(
     let mut sorted_keys: Vec<&String> = launch.env.keys().collect();
     sorted_keys.sort();
     for key in sorted_keys {
-        if is_control_plane_secret_env(key)
-            || is_blocked_child_env(key)
+        if !is_allowed_launch_env(&launch.program, &launch.args, key)
             || RUNNER_INTERNAL_ENVS
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(key))
-            || validate_env_key(key).is_err()
         {
             continue;
         }

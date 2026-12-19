@@ -71,6 +71,32 @@ pub fn is_blocked_child_env(key: &str) -> bool {
             .any(|blocked| blocked.eq_ignore_ascii_case(k))
 }
 
+/// Returns `true` when `program`/`args` represent a control-plane-spawned
+/// Native Rust Agent `burl worker` process that legitimately requires its
+/// single-use `BURL_WORKER_TOKEN` environment variable.
+pub fn is_burl_worker_launch(program: &str, args: &[String]) -> bool {
+    let prog_name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    (prog_name == "burl" || prog_name == "burl.exe")
+        && args.first().map(String::as_str) == Some("worker")
+}
+
+/// Returns `true` when `key` is safe to forward from a runner's `LaunchSpec.env`
+/// to the spawned agent process. Allows `BURL_WORKER_TOKEN` strictly for
+/// `burl worker` invocations while continuing to block all other control-plane
+/// secrets and dangerous loader/shell hijack variables.
+pub fn is_allowed_launch_env(program: &str, args: &[String], key: &str) -> bool {
+    if validate_env_key(key).is_err() {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("BURL_WORKER_TOKEN") && is_burl_worker_launch(program, args) {
+        return true;
+    }
+    !is_blocked_child_env(key)
+}
+
 /// Validates an environment variable key (`^[A-Za-z_][A-Za-z0-9_]*$`, max 128 bytes).
 pub fn validate_env_key(key: &str) -> Result<()> {
     let k = key.trim();
@@ -591,6 +617,20 @@ mod tests {
         assert!(is_blocked_child_env("ld_preload"));
         assert!(is_blocked_child_env("GIT_SSH_COMMAND"));
         assert!(!is_blocked_child_env("RUST_LOG"));
+
+        let worker_args = vec!["worker".to_string()];
+        assert!(is_allowed_launch_env("burl", &worker_args, "BURL_WORKER_TOKEN"));
+        assert!(is_allowed_launch_env(
+            "/usr/local/bin/burl",
+            &worker_args,
+            "BURL_WORKER_TOKEN"
+        ));
+        assert!(!is_allowed_launch_env("burl", &worker_args, "BURL_TOKEN"));
+        assert!(!is_allowed_launch_env("burl", &worker_args, "BURL_DATABASE_URL"));
+        assert!(!is_allowed_launch_env("burl", &worker_args, "LD_PRELOAD"));
+        assert!(!is_allowed_launch_env("agy", &["-p".into()], "BURL_WORKER_TOKEN"));
+        assert!(!is_allowed_launch_env("claude", &["-p".into()], "BURL_WORKER_TOKEN"));
+        assert!(!is_allowed_launch_env("sh", &["-c".into()], "BURL_WORKER_TOKEN"));
 
         assert_eq!(csv_escape_safe("=CMD()"), "'=CMD()");
         assert_eq!(csv_escape_safe("+1,2"), "\"'+1,2\"");
