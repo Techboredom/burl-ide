@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -157,6 +158,23 @@ function InlineUnifiedDiff({ diff }: { diff: string }) {
   );
 }
 
+function SubAgentToolLabel({ toolName }: { toolName: string }) {
+  // Sub-agent inspection calls are recorded with a `subagent:<tool>` tool_name prefix.
+  if (!toolName.startsWith("subagent:")) {
+    return <span className="font-mono text-zinc-400">{toolName}</span>;
+  }
+  const bare = toolName.slice("subagent:".length);
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5">
+      <span className="inline-flex items-center gap-1 rounded border border-amber-700/60 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+        <Bot className="h-2.5 w-2.5" />
+        sub-agent
+      </span>
+      <span className="font-mono text-zinc-300">{bare}</span>
+    </span>
+  );
+}
+
 function CommandRow({
   cmd,
   showJobMeta = false,
@@ -223,7 +241,7 @@ function CommandRow({
           </div>
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
-            <span className="font-mono text-zinc-400">{cmd.tool_name}</span>
+            <SubAgentToolLabel toolName={cmd.tool_name} />
             <span className="inline-flex items-center gap-1 font-mono">
               <Clock className="h-3 w-3" />
               {formatDurationMs(cmd.duration_ms)}

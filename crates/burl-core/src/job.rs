@@ -247,6 +247,8 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_node_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_node_name: Option<String>,
@@ -277,6 +279,8 @@ pub struct CreateJobRequest {
     pub task_id: Option<Uuid>,
     #[serde(default)]
     pub runner_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

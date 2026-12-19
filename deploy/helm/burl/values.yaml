@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.6.3"
+  tag: "1.6.4"
 
 serviceAccount:
   create: true
@@ -69,6 +69,8 @@ config:
 
   # Concurrency & cost/turn guardrails
   maxConcurrentJobs: 4
+  maxConcurrentJobsPerUser: ""
+  maxQueuedJobsPerUser: ""
   defaultMaxTurns: ""
   defaultMaxCostUsd: ""
 
@@ -87,7 +89,7 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.6.3
+    image: ghcr.io/burl-dev/burl-agent:1.6.4
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""

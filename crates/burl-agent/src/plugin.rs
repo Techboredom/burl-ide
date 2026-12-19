@@ -389,6 +389,7 @@ fn parse_mapped_stream_json(
             call_id: call_id.clone(),
             tool: tool.clone(),
             input,
+            subagent: None,
         });
 
         // If the same event already carries aggregated output (e.g., Codex item.completed command_execution),
@@ -414,6 +415,7 @@ fn parse_mapped_stream_json(
                     tool: Some(tool),
                     output: output_str,
                     is_error,
+                    subagent: None,
                 });
             }
         }
@@ -450,6 +452,7 @@ fn parse_mapped_stream_json(
             tool,
             output,
             is_error,
+            subagent: None,
         });
     } else if !event_type.is_empty() && matches_any_type(&mapping.assistant_types, event_type) {
         matched = true;
@@ -571,6 +574,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         }

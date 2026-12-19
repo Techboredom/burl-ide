@@ -458,6 +458,7 @@ async fn handle_session_update(
                     call_id,
                     tool,
                     input,
+                    subagent: None,
                 })
                 .await;
         }
@@ -480,6 +481,7 @@ async fn handle_session_update(
                         tool,
                         output,
                         is_error: status == "failed",
+                        subagent: None,
                     })
                     .await;
             }

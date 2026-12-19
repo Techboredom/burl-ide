@@ -14,6 +14,12 @@ fn parse_string_vec(raw: &str) -> Vec<String> {
 fn sqlite_row_to_node(row: &sqlx::sqlite::SqliteRow) -> Result<RunnerNode> {
     let id_str: String = row.get("id");
     let tags_json: String = row.get("tags_json");
+    let assigned_queues_json: String = row
+        .try_get("assigned_queues_json")
+        .unwrap_or_else(|_| "[]".to_string());
+    let assigned_users_json: String = row
+        .try_get("assigned_users_json")
+        .unwrap_or_else(|_| "[]".to_string());
     let agents_json: String = row.get("available_agents_json");
     let max_conc: i64 = row.get("max_concurrency");
     let draining: i64 = row.get("draining");
@@ -24,6 +30,8 @@ fn sqlite_row_to_node(row: &sqlx::sqlite::SqliteRow) -> Result<RunnerNode> {
         name: row.get("name"),
         token_prefix: row.get("token_prefix"),
         tags: parse_string_vec(&tags_json),
+        assigned_queues: parse_string_vec(&assigned_queues_json),
+        assigned_users: parse_string_vec(&assigned_users_json),
         executor: row.get("executor"),
         max_concurrency: max_conc.clamp(1, 256) as u32,
         draining: draining != 0,
@@ -43,6 +51,12 @@ fn sqlite_row_to_node(row: &sqlx::sqlite::SqliteRow) -> Result<RunnerNode> {
 fn pg_row_to_node(row: &sqlx::postgres::PgRow) -> Result<RunnerNode> {
     let id_str: String = row.get("id");
     let tags_json: String = row.get("tags_json");
+    let assigned_queues_json: String = row
+        .try_get("assigned_queues_json")
+        .unwrap_or_else(|_| "[]".to_string());
+    let assigned_users_json: String = row
+        .try_get("assigned_users_json")
+        .unwrap_or_else(|_| "[]".to_string());
     let agents_json: String = row.get("available_agents_json");
     let max_conc: i32 = row.get("max_concurrency");
     let draining: bool = row.get("draining");
@@ -53,6 +67,8 @@ fn pg_row_to_node(row: &sqlx::postgres::PgRow) -> Result<RunnerNode> {
         name: row.get("name"),
         token_prefix: row.get("token_prefix"),
         tags: parse_string_vec(&tags_json),
+        assigned_queues: parse_string_vec(&assigned_queues_json),
+        assigned_users: parse_string_vec(&assigned_users_json),
         executor: row.get("executor"),
         max_concurrency: max_conc.clamp(1, 256) as u32,
         draining,
@@ -79,14 +95,16 @@ pub async fn sqlite_create_runner_node(
     token_hash: &str,
 ) -> Result<()> {
     let tags_json = serde_json::to_string(&node.tags).unwrap_or_else(|_| "[]".into());
+    let queues_json = serde_json::to_string(&node.assigned_queues).unwrap_or_else(|_| "[]".into());
+    let users_json = serde_json::to_string(&node.assigned_users).unwrap_or_else(|_| "[]".into());
     let agents_json = serde_json::to_string(&node.available_agents).unwrap_or_else(|_| "[]".into());
     sqlx::query(
         r#"
         INSERT INTO runner_nodes (
-            id, name, token_prefix, token_hash, tags_json, executor, max_concurrency,
-            draining, os, arch, hostname, version, container_cli, available_agents_json,
-            last_heartbeat_at, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            id, name, token_prefix, token_hash, tags_json, assigned_queues_json, assigned_users_json,
+            executor, max_concurrency, draining, os, arch, hostname, version, container_cli,
+            available_agents_json, last_heartbeat_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
         "#,
     )
     .bind(node.id.to_string())
@@ -94,6 +112,8 @@ pub async fn sqlite_create_runner_node(
     .bind(&node.token_prefix)
     .bind(token_hash)
     .bind(&tags_json)
+    .bind(&queues_json)
+    .bind(&users_json)
     .bind(&node.executor)
     .bind(node.max_concurrency as i64)
     .bind(if node.draining { 1_i64 } else { 0_i64 })
@@ -156,18 +176,30 @@ pub async fn sqlite_update_runner_node(
         .unwrap_or(&existing.name)
         .to_string();
     let next_tags = req.tags.clone().unwrap_or(existing.tags);
+    let next_queues = req
+        .assigned_queues
+        .clone()
+        .unwrap_or(existing.assigned_queues);
+    let next_users = req
+        .assigned_users
+        .clone()
+        .unwrap_or(existing.assigned_users);
     let next_max = req
         .max_concurrency
         .unwrap_or(existing.max_concurrency)
         .clamp(1, 256);
     let next_draining = req.draining.unwrap_or(existing.draining);
     let tags_json = serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".into());
+    let queues_json = serde_json::to_string(&next_queues).unwrap_or_else(|_| "[]".into());
+    let users_json = serde_json::to_string(&next_users).unwrap_or_else(|_| "[]".into());
     sqlx::query(
-        "UPDATE runner_nodes SET name = ?2, tags_json = ?3, max_concurrency = ?4, draining = ?5 WHERE id = ?1",
+        "UPDATE runner_nodes SET name = ?2, tags_json = ?3, assigned_queues_json = ?4, assigned_users_json = ?5, max_concurrency = ?6, draining = ?7 WHERE id = ?1",
     )
     .bind(id.to_string())
     .bind(&next_name)
     .bind(&tags_json)
+    .bind(&queues_json)
+    .bind(&users_json)
     .bind(next_max as i64)
     .bind(if next_draining { 1_i64 } else { 0_i64 })
     .execute(pool)
@@ -278,14 +310,16 @@ pub async fn pg_create_runner_node(
     token_hash: &str,
 ) -> Result<()> {
     let tags_json = serde_json::to_string(&node.tags).unwrap_or_else(|_| "[]".into());
+    let queues_json = serde_json::to_string(&node.assigned_queues).unwrap_or_else(|_| "[]".into());
+    let users_json = serde_json::to_string(&node.assigned_users).unwrap_or_else(|_| "[]".into());
     let agents_json = serde_json::to_string(&node.available_agents).unwrap_or_else(|_| "[]".into());
     sqlx::query(
         r#"
         INSERT INTO runner_nodes (
-            id, name, token_prefix, token_hash, tags_json, executor, max_concurrency,
-            draining, os, arch, hostname, version, container_cli, available_agents_json,
-            last_heartbeat_at, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            id, name, token_prefix, token_hash, tags_json, assigned_queues_json, assigned_users_json,
+            executor, max_concurrency, draining, os, arch, hostname, version, container_cli,
+            available_agents_json, last_heartbeat_at, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         "#,
     )
     .bind(node.id.to_string())
@@ -293,6 +327,8 @@ pub async fn pg_create_runner_node(
     .bind(&node.token_prefix)
     .bind(token_hash)
     .bind(&tags_json)
+    .bind(&queues_json)
+    .bind(&users_json)
     .bind(&node.executor)
     .bind(node.max_concurrency as i32)
     .bind(node.draining)
@@ -355,18 +391,30 @@ pub async fn pg_update_runner_node(
         .unwrap_or(&existing.name)
         .to_string();
     let next_tags = req.tags.clone().unwrap_or(existing.tags);
+    let next_queues = req
+        .assigned_queues
+        .clone()
+        .unwrap_or(existing.assigned_queues);
+    let next_users = req
+        .assigned_users
+        .clone()
+        .unwrap_or(existing.assigned_users);
     let next_max = req
         .max_concurrency
         .unwrap_or(existing.max_concurrency)
         .clamp(1, 256);
     let next_draining = req.draining.unwrap_or(existing.draining);
     let tags_json = serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".into());
+    let queues_json = serde_json::to_string(&next_queues).unwrap_or_else(|_| "[]".into());
+    let users_json = serde_json::to_string(&next_users).unwrap_or_else(|_| "[]".into());
     sqlx::query(
-        "UPDATE runner_nodes SET name = $2, tags_json = $3, max_concurrency = $4, draining = $5 WHERE id = $1",
+        "UPDATE runner_nodes SET name = $2, tags_json = $3, assigned_queues_json = $4, assigned_users_json = $5, max_concurrency = $6, draining = $7 WHERE id = $1",
     )
     .bind(id.to_string())
     .bind(&next_name)
     .bind(&tags_json)
+    .bind(&queues_json)
+    .bind(&users_json)
     .bind(next_max as i32)
     .bind(next_draining)
     .execute(pool)

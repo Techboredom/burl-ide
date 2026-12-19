@@ -68,6 +68,10 @@ pub enum EventPayload {
         call_id: Option<String>,
         tool: String,
         input: serde_json::Value,
+        /// Present when the tool call originates from a read-only sub-agent delegated
+        /// by `spawn_subagent`; carries the sub-agent's task label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
     ToolCallFinished {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,6 +80,10 @@ pub enum EventPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         output: Option<String>,
         is_error: bool,
+        /// Present when the tool call originates from a read-only sub-agent delegated
+        /// by `spawn_subagent`; carries the sub-agent's task label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
     ApprovalRequested {
         request_id: String,

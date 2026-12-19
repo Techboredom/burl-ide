@@ -44,8 +44,10 @@ interface Props {
   repoId?: string;
   projectId?: string;
   readOnly?: boolean;
+  activeJob?: boolean;
   openFileRequest?: { path: string; nonce: number } | null;
   searchFocusNonce?: number;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type SidebarMode = "files" | "search";
@@ -79,8 +81,10 @@ export function CodeExplorerPane({
   repoId,
   projectId,
   readOnly = false,
+  activeJob = false,
   openFileRequest,
   searchFocusNonce,
+  onDirtyChange,
 }: Props) {
   const target = useMemo<WorkspaceScope>(
     () =>
@@ -103,6 +107,7 @@ export function CodeExplorerPane({
   const [loadingFile, setLoadingFile] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [externalChange, setExternalChange] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Inline File Management state
@@ -134,6 +139,11 @@ export function CodeExplorerPane({
   const [showProblems, setShowProblems] = useState(false);
 
   const isDirty = selectedPath !== null && !isBinary && content !== savedContent;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
 
   const loadDir = useCallback(
     async (dirPath: string) => {
@@ -541,6 +551,50 @@ export function CodeExplorerPane({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isDirty, handleSave]);
+
+  // Live-reload the open file while a background job is running. If the user
+  // has unsaved changes, flag the external change instead of clobbering edits.
+  useEffect(() => {
+    if (!activeJob || readOnly || !selectedPath) return undefined;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await api.readFile(target, selectedPath);
+        if (cancelled) return;
+        if (res.is_binary) return;
+        if (res.content === savedContent) {
+          setExternalChange(false);
+          return;
+        }
+        if (isDirty) {
+          setExternalChange(true);
+          return;
+        }
+        setContent(res.content);
+        setSavedContent(res.content);
+        setExternalChange(false);
+        const langInfo = lspLanguageForPath(selectedPath);
+        if (langInfo) {
+          lspClientsRef.current.get(langInfo.language)?.didChange(selectedPath, res.content);
+        }
+      } catch {
+        // ignore transient read errors while a job writes files
+      }
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJob, readOnly, selectedPath, target, isDirty, savedContent]);
+
+  // Refresh the workspace tree while jobs run so files created by the job appear
+  useEffect(() => {
+    if (!activeJob) return undefined;
+    const timer = window.setInterval(() => {
+      void loadDir(".");
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [activeJob, loadDir]);
 
   const triggerGotoDefinition = useCallback(
     async (view: EditorView, pos: number) => {
@@ -985,6 +1039,15 @@ export function CodeExplorerPane({
             {statusMsg && (
               <span className="text-[11px] text-emerald-400">{statusMsg}</span>
             )}
+            {activeJob && (
+              <span
+                className="inline-flex items-center gap-1.5 rounded border border-emerald-800/60 bg-emerald-950/40 px-2 py-0.5 font-mono text-[10.5px] text-emerald-300"
+                title="Agent job is running in the background — files refresh live"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                Running
+              </span>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -1062,6 +1125,26 @@ export function CodeExplorerPane({
             )}
           </div>
         </div>
+
+        {externalChange && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-700/50 bg-amber-950/50 px-3 py-1.5 text-xs text-amber-200">
+            <span>
+              This file was changed by the running job. Reload it to pick up the latest
+              version — your unsaved edits will be replaced.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedPath) void openFile(selectedPath);
+                setExternalChange(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Reload file
+            </button>
+          </div>
+        )}
 
         {error && (
           <div className="border-b border-rose-900/60 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-200">

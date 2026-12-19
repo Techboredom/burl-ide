@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
+  Layers,
   Loader2,
+  Lock,
   PauseCircle,
   Pencil,
   PlayCircle,
@@ -13,6 +15,7 @@ import {
   Tag,
   Terminal,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -42,6 +45,20 @@ function formatRelativeHeartbeat(iso?: string | null): string {
   return `${Math.floor(diffHr / 24)}d ago`;
 }
 
+function parseUserListInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw.split(/[,\s]+/)) {
+    const trimmed = item.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
   const [nodes, setNodes] = useState<RunnerNode[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,6 +67,8 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
   // Enroll form
   const [name, setName] = useState("");
   const [tagsRaw, setTagsRaw] = useState("linux");
+  const [queuesRaw, setQueuesRaw] = useState("");
+  const [usersRaw, setUsersRaw] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("4");
   const [enrolling, setEnrolling] = useState(false);
   const [enrolled, setEnrolled] = useState<CreateRunnerNodeResponse | null>(null);
@@ -58,6 +77,8 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
   // Inline edit
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTags, setEditTags] = useState("");
+  const [editQueues, setEditQueues] = useState("");
+  const [editUsers, setEditUsers] = useState("");
   const [editConcurrency, setEditConcurrency] = useState("4");
   const [savingEdit, setSavingEdit] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -112,10 +133,14 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
       const res = await api.createRunnerNode({
         name: trimmed,
         tags: parseTagInput(tagsRaw),
+        assigned_queues: parseTagInput(queuesRaw),
+        assigned_users: parseUserListInput(usersRaw),
         max_concurrency: parsedConc,
       });
       setEnrolled(res);
       setName("");
+      setQueuesRaw("");
+      setUsersRaw("");
       await loadNodes(true);
       onConfigChanged();
     } catch (err) {
@@ -128,6 +153,8 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
   const startEdit = (n: RunnerNode) => {
     setEditingId(n.id);
     setEditTags(n.tags.join(", "));
+    setEditQueues((n.assigned_queues ?? []).join(", "));
+    setEditUsers((n.assigned_users ?? []).join(", "));
     setEditConcurrency(String(n.max_concurrency));
   };
 
@@ -142,6 +169,8 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
     try {
       await api.updateRunnerNode(nodeId, {
         tags: parseTagInput(editTags),
+        assigned_queues: parseTagInput(editQueues),
+        assigned_users: parseUserListInput(editUsers),
         max_concurrency: parsedConc,
       });
       setEditingId(null);
@@ -418,6 +447,32 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
               />
             </div>
           </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] text-zinc-400">
+                Assigned Queues <span className="text-zinc-600">(blank = default pool)</span>
+              </label>
+              <input
+                type="text"
+                value={queuesRaw}
+                onChange={(e) => setQueuesRaw(e.target.value)}
+                placeholder="e.g. gpu, batch, interactive"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-zinc-400">
+                Exclusive Users <span className="text-zinc-600">(blank = shared by all)</span>
+              </label>
+              <input
+                type="text"
+                value={usersRaw}
+                onChange={(e) => setUsersRaw(e.target.value)}
+                placeholder="usernames or user UUIDs (comma-separated)"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
+          </div>
           <div className="flex justify-end">
             <button
               type="submit"
@@ -553,44 +608,88 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
                   )}
                 </div>
 
-                {/* Tags */}
+                {/* Tags, Queues & User Access */}
                 {!isEditing ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Tag className="h-3 w-3 text-zinc-500" />
-                    {node.tags.length === 0 ? (
-                      <span className="text-[11px] text-zinc-500">no tags</span>
-                    ) : (
-                      node.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-amber-200"
-                        >
-                          {tag}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Tag className="h-3 w-3 text-zinc-500" />
+                      {node.tags.length === 0 ? (
+                        <span className="text-[11px] text-zinc-500">no tags</span>
+                      ) : (
+                        node.tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-amber-200"
+                          >
+                            {tag}
+                          </span>
+                        ))
+                      )}
+                      {node.available_agents.length > 0 && (
+                        <span className="ml-auto font-mono text-[10px] text-zinc-500">
+                          agents: {node.available_agents.join(", ")}
                         </span>
-                      ))
-                    )}
-                    {node.available_agents.length > 0 && (
-                      <span className="ml-auto font-mono text-[10px] text-zinc-500">
-                        agents: {node.available_agents.join(", ")}
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                      <span className="inline-flex items-center gap-1 text-zinc-500">
+                        <Layers className="h-3 w-3 text-indigo-400" />
+                        queues:
                       </span>
-                    )}
+                      {(node.assigned_queues ?? []).length === 0 ? (
+                        <span className="rounded border border-zinc-800 bg-zinc-900/70 px-1.5 py-0.5 text-zinc-400">
+                          default (general)
+                        </span>
+                      ) : (
+                        (node.assigned_queues ?? []).map((q) => (
+                          <span
+                            key={q}
+                            className="rounded border border-indigo-800/70 bg-indigo-950/40 px-1.5 py-0.5 text-indigo-200"
+                          >
+                            {q}
+                          </span>
+                        ))
+                      )}
+                      <span className="ml-1 inline-flex items-center gap-1 text-zinc-500">
+                        {(node.assigned_users ?? []).length > 0 ? (
+                          <Lock className="h-3 w-3 text-amber-400" />
+                        ) : (
+                          <Users className="h-3 w-3 text-emerald-400" />
+                        )}
+                        access:
+                      </span>
+                      {(node.assigned_users ?? []).length === 0 ? (
+                        <span className="rounded border border-emerald-900/60 bg-emerald-950/30 px-1.5 py-0.5 text-emerald-300">
+                          shared
+                        </span>
+                      ) : (
+                        (node.assigned_users ?? []).map((u) => (
+                          <span
+                            key={u}
+                            className="rounded border border-amber-800/70 bg-amber-950/40 px-1.5 py-0.5 text-amber-200"
+                          >
+                            {u}
+                          </span>
+                        ))
+                      )}
+                    </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5 sm:grid-cols-3">
-                    <div className="sm:col-span-2">
-                      <label className="mb-1 block text-[10px] text-zinc-400">
-                        Tags (comma-separated)
-                      </label>
-                      <input
-                        type="text"
-                        value={editTags}
-                        onChange={(e) => setEditTags(e.target.value)}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[10px] text-zinc-400">Max Jobs</label>
-                      <div className="flex items-center gap-1.5">
+                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <div className="sm:col-span-2">
+                        <label className="mb-1 block text-[10px] text-zinc-400">
+                          Tags (comma-separated)
+                        </label>
+                        <input
+                          type="text"
+                          value={editTags}
+                          onChange={(e) => setEditTags(e.target.value)}
+                          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] text-zinc-400">Max Jobs</label>
                         <input
                           type="number"
                           min={1}
@@ -599,16 +698,44 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
                           onChange={(e) => setEditConcurrency(e.target.value)}
                           className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
                         />
-                        <button
-                          type="button"
-                          disabled={savingEdit}
-                          onClick={() => void handleSaveEdit(node.id)}
-                          className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
-                        >
-                          <Save className="h-3 w-3" />
-                          Save
-                        </button>
                       </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[10px] text-zinc-400">
+                          Assigned Queues (blank = default pool)
+                        </label>
+                        <input
+                          type="text"
+                          value={editQueues}
+                          onChange={(e) => setEditQueues(e.target.value)}
+                          placeholder="e.g. gpu, batch"
+                          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] text-zinc-400">
+                          Exclusive Users (blank = shared by all)
+                        </label>
+                        <input
+                          type="text"
+                          value={editUsers}
+                          onChange={(e) => setEditUsers(e.target.value)}
+                          placeholder="usernames or user UUIDs"
+                          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={savingEdit}
+                        onClick={() => void handleSaveEdit(node.id)}
+                        className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                      >
+                        <Save className="h-3 w-3" />
+                        Save
+                      </button>
                     </div>
                   </div>
                 )}

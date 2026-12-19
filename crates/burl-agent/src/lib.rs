@@ -523,6 +523,7 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                         call_id,
                         tool: name.to_string(),
                         input,
+                        subagent: None,
                     });
                 }
                 return Some(out);
@@ -583,6 +584,7 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                     tool: Some(effective_tool.to_string()),
                     output: Some(output),
                     is_error,
+                    subagent: None,
                 });
             }
             Some(out)
@@ -679,6 +681,7 @@ fn parse_structured_json(json: &Value) -> Option<Vec<EventPayload>> {
                                 call_id,
                                 tool,
                                 input,
+                                subagent: None,
                             });
                         }
                         _ => {}
@@ -710,6 +713,7 @@ fn parse_structured_json(json: &Value) -> Option<Vec<EventPayload>> {
                             tool: None,
                             output,
                             is_error,
+                            subagent: None,
                         });
                     }
                 }
@@ -828,6 +832,7 @@ fn parse_structured_json(json: &Value) -> Option<Vec<EventPayload>> {
                 call_id,
                 tool,
                 input,
+                subagent: None,
             });
         }
         "tool_result" | "tool_execution_end" => {
@@ -852,6 +857,7 @@ fn parse_structured_json(json: &Value) -> Option<Vec<EventPayload>> {
                 tool,
                 output,
                 is_error,
+                subagent: None,
             });
         }
         "result" => {
@@ -977,6 +983,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         }
@@ -1077,7 +1084,7 @@ mod tests {
         assert_eq!(start_events.len(), 1);
         assert!(matches!(
             &start_events[0],
-            EventPayload::ToolCallStarted { call_id, tool, input }
+            EventPayload::ToolCallStarted { call_id, tool, input, .. }
                 if call_id.as_deref() == Some("step-2")
                 && tool == "run_command"
                 && input.get("CommandLine").and_then(Value::as_str) == Some("cargo test")
@@ -1088,7 +1095,7 @@ mod tests {
         assert_eq!(done_events.len(), 1);
         assert!(matches!(
             &done_events[0],
-            EventPayload::ToolCallFinished { call_id, tool, output, is_error }
+            EventPayload::ToolCallFinished { call_id, tool, output, is_error, .. }
                 if call_id.as_deref() == Some("step-2")
                 && tool.as_deref() == Some("run_command")
                 && output.as_deref().is_some_and(|o| o.contains("Command exited with code 0."))
@@ -1189,6 +1196,7 @@ mod tests {
                 project_id: None,
                 task_id: None,
                 runner_tags: Vec::new(),
+                queue: None,
                 assigned_node_id: None,
                 assigned_node_name: None,
             };

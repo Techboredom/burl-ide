@@ -10,8 +10,9 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use burl_core::{
-    normalize_runner_tags, sha256_hex, ActorContext, BurlError, CreateRunnerNodeRequest,
-    RunnerNode, RunnerNodeStatus, UpdateRunnerNodeRequest,
+    node_allows_user, normalize_assigned_users, normalize_queue_list, normalize_runner_tags,
+    sha256_hex, ActorContext, BurlError, CreateRunnerNodeRequest, RunnerNode, RunnerNodeStatus,
+    UpdateRunnerNodeRequest,
 };
 use chrono::Utc;
 use std::net::SocketAddr;
@@ -29,11 +30,26 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// `GET /api/v1/nodes` — Lists all enrolled compute nodes with live online/draining/offline state & active jobs.
+/// `GET /api/v1/nodes` — Lists enrolled compute nodes visible to the caller (admins see all;
+/// non-admins see shared nodes plus nodes exclusively assigned to them).
 pub(super) async fn list_nodes(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let nodes = state.node_fleet.list_nodes_with_live_state().await?;
+    let mut nodes = state.node_fleet.list_nodes_with_live_state().await?;
+    if !actor.role.can_manage_system() {
+        nodes.retain(|n| {
+            node_allows_user(&n.assigned_users, actor.user_id, Some(&actor.username))
+        });
+        let my_uid = actor.user_id.map(|u| u.to_string());
+        let my_uname = actor.username.as_str();
+        for n in &mut nodes {
+            n.assigned_users.retain(|u| {
+                my_uid.as_deref().is_some_and(|id| u.eq_ignore_ascii_case(id))
+                    || u.eq_ignore_ascii_case(my_uname)
+            });
+        }
+    }
     Ok(Json(serde_json::json!({ "nodes": nodes })))
 }
 
@@ -63,6 +79,8 @@ pub(super) async fn create_node(
     }
 
     let tags = normalize_runner_tags(&req.tags);
+    let assigned_queues = normalize_queue_list(&req.assigned_queues);
+    let assigned_users = normalize_assigned_users(&req.assigned_users);
     let max_concurrency = req.max_concurrency.clamp(1, 128);
     let (raw_token, token_hash, token_prefix) = generate_node_token()?;
     state.node_fleet.redactor().register_secret(&raw_token);
@@ -72,6 +90,8 @@ pub(super) async fn create_node(
         name: name.to_string(),
         token_prefix,
         tags,
+        assigned_queues,
+        assigned_users,
         executor: "local".to_string(),
         max_concurrency,
         draining: false,
@@ -101,7 +121,12 @@ pub(super) async fn create_node(
         Some("runner_node"),
         Some(&node.id.to_string()),
         format!("Enrolled compute node '{}'", node.name),
-        serde_json::json!({ "tags": node.tags, "max_concurrency": node.max_concurrency }),
+        serde_json::json!({
+            "tags": node.tags,
+            "assigned_queues": node.assigned_queues,
+            "assigned_users": node.assigned_users,
+            "max_concurrency": node.max_concurrency,
+        }),
         ip,
     )
     .await;
@@ -147,11 +172,21 @@ pub(super) async fn update_node(
     };
 
     let clean_tags = req.tags.as_ref().map(|t| normalize_runner_tags(t));
+    let clean_queues = req
+        .assigned_queues
+        .as_ref()
+        .map(|q| normalize_queue_list(q));
+    let clean_users = req
+        .assigned_users
+        .as_ref()
+        .map(|u| normalize_assigned_users(u));
     let clean_concurrency = req.max_concurrency.map(|c| c.clamp(1, 128));
 
     let clean_req = UpdateRunnerNodeRequest {
         name: clean_name,
         tags: clean_tags,
+        assigned_queues: clean_queues,
+        assigned_users: clean_users,
         max_concurrency: clean_concurrency,
         draining: req.draining,
     };
@@ -177,6 +212,8 @@ pub(super) async fn update_node(
         ),
         serde_json::json!({
             "tags": updated.tags,
+            "assigned_queues": updated.assigned_queues,
+            "assigned_users": updated.assigned_users,
             "max_concurrency": updated.max_concurrency,
             "draining": updated.draining,
         }),

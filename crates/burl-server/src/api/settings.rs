@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use burl_core::{
     csv_escape_safe, starter_runtime_plugins, ActorContext, AgentKind, BurlError,
-    SpendLimitsConfig, UsageAnalyticsResponse,
+    JobQueueLimitsConfig, SpendLimitsConfig, UsageAnalyticsResponse,
 };
+use crate::settings::WorkspaceLocationConfig;
 use burl_store::UsageAnalyticsFilter;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::Deserialize;
@@ -833,6 +834,106 @@ pub(super) async fn update_spend_limits(
             "default_user_monthly_usd": saved.default_user_monthly_usd,
             "overrides_count": saved.per_user_monthly_usd.len(),
             "warn_threshold_pct": saved.warn_threshold_pct,
+        }),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "limits": saved,
+        "status": status,
+    })))
+}
+
+pub(super) async fn get_workspace_location(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cfg = state.settings.get_workspace_location().await?;
+    Ok(Json(serde_json::json!({
+        "workspace_location": cfg,
+    })))
+}
+
+pub(super) async fn update_workspace_location(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<WorkspaceLocationConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let saved = state.settings.set_workspace_location(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.workspace_location_updated",
+        Some("workspace_location"),
+        Some("config"),
+        "Updated default workspace location".to_string(),
+        serde_json::json!({ "default_workspace": saved.default_workspace }),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "workspace_location": saved,
+    })))
+}
+
+pub(super) async fn get_job_limits(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut limits = state.settings.get_job_limits().await?;
+    // Non-admins only see their own per-user overrides, never other users' UUIDs or caps.
+    if !actor.role.can_manage_system() {
+        let my_uid = actor.user_id.map(|u| u.to_string());
+        let my_uname = actor.username.as_str();
+        limits.per_user_max_concurrent.retain(|k, _| {
+            my_uid.as_deref() == Some(k.as_str()) || k.as_str() == my_uname
+        });
+        limits.per_user_max_queued.retain(|k, _| {
+            my_uid.as_deref() == Some(k.as_str()) || k.as_str() == my_uname
+        });
+    }
+    let status = state.manager.job_queue_status(Some(&actor));
+    Ok(Json(serde_json::json!({
+        "limits": limits,
+        "status": status,
+    })))
+}
+
+pub(super) async fn update_job_limits(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<JobQueueLimitsConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let saved = state.settings.set_job_limits(req).await?;
+    state.manager.apply_job_limits(saved.clone());
+    let status = state.manager.job_queue_status(Some(&actor));
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.job_limits_updated",
+        Some("job_limits"),
+        Some("config"),
+        format!(
+            "Updated job concurrency & fair-use queue limits (global={:?}, default_user={:?}, default_queued={:?}, fair={})",
+            saved.global_max_concurrent,
+            saved.default_user_max_concurrent,
+            saved.default_user_max_queued,
+            saved.fair_scheduling
+        ),
+        serde_json::json!({
+            "global_max_concurrent": saved.global_max_concurrent,
+            "default_user_max_concurrent": saved.default_user_max_concurrent,
+            "per_user_max_concurrent_count": saved.per_user_max_concurrent.len(),
+            "default_user_max_queued": saved.default_user_max_queued,
+            "per_user_max_queued_count": saved.per_user_max_queued.len(),
+            "fair_scheduling": saved.fair_scheduling,
         }),
         ip,
     )

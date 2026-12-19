@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 14;
+pub const LATEST_SCHEMA_VERSION: i64 = 15;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -961,6 +961,80 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 14, name = "0014_remote_runner_nodes", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&15) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 15 failed: {e}")))?;
+
+        let job_cols: HashSet<String> = sqlx::query("PRAGMA table_info(jobs)")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite pragma table_info(jobs) failed: {e}")))?
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+
+        if !job_cols.contains("queue") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN queue TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 15 (jobs.queue) failed: {e}"))
+                })?;
+        }
+
+        let node_cols: HashSet<String> = sqlx::query("PRAGMA table_info(runner_nodes)")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!("sqlite pragma table_info(runner_nodes) failed: {e}"))
+            })?
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+
+        if !node_cols.contains("assigned_queues_json") {
+            sqlx::query(
+                "ALTER TABLE runner_nodes ADD COLUMN assigned_queues_json TEXT NOT NULL DEFAULT '[]'",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 15 (runner_nodes.assigned_queues_json) failed: {e}"
+                ))
+            })?;
+        }
+        if !node_cols.contains("assigned_users_json") {
+            sqlx::query(
+                "ALTER TABLE runner_nodes ADD COLUMN assigned_users_json TEXT NOT NULL DEFAULT '[]'",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 15 (runner_nodes.assigned_users_json) failed: {e}"
+                ))
+            })?;
+        }
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(queue);")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite migration 15 index failed: {e}")))?;
+
+        record_sqlite_migration(&mut tx, 15, "0015_node_user_queue_assignments").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 15 failed: {e}")))?;
+        info!(
+            version = 15,
+            name = "0015_node_user_queue_assignments",
+            "applied SQLite schema migration"
+        );
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1605,6 +1679,25 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 14, "0014_remote_runner_nodes").await?;
         info!(version = 14, name = "0014_remote_runner_nodes", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&15) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS queue TEXT",
+            "ALTER TABLE runner_nodes ADD COLUMN IF NOT EXISTS assigned_queues_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE runner_nodes ADD COLUMN IF NOT EXISTS assigned_users_json TEXT NOT NULL DEFAULT '[]'",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(queue)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 15 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 15, "0015_node_user_queue_assignments").await?;
+        info!(
+            version = 15,
+            name = "0015_node_user_queue_assignments",
+            "applied PostgreSQL schema migration"
+        );
     }
 
     tx.commit()

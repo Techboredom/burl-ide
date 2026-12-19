@@ -38,6 +38,14 @@ export interface SuggestedJobDraft {
   model: string | null;
   requireApproval: boolean;
   visibility: JobVisibility;
+  /** Carried over when re-running a failed/edited job (max turns). */
+  maxTurns?: number | null;
+  /** Carried over when re-running a failed/edited job (max USD). */
+  maxCostUsd?: number | null;
+  /** Carried over when re-running a failed/edited job (runner tags). */
+  runnerTags?: string[] | null;
+  /** Carried over when re-running a failed/edited job (queue name). */
+  queueName?: string | null;
 }
 
 interface Props {
@@ -52,10 +60,10 @@ interface Props {
 }
 
 const PRIORITY_STYLES: Record<SuggestedAction["priority"], string> = {
-  urgent: "border-rose-500/40 bg-rose-950/50 text-rose-300",
-  high: "border-amber-500/40 bg-amber-950/50 text-amber-300",
-  medium: "border-zinc-700 bg-zinc-900 text-zinc-400",
-  low: "border-zinc-800 bg-zinc-900/60 text-zinc-500",
+  urgent: "border-rose-500/60 bg-rose-950/70 text-rose-200",
+  high: "border-amber-500/60 bg-amber-950/70 text-amber-200",
+  medium: "border-zinc-600 bg-zinc-900/80 text-zinc-300",
+  low: "border-zinc-700 bg-zinc-900/70 text-zinc-400",
 };
 
 export function SuggestedActionsPanel({
@@ -290,22 +298,22 @@ export function SuggestedActionsPanel({
   };
 
   return (
-    <div className="border-t border-amber-500/25 bg-zinc-900/85">
+    <div className="border-t-2 border-amber-500/50 bg-gradient-to-b from-amber-950/40 via-amber-950/25 to-zinc-900/90 shadow-[0_-10px_30px_-15px_rgba(245,158,11,0.35)]">
       {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-gradient-to-r from-amber-500/15 via-amber-500/5 to-transparent px-4 py-2.5">
         <button
           type="button"
           onClick={() => setCollapsed((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200"
+          className="inline-flex items-center gap-2 rounded-md px-1.5 py-1 text-sm font-bold uppercase tracking-wide text-amber-200 hover:bg-amber-500/10 hover:text-amber-100"
         >
           {collapsed ? (
-            <ChevronRight className="h-3.5 w-3.5" />
+            <ChevronRight className="h-4 w-4" />
           ) : (
-            <ChevronDown className="h-3.5 w-3.5" />
+            <ChevronDown className="h-4 w-4" />
           )}
-          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+          <Sparkles className="h-4 w-4 text-amber-400" />
           <span>Suggested Actions</span>
-          <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.2 text-[10.5px] font-medium text-amber-200">
+          <span className="rounded-full border border-amber-500/50 bg-amber-500 px-2 py-0.5 text-[11px] font-bold text-zinc-950">
             {actions.length}
           </span>
         </button>
@@ -359,11 +367,11 @@ export function SuggestedActionsPanel({
 
       {/* Batch Action Bar */}
       {!collapsed && selectedActions.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 bg-indigo-950/30 px-4 py-1.5 text-xs">
-          <span className="text-indigo-200">
-            {selectedActions.length} selected
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/20 bg-gradient-to-r from-amber-500/15 via-amber-500/10 to-transparent px-4 py-2 text-xs">
+          <span className="text-amber-200">
+            <span className="font-bold">{selectedActions.length}</span> selected
             {selectedProject ? (
-              <span className="text-indigo-300/80"> · attaching to {selectedProject.name}</span>
+              <span className="text-amber-300/80"> · attaching to {selectedProject.name}</span>
             ) : null}
           </span>
           <div className="flex items-center gap-2">
@@ -372,12 +380,12 @@ export function SuggestedActionsPanel({
                 type="button"
                 disabled={batchBusy}
                 onClick={() => void handleBatchSaveTasks()}
-                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
               >
                 {batchBusy ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <BookmarkPlus className="h-3 w-3" />
+                  <BookmarkPlus className="h-3.5 w-3.5" />
                 )}
                 Add {selectedActions.length} to Tasks
               </button>
@@ -386,12 +394,12 @@ export function SuggestedActionsPanel({
               type="button"
               disabled={batchBusy}
               onClick={() => void handleBatchRun()}
-              className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/25 hover:bg-amber-400 disabled:opacity-50"
             >
               {batchBusy ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Play className="h-3 w-3 fill-current" />
+                <Play className="h-3.5 w-3.5 fill-current" />
               )}
               Run {selectedActions.length} {selectedActions.length === 1 ? "Job" : "Jobs"}
             </button>
@@ -512,7 +520,7 @@ export function SuggestedActionsPanel({
                         type="button"
                         disabled={isBusy || batchBusy}
                         onClick={() => void runActionAsJob(action)}
-                        className="inline-flex items-center gap-1 rounded-md bg-amber-500/90 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-bold text-zinc-950 shadow-md shadow-amber-500/20 hover:bg-amber-400 disabled:opacity-50"
                         title={
                           selectedProject
                             ? `Launch follow-up job attached to "${selectedProject.name}"`

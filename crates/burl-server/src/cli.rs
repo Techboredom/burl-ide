@@ -98,6 +98,10 @@ pub struct RunArgs {
     #[arg(long = "tag", value_delimiter = ',')]
     pub tags: Vec<String>,
 
+    /// Optional target execution queue (e.g. `default`, `gpu`, `batch`)
+    #[arg(short = 'q', long)]
+    pub queue: Option<String>,
+
     /// Stream live logs until the job reaches a terminal state
     #[arg(short, long, default_value_t = false)]
     pub follow: bool,
@@ -668,6 +672,7 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         project_id: args.project,
         task_id: args.task,
         runner_tags: args.tags,
+        queue: args.queue,
     };
 
     let job = client.create_job(&req).await?;
@@ -1441,6 +1446,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         }

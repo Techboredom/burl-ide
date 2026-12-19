@@ -247,21 +247,25 @@ impl SecretRedactor {
                 call_id,
                 tool,
                 input,
+                subagent,
             } => EventPayload::ToolCallStarted {
                 call_id,
                 tool,
                 input: self.redact_json(input),
+                subagent: subagent.map(|s| self.redact_str(&s)),
             },
             EventPayload::ToolCallFinished {
                 call_id,
                 tool,
                 output,
                 is_error,
+                subagent,
             } => EventPayload::ToolCallFinished {
                 call_id,
                 tool,
                 output: output.map(|o| self.redact_str(&o)),
                 is_error,
+                subagent: subagent.map(|s| self.redact_str(&s)),
             },
             EventPayload::ApprovalRequested {
                 request_id,
@@ -376,6 +380,7 @@ mod tests {
                 "command": "curl -H 'Authorization: Bearer topsecret12345' https://api.example.com",
                 "note": "normal text stays intact"
             }),
+            subagent: None,
         };
 
         let out = r.redact_payload(ev);

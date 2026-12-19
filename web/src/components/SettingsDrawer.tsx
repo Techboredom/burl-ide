@@ -55,6 +55,8 @@ import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
 import { ProviderAccountsTab } from "./ProviderAccountsTab";
 import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
+import { JobQueueLimitsSection } from "./JobQueueLimitsSection";
+import { WorkspaceLocationSection } from "./WorkspaceLocationSection";
 import { WebPushAndPwaSection } from "./WebPushAndPwaSection";
 
 export type SettingsTab = "general" | "tokens" | "team" | "nodes" | "providers" | "accounts" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
@@ -854,6 +856,20 @@ export function SettingsDrawer({
                       </span>
                     </div>
                     <div className="flex justify-between">
+                      <span className="text-zinc-500">Per-User Concurrency</span>
+                      <span className="text-zinc-200">
+                        {serverInfo.max_concurrent_jobs_per_user
+                          ? `${serverInfo.max_concurrent_jobs_per_user} jobs/user`
+                          : "unlimited"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Queue Scheduling</span>
+                      <span className="text-emerald-400">
+                        {serverInfo.fair_scheduling !== false ? "fair-use" : "FIFO"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
                       <span className="text-zinc-500">Default Turn Budget</span>
                       <span className="text-zinc-200">
                         {serverInfo.default_max_turns
@@ -914,6 +930,19 @@ export function SettingsDrawer({
                   </div>
                 </section>
               )}
+
+              {/* Workspace location */}
+              <WorkspaceLocationSection
+                canManageSystem={canManageSystem}
+                defaultRepoPath={serverInfo?.default_repo_path ?? null}
+                onSaved={onConfigChanged}
+              />
+
+              {/* Per-User Job Limits & Fair-Use Queue */}
+              <JobQueueLimitsSection
+                canManageSystem={canManageSystem}
+                onSaved={onConfigChanged}
+              />
 
               {/* Phase 7C: Browser Desktop Alerts */}
               <section className="space-y-2.5">

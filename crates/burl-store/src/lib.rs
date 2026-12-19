@@ -1401,7 +1401,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -1409,7 +1409,7 @@ impl SqliteStore {
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
                 ?25, ?26, ?27, ?28, ?29,
-                ?30, ?31, ?32, ?33, ?34
+                ?30, ?31, ?32, ?33, ?34, ?35
             )
             "#,
         )
@@ -1445,6 +1445,7 @@ impl SqliteStore {
         .bind(job.project_id.map(|u| u.to_string()))
         .bind(job.task_id.map(|u| u.to_string()))
         .bind(&runner_tags_json)
+        .bind(&job.queue)
         .bind(job.assigned_node_id.map(|u| u.to_string()))
         .bind(&job.assigned_node_name)
         .execute(&self.pool)
@@ -1465,7 +1466,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1489,7 +1490,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1512,7 +1513,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE comparison_id = ?1
             ORDER BY created_at ASC
@@ -1537,7 +1538,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE project_id = ?1
             ORDER BY created_at DESC
@@ -1562,7 +1563,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE task_id = ?1
             ORDER BY created_at DESC
@@ -2132,6 +2133,7 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
             .unwrap_or_default(),
+        queue: row.try_get::<Option<String>, _>("queue").ok().flatten(),
         assigned_node_id: row
             .try_get::<Option<String>, _>("assigned_node_id")
             .ok()
@@ -2225,6 +2227,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         }
@@ -3127,6 +3130,8 @@ steps:
             name: "gpu-box-01".into(),
             token_prefix: "burl_node_ab".into(),
             tags: vec!["gpu".into(), "linux".into()],
+            assigned_queues: vec!["gpu".into()],
+            assigned_users: vec!["alice".into()],
             executor: "local".into(),
             max_concurrency: 6,
             draining: false,
@@ -3185,6 +3190,8 @@ steps:
                 &burl_core::UpdateRunnerNodeRequest {
                     name: None,
                     tags: None,
+                    assigned_queues: Some(vec!["gpu".into(), "batch".into()]),
+                    assigned_users: Some(vec!["alice".into(), "bob".into()]),
                     max_concurrency: None,
                     draining: Some(true),
                 },
@@ -3192,9 +3199,12 @@ steps:
             .await
             .unwrap();
         assert!(drained.draining);
+        assert_eq!(drained.assigned_queues, vec!["gpu", "batch"]);
+        assert_eq!(drained.assigned_users, vec!["alice", "bob"]);
 
         let mut job = make_job(JobStatus::Queued, Utc::now(), None);
         job.runner_tags = vec!["gpu".into(), "linux".into()];
+        job.queue = Some("gpu".into());
         store.create_job(&job).await.unwrap();
         store
             .set_job_assigned_node(job.id, Some(node_id), Some("gpu-box-01"))
@@ -3202,6 +3212,7 @@ steps:
             .unwrap();
         let loaded = store.get_job(job.id).await.unwrap().unwrap();
         assert_eq!(loaded.runner_tags, vec!["gpu", "linux"]);
+        assert_eq!(loaded.queue.as_deref(), Some("gpu"));
         assert_eq!(loaded.assigned_node_id, Some(node_id));
         assert_eq!(loaded.assigned_node_name.as_deref(), Some("gpu-box-01"));
 

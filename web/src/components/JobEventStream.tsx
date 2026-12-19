@@ -233,11 +233,11 @@ function buildMarkdownTranscript(job: Job | undefined, items: TimelineItem[]): s
         lines.push("");
         break;
       case "tool_call_started":
-        lines.push(`- **Tool Call** \`${p.tool}\` (#${ev.seq}): \`${JSON.stringify(p.input)}\``);
+        lines.push(`- **Tool Call** \`${p.tool}\`${p.subagent ? " [sub-agent]" : ""} (#${ev.seq}): \`${JSON.stringify(p.input)}\``);
         break;
       case "tool_call_finished":
         lines.push(
-          `- **Tool Result** \`${p.tool ?? "tool"}\` (${p.is_error ? "error" : "ok"}, #${ev.seq}):`
+          `- **Tool Result** \`${p.tool ?? "tool"}\`${p.subagent ? " [sub-agent]" : ""} (${p.is_error ? "error" : "ok"}, #${ev.seq}):`
         );
         if (p.output) {
           lines.push("");
@@ -384,12 +384,16 @@ export function JobEventStream({
         case "tool_call_started":
           return (
             p.tool.toLowerCase().includes(q) ||
-            JSON.stringify(p.input).toLowerCase().includes(q)
+            JSON.stringify(p.input).toLowerCase().includes(q) ||
+            (p.subagent ?? "").toLowerCase().includes(q) ||
+            (p.subagent != null && (q === "sub-agent" || q === "subagent"))
           );
         case "tool_call_finished":
           return (
             (p.tool ?? "").toLowerCase().includes(q) ||
-            (p.output ?? "").toLowerCase().includes(q)
+            (p.output ?? "").toLowerCase().includes(q) ||
+            (p.subagent ?? "").toLowerCase().includes(q) ||
+            (p.subagent != null && (q === "sub-agent" || q === "subagent"))
           );
         case "approval_requested":
           return (
@@ -1149,29 +1153,45 @@ function EventRow({
       );
     }
 
-    case "tool_call_started":
-      return (
+    case "tool_call_started": {
+      const card = (
         <CollapsibleToolCard
           title={`Tool: ${payload.tool}`}
           subtitle={payload.call_id ? `call ${payload.call_id}` : undefined}
           preview={summarizeToolInput(payload.input)}
           time={time}
           tone="neutral"
+          badge={payload.subagent ? { label: "sub-agent", detail: payload.subagent } : undefined}
           body={JSON.stringify(payload.input, null, 2)}
         />
       );
-
-    case "tool_call_finished":
+      if (!payload.subagent) return card;
       return (
+        <div className="ml-4 border-l-2 border-amber-700/40 pl-3">
+          {card}
+        </div>
+      );
+    }
+
+    case "tool_call_finished": {
+      const card = (
         <CollapsibleToolCard
           title={`Result${payload.tool ? `: ${payload.tool}` : ""}`}
           subtitle={payload.call_id ? `call ${payload.call_id}` : undefined}
           preview={payload.is_error ? "error" : "ok"}
           time={time}
           tone={payload.is_error ? "error" : "success"}
+          badge={payload.subagent ? { label: "sub-agent", detail: payload.subagent } : undefined}
           body={payload.output ?? "(empty output)"}
         />
       );
+      if (!payload.subagent) return card;
+      return (
+        <div className="ml-4 border-l-2 border-amber-700/40 pl-3">
+          {card}
+        </div>
+      );
+    }
 
     default:
       return null;
@@ -1423,6 +1443,7 @@ function CollapsibleToolCard({
   preview,
   time,
   tone,
+  badge,
   body,
 }: {
   title: string;
@@ -1430,6 +1451,7 @@ function CollapsibleToolCard({
   preview?: string;
   time: string;
   tone: "neutral" | "success" | "error";
+  badge?: { label: string; detail?: string };
   body: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -1456,6 +1478,15 @@ function CollapsibleToolCard({
           )}
           <Wrench className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
           <span className="shrink-0">{title}</span>
+          {badge && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-700/60 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300"
+              title={badge.detail ? `Sub-agent task: ${badge.detail}` : badge.label}
+            >
+              <Bot className="h-2.5 w-2.5" />
+              {badge.label}
+            </span>
+          )}
           {preview && (
             <span className="truncate font-mono text-[11px] font-normal text-zinc-400">
               {preview}

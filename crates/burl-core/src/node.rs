@@ -23,6 +23,8 @@ impl RunnerNodeStatus {
     }
 }
 
+pub const DEFAULT_QUEUE_NAME: &str = "default";
+
 /// Public representation of an enrolled remote compute node (`burl node`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerNode {
@@ -31,6 +33,12 @@ pub struct RunnerNode {
     pub token_prefix: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Dedicated queue names this node serves (empty = default/general queue pool).
+    #[serde(default)]
+    pub assigned_queues: Vec<String>,
+    /// Exclusive user allowlist (UUIDs or usernames). Empty = shared across all users.
+    #[serde(default)]
+    pub assigned_users: Vec<String>,
     /// Reported executor mode (`"local"`, `"container"`, `"docker"`, `"podman"`).
     pub executor: String,
     pub max_concurrency: u32,
@@ -73,6 +81,10 @@ pub struct CreateRunnerNodeRequest {
     pub name: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub assigned_queues: Vec<String>,
+    #[serde(default)]
+    pub assigned_users: Vec<String>,
     #[serde(default = "default_node_concurrency")]
     pub max_concurrency: u32,
 }
@@ -87,6 +99,10 @@ pub struct UpdateRunnerNodeRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub assigned_queues: Option<Vec<String>>,
+    #[serde(default)]
+    pub assigned_users: Option<Vec<String>>,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
     #[serde(default)]
@@ -139,6 +155,119 @@ pub fn node_matches_required_tags(
             .iter()
             .any(|nt| nt.trim().eq_ignore_ascii_case(&target))
     })
+}
+
+/// Normalizes a single queue name (lowercase ASCII alphanumeric plus `-`, `_`, `.`, max 64 chars).
+pub fn normalize_queue_name(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 64 {
+        return None;
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Normalizes a list of queue names (splits comma/whitespace, lowercases, validates, deduplicates).
+pub fn normalize_queue_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split(|c: char| c == ',' || c.is_whitespace()) {
+            if let Some(q) = normalize_queue_name(part) {
+                if !out.contains(&q) {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a list of assigned user identifiers (UUIDs or usernames), trimming and deduplicating
+/// case-insensitively while preserving original casing for display.
+pub fn normalize_assigned_users(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        for part in item.split(|c: char| c == ',' || c.is_whitespace()) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                continue;
+            }
+            if !trimmed.chars().all(|c| !c.is_control()) {
+                continue;
+            }
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if `node_queues` accepts jobs targeting `job_queue`.
+///
+/// - Default queue (`None`, empty, or `"default"`): accepted by nodes with empty `assigned_queues`
+///   OR nodes explicitly including `"default"`.
+/// - Named non-default queue (e.g. `"gpu"`, `"batch"`): accepted ONLY by nodes explicitly assigned
+///   to that queue.
+pub fn node_matches_queue(assigned_queues: &[String], job_queue: Option<&str>) -> bool {
+    let target = job_queue.and_then(normalize_queue_name);
+    match target.as_deref() {
+        None | Some(DEFAULT_QUEUE_NAME) => {
+            assigned_queues.is_empty()
+                || assigned_queues
+                    .iter()
+                    .any(|q| q.trim().eq_ignore_ascii_case(DEFAULT_QUEUE_NAME))
+        }
+        Some(named) => assigned_queues
+            .iter()
+            .any(|q| q.trim().eq_ignore_ascii_case(named)),
+    }
+}
+
+/// Returns `true` if a node with `assigned_users` permits the given user to schedule jobs on it.
+///
+/// - Empty `assigned_users` means the node is shared across all users.
+/// - Non-empty `assigned_users` is **exclusive**: only users whose UUID or username matches an
+///   entry (case-insensitively) may use the node.
+pub fn node_allows_user(
+    assigned_users: &[String],
+    user_id: Option<Uuid>,
+    username: Option<&str>,
+) -> bool {
+    if assigned_users.is_empty() {
+        return true;
+    }
+    let uid_str = user_id.map(|u| u.to_string());
+    let uname = username.map(str::trim).filter(|s| !s.is_empty());
+    assigned_users.iter().any(|allowed| {
+        let a = allowed.trim();
+        uid_str
+            .as_deref()
+            .is_some_and(|u| a.eq_ignore_ascii_case(u))
+            || uname.is_some_and(|n| a.eq_ignore_ascii_case(n))
+    })
+}
+
+/// Full eligibility check combining capability tags, queue membership, and exclusive user access.
+#[allow(clippy::too_many_arguments)]
+pub fn node_matches_assignment(
+    node_name: &str,
+    node_tags: &[String],
+    assigned_queues: &[String],
+    assigned_users: &[String],
+    required_tags: &[String],
+    job_queue: Option<&str>,
+    user_id: Option<Uuid>,
+    username: Option<&str>,
+) -> bool {
+    node_matches_required_tags(node_name, node_tags, required_tags)
+        && node_matches_queue(assigned_queues, job_queue)
+        && node_allows_user(assigned_users, user_id, username)
 }
 
 /// Messages sent from a remote `burl node` daemon to the Burl control plane over WebSocket.
@@ -365,6 +494,56 @@ mod tests {
             "gpu-box-01",
             &node_tags,
             &["node:other-box".into()]
+        ));
+    }
+
+    #[test]
+    fn matches_node_queues_and_exclusive_user_assignments() {
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+
+        // Shared general node (no queues, no users)
+        assert!(node_matches_queue(&[], None));
+        assert!(node_matches_queue(&[], Some("default")));
+        assert!(!node_matches_queue(&[], Some("gpu")));
+        assert!(node_allows_user(&[], Some(alice_id), Some("alice")));
+        assert!(node_allows_user(&[], Some(bob_id), Some("bob")));
+
+        // Dedicated GPU queue node assigned exclusively to Alice
+        let queues = normalize_queue_list(&["GPU, batch".into(), "gpu".into()]);
+        assert_eq!(queues, vec!["gpu", "batch"]);
+        let users = normalize_assigned_users(&[alice_id.to_string(), "Carol".into()]);
+        assert_eq!(users.len(), 2);
+
+        assert!(!node_matches_queue(&queues, None));
+        assert!(!node_matches_queue(&queues, Some("default")));
+        assert!(node_matches_queue(&queues, Some("gpu")));
+        assert!(node_matches_queue(&queues, Some("BATCH")));
+
+        assert!(node_allows_user(&users, Some(alice_id), Some("alice")));
+        assert!(node_allows_user(&users, None, Some("carol")));
+        assert!(!node_allows_user(&users, Some(bob_id), Some("bob")));
+        assert!(!node_allows_user(&users, None, None));
+
+        assert!(node_matches_assignment(
+            "gpu-01",
+            &["gpu".into()],
+            &queues,
+            &users,
+            &["gpu".into()],
+            Some("gpu"),
+            Some(alice_id),
+            Some("alice"),
+        ));
+        assert!(!node_matches_assignment(
+            "gpu-01",
+            &["gpu".into()],
+            &queues,
+            &users,
+            &["gpu".into()],
+            Some("gpu"),
+            Some(bob_id),
+            Some("bob"),
         ));
     }
 }

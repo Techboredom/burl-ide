@@ -10,7 +10,7 @@ use burl_core::{
     validate_runtime_plugin, validate_runtime_plugin_id, ActorContext, AgentKind, BurlError,
     KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpServerRuntimeConfig,
     McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
-    RuntimePluginPublic, SpendLimitsConfig,
+    RuntimePluginPublic, SpendLimitsConfig, JobQueueLimitsConfig,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -38,7 +38,26 @@ const NS_MCP_SERVERS: &str = "mcp_servers";
 const NS_KNOWLEDGE_SOURCES: &str = "knowledge_sources";
 const NS_RUNTIME_PLUGINS: &str = "runtime_plugins";
 const NS_SPEND_LIMITS: &str = "spend_limits";
+const NS_JOB_LIMITS: &str = "job_limits";
 const NS_LDAP_CONFIG: &str = "ldap_config";
+const NS_WORKSPACE_LOCATION: &str = "workspace_location";
+
+/// Workspace location configuration. `default_workspace` overrides the startup-time
+/// CLI default repo path for new jobs that don't specify their own repo/project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceLocationConfig {
+    /// Runtime-configured default workspace directory for jobs/projects, if set.
+    /// When unset, jobs fall back to the startup-time CLI default repo path.
+    pub default_workspace: Option<String>,
+}
+
+impl Default for WorkspaceLocationConfig {
+    fn default() -> Self {
+        Self {
+            default_workspace: None,
+        }
+    }
+}
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -1346,41 +1365,92 @@ impl SettingsService {
 
     pub async fn discover_models(&self) -> Result<Vec<DiscoveredModel>> {
         let rows = self.store.list_settings(NS_MODEL_PROVIDERS).await?;
-        let mut out = Vec::new();
+        let providers: Vec<ModelProviderStored> = rows
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_str::<ModelProviderStored>(&raw).ok())
+            .collect();
 
-        for (_, raw) in rows {
-            let Ok(rec) = serde_json::from_str::<ModelProviderStored>(&raw) else {
-                continue;
-            };
+        if providers.is_empty() {
+            // Fall back to environment-configured provider so single-server setups still populate the picker
+            if let Some(env_cfg) = detect_native_provider(None) {
+                let (kind, pname, prefix) = match env_cfg.provider {
+                    LlmProvider::Anthropic => (
+                        ModelProviderKind::Anthropic,
+                        "Environment (Anthropic)".to_string(),
+                        "anthropic",
+                    ),
+                    LlmProvider::OpenAiCompatible => (
+                        ModelProviderKind::OpenaiCompatible,
+                        "Environment (OpenAI-Compatible)".to_string(),
+                        "env",
+                    ),
+                };
+                return Ok(vec![DiscoveredModel {
+                    qualified_id: format!("{prefix}/{}", env_cfg.model),
+                    id: env_cfg.model,
+                    provider_id: prefix.to_string(),
+                    provider_name: pname,
+                    provider_kind: kind,
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+
+        let ollama_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::Ollama)
+            .count();
+        let anthropic_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::Anthropic)
+            .count();
+
+        // Fetch models from all configured providers concurrently with a per-provider timeout
+        // so one slow or unreachable endpoint never blocks the model picker.
+        let futures = providers.iter().map(|rec| async move {
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.fetch_provider_models(rec),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default();
+            (rec, fetched)
+        });
+        let results = futures_util::future::join_all(futures).await;
+
+        let mut out = Vec::new();
+        for (rec, fetched_models) in results {
             let prefix = match rec.kind {
-                ModelProviderKind::Ollama => "ollama",
-                ModelProviderKind::Anthropic => "anthropic",
+                ModelProviderKind::Ollama if ollama_count == 1 => "ollama",
+                ModelProviderKind::Anthropic if anthropic_count == 1 => "anthropic",
                 _ => rec.id.as_str(),
             };
 
-            match self.fetch_provider_models(&rec).await {
-                Ok(models) if !models.is_empty() => {
-                    for m in models.into_iter().take(60) {
-                        out.push(DiscoveredModel {
-                            qualified_id: format!("{prefix}/{m}"),
-                            id: m,
-                            provider_id: rec.id.clone(),
-                            provider_name: rec.name.clone(),
-                            provider_kind: rec.kind,
-                        });
-                    }
+            let mut ordered: Vec<String> = Vec::new();
+            if let Some(def) = rec
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ordered.push(def.to_string());
+            }
+            for m in fetched_models.into_iter().take(100) {
+                if !ordered.iter().any(|existing| existing == &m) {
+                    ordered.push(m);
                 }
-                _ => {
-                    if let Some(def) = rec.default_model.clone() {
-                        out.push(DiscoveredModel {
-                            qualified_id: format!("{prefix}/{def}"),
-                            id: def,
-                            provider_id: rec.id.clone(),
-                            provider_name: rec.name.clone(),
-                            provider_kind: rec.kind,
-                        });
-                    }
-                }
+            }
+
+            for m in ordered {
+                out.push(DiscoveredModel {
+                    qualified_id: format!("{prefix}/{m}"),
+                    id: m,
+                    provider_id: rec.id.clone(),
+                    provider_name: rec.name.clone(),
+                    provider_kind: rec.kind,
+                });
             }
         }
         Ok(out)
@@ -1404,12 +1474,15 @@ impl SettingsService {
             .collect();
 
         if let Some(m) = req {
-            // 1. Match explicit `<provider_id>/<model>`
+            // 1. Match explicit `<provider_id|name|kind>/<model>`
             if let Some((prefix, rest)) = m.split_once('/') {
+                if prefix == "env" && providers.is_empty() {
+                    return detect_native_provider(Some(rest));
+                }
                 let matched = providers
                     .iter()
-                    .find(|p| p.id == prefix)
-                    .or_else(|| match prefix {
+                    .find(|p| p.id == prefix || p.name.eq_ignore_ascii_case(prefix))
+                    .or_else(|| match prefix.to_ascii_lowercase().as_str() {
                         "ollama" => providers
                             .iter()
                             .find(|p| p.kind == ModelProviderKind::Ollama),
@@ -1430,9 +1503,18 @@ impl SettingsService {
                     return Some(self.provider_to_native_config(rec, Some(rest)));
                 }
             }
+
+            // 2. Match unqualified model name against any provider's configured default_model
+            if let Some(rec) = providers.iter().find(|p| {
+                p.default_model
+                    .as_deref()
+                    .is_some_and(|def| def.trim().eq_ignore_ascii_case(m))
+            }) {
+                return Some(self.provider_to_native_config(rec, Some(m)));
+            }
         }
 
-        // 2. Use configured default provider (or first configured provider)
+        // 3. Use configured default provider (or first configured provider)
         if let Some(rec) = providers
             .iter()
             .find(|p| p.is_default)
@@ -1441,7 +1523,7 @@ impl SettingsService {
             return Some(self.provider_to_native_config(rec, req));
         }
 
-        // 3. Fall back to process environment variables
+        // 4. Fall back to process environment variables
         detect_native_provider(req)
     }
 
@@ -2157,6 +2239,129 @@ impl SettingsService {
             .map_err(|e| BurlError::Store(format!("serialize spend_limits failed: {e}")))?;
         self.store
             .upsert_setting(NS_SPEND_LIMITS, "config", &encoded)
+            .await?;
+        Ok(cfg)
+    }
+
+    // --- Per-User Job Concurrency & Fair-Use Queue Limits ---
+
+    pub async fn get_job_limits(&self) -> Result<JobQueueLimitsConfig> {
+        let Some(raw) = self.store.get_setting(NS_JOB_LIMITS, "config").await? else {
+            return Ok(JobQueueLimitsConfig::default());
+        };
+        serde_json::from_str::<JobQueueLimitsConfig>(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt job_limits setting: {e}")))
+    }
+
+    pub async fn set_job_limits(
+        &self,
+        mut cfg: JobQueueLimitsConfig,
+    ) -> Result<JobQueueLimitsConfig> {
+        let mut cleaned_concurrent = BTreeMap::new();
+        for (k, v) in cfg.per_user_max_concurrent {
+            let key = k.trim().to_string();
+            if key.is_empty() || v == 0 {
+                continue;
+            }
+            cleaned_concurrent.insert(key, v);
+        }
+        cfg.per_user_max_concurrent = cleaned_concurrent;
+
+        let mut cleaned_queued = BTreeMap::new();
+        for (k, v) in cfg.per_user_max_queued {
+            let key = k.trim().to_string();
+            if key.is_empty() || v == 0 {
+                continue;
+            }
+            cleaned_queued.insert(key, v);
+        }
+        cfg.per_user_max_queued = cleaned_queued;
+
+        let mut cleaned_queue_conc = BTreeMap::new();
+        for (k, v) in cfg.per_queue_max_concurrent {
+            if let Some(q) = burl_core::normalize_queue_name(&k) {
+                if v > 0 {
+                    cleaned_queue_conc.insert(q, v);
+                }
+            }
+        }
+        cfg.per_queue_max_concurrent = cleaned_queue_conc;
+
+        let mut cleaned_queue_user_conc = BTreeMap::new();
+        for (k, v) in cfg.per_queue_user_max_concurrent {
+            if let Some(q) = burl_core::normalize_queue_name(&k) {
+                if v > 0 {
+                    cleaned_queue_user_conc.insert(q, v);
+                }
+            }
+        }
+        cfg.per_queue_user_max_concurrent = cleaned_queue_user_conc;
+
+        let encoded = serde_json::to_string(&cfg)
+            .map_err(|e| BurlError::Store(format!("serialize job_limits failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_JOB_LIMITS, "config", &encoded)
+            .await?;
+        Ok(cfg)
+    }
+
+    // --- Workspace Location ---
+
+    pub async fn get_workspace_location(&self) -> Result<WorkspaceLocationConfig> {
+        let Some(raw) = self.store.get_setting(NS_WORKSPACE_LOCATION, "config").await? else {
+            return Ok(WorkspaceLocationConfig::default());
+        };
+        serde_json::from_str::<WorkspaceLocationConfig>(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt workspace_location setting: {e}")))
+    }
+
+    pub async fn set_workspace_location(
+        &self,
+        mut cfg: WorkspaceLocationConfig,
+    ) -> Result<WorkspaceLocationConfig> {
+        let trimmed = cfg
+            .default_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref p) = trimmed {
+            if p.starts_with('-') {
+                return Err(BurlError::InvalidRequest(
+                    "workspace location cannot start with '-'".to_string(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(p).map_err(|_| {
+                BurlError::InvalidRequest(format!(
+                    "workspace location does not exist or is not a directory: {p}"
+                ))
+            })?;
+            if !canonical.is_dir() {
+                return Err(BurlError::InvalidRequest(format!(
+                    "workspace location is not a directory: {p}"
+                )));
+            }
+            // If allowed roots are configured, the path must resolve inside one of them.
+            if !self.allowed_roots.is_empty() {
+                let ok = self.allowed_roots.iter().any(|root| {
+                    let r = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                    canonical.starts_with(&r)
+                });
+                if !ok {
+                    return Err(BurlError::Forbidden(format!(
+                        "workspace location is outside the configured allowed roots"
+                    )));
+                }
+            }
+            cfg.default_workspace = Some(canonical.display().to_string());
+        } else {
+            cfg.default_workspace = None;
+        }
+
+        let encoded = serde_json::to_string(&cfg)
+            .map_err(|e| BurlError::Store(format!("serialize workspace_location failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_WORKSPACE_LOCATION, "config", &encoded)
             .await?;
         Ok(cfg)
     }
@@ -3731,6 +3936,68 @@ version_args: ["v1.0.0"]
             sb.decrypt_with_aad(&ct_v1, NS_GIT_CREDENTIALS, "any-key").unwrap(),
             "legacy-secret"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_location_validates_path_and_persists_canonical_form() {
+        let dir = std::env::temp_dir().join(format!("burl-ws-loc-{}", Uuid::new_v4()));
+        let ws = dir.join("workspace-dir");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = JobStore::connect_sqlite(&dir.join("burl.db"))
+            .await
+            .unwrap();
+        let sb = SecretBox::from_env_or_data_dir(None, &dir).unwrap();
+        let redactor = Arc::new(SecretRedactor::new(Vec::new()));
+        let svc = SettingsService::new(store.clone(), sb, Arc::clone(&redactor))
+            .await
+            .unwrap();
+
+        // Setting an empty location stores a clean default
+        let cleared = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.default_workspace, None);
+
+        // Reject a non-existent path
+        let err = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: Some(dir.join("does-not-exist").display().to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not exist"));
+
+        // Persist a valid directory in canonical form
+        let configured = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: Some(ws.display().to_string()),
+            })
+            .await
+            .unwrap();
+        let canonical = std::fs::canonicalize(&ws).unwrap();
+        assert_eq!(
+            configured.default_workspace.as_deref(),
+            Some(canonical.display().to_string().as_str())
+        );
+
+        let loaded = svc.get_workspace_location().await.unwrap();
+        assert_eq!(loaded.default_workspace, configured.default_workspace);
+
+        // A non-directory must be rejected
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let err = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: Some(file.display().to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

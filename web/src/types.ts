@@ -65,6 +65,7 @@ export interface Job {
   project_id?: string | null;
   task_id?: string | null;
   runner_tags?: string[];
+  queue?: string | null;
   assigned_node_id?: string | null;
   assigned_node_name?: string | null;
 }
@@ -112,6 +113,7 @@ export interface CreateJobRequest {
   project_id?: string;
   task_id?: string;
   runner_tags?: string[];
+  queue?: string;
 }
 
 export interface PlanEntry {
@@ -156,6 +158,8 @@ export type EventPayload =
       call_id?: string;
       tool: string;
       input: unknown;
+      /** Set when this tool call originates from a read-only sub-agent delegated by spawn_subagent; carries the sub-agent's task label. */
+      subagent?: string | null;
     }
   | {
       kind: "tool_call_finished";
@@ -163,6 +167,8 @@ export type EventPayload =
       tool: string | null;
       output?: string;
       is_error: boolean;
+      /** Set when this tool call originates from a read-only sub-agent delegated by spawn_subagent; carries the sub-agent's task label. */
+      subagent?: string | null;
     }
   | {
       kind: "approval_requested";
@@ -237,6 +243,11 @@ export interface ServerInfo {
   store: string;
   notifications_enabled: boolean;
   max_concurrent_jobs: number;
+  max_concurrent_jobs_per_user?: number | null;
+  max_queued_jobs_per_user?: number | null;
+  fair_scheduling?: boolean;
+  active_jobs_count?: number;
+  queued_jobs_count?: number;
   default_max_turns: number | null;
   default_max_cost_usd: number | null;
   schema_version?: number;
@@ -1339,6 +1350,56 @@ export interface SpendLimitsResponse {
   status: MonthlySpendStatus;
 }
 
+export interface WorkspaceLocationConfig {
+  /** Runtime-configured default workspace directory for jobs/projects, if set. */
+  default_workspace: string | null;
+}
+
+export interface JobQueueLimitsConfig {
+  global_max_concurrent?: number | null;
+  default_user_max_concurrent?: number | null;
+  per_user_max_concurrent: Record<string, number>;
+  default_user_max_queued?: number | null;
+  per_user_max_queued: Record<string, number>;
+  per_queue_max_concurrent: Record<string, number>;
+  per_queue_user_max_concurrent: Record<string, number>;
+  fair_scheduling: boolean;
+}
+
+export interface QueueUsageSummary {
+  queue: string;
+  active_jobs: number;
+  queued_jobs: number;
+  max_concurrent_limit?: number | null;
+  per_user_max_concurrent_limit?: number | null;
+}
+
+export interface UserQueueUsage {
+  owner_key: string;
+  display_name?: string | null;
+  queue?: string | null;
+  active_jobs: number;
+  queued_jobs: number;
+  max_concurrent_limit?: number | null;
+  max_queued_limit?: number | null;
+}
+
+export interface JobQueueStatus {
+  active_total: number;
+  queued_total: number;
+  effective_global_max_concurrent?: number | null;
+  effective_default_user_max_concurrent?: number | null;
+  effective_default_user_max_queued?: number | null;
+  fair_scheduling: boolean;
+  queues: QueueUsageSummary[];
+  users: UserQueueUsage[];
+}
+
+export interface JobLimitsResponse {
+  limits: JobQueueLimitsConfig;
+  status: JobQueueStatus;
+}
+
 // --- Phase 20: PWA & Mobile Web Push Notifications (VAPID) ---
 
 export interface PushSubscriptionKeys {
@@ -1628,6 +1689,8 @@ export interface RunnerNode {
   name: string;
   token_prefix: string;
   tags: string[];
+  assigned_queues?: string[];
+  assigned_users?: string[];
   executor: string;
   max_concurrency: number;
   draining: boolean;
@@ -1646,6 +1709,8 @@ export interface RunnerNode {
 export interface CreateRunnerNodeRequest {
   name: string;
   tags?: string[];
+  assigned_queues?: string[];
+  assigned_users?: string[];
   max_concurrency?: number;
 }
 
@@ -1657,6 +1722,8 @@ export interface CreateRunnerNodeResponse {
 export interface UpdateRunnerNodeRequest {
   name?: string;
   tags?: string[];
+  assigned_queues?: string[];
+  assigned_users?: string[];
   max_concurrency?: number;
   draining?: boolean;
 }

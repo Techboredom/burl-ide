@@ -60,11 +60,14 @@ import type {
   UpsertRuntimePluginRequest,
   RewindJobRequest,
   ServerInfo,
+  JobLimitsResponse,
+  JobQueueLimitsConfig,
   SpendLimitsConfig,
   SpendLimitsResponse,
   TestWebPushResponse,
   TurnCheckpointInfo,
   UsageAnalyticsQuery,
+  WorkspaceLocationConfig,
   UsageAnalyticsResponse,
   UpsertGitCredentialRequest,
   UpsertModelProviderRequest,
@@ -129,6 +132,18 @@ async function authedFetch(
 
   const res = await fetch(path, { ...init, headers, credentials: "include" });
   if (res.status === 401) {
+    // Surface expired/invalid sessions to the app so it can auto-clear and re-prompt.
+    // The login/token endpoints throw 401 for bad credentials too; the App ignores
+    // the event while it is already on the sign-in screen.
+    if (typeof window !== "undefined") {
+      try {
+        window.dispatchEvent(
+          new CustomEvent("burl:session-expired", { detail: { path } })
+        );
+      } catch {
+        // ignore event dispatch errors
+      }
+    }
     throw new UnauthorizedError();
   }
   if (!res.ok) {
@@ -1049,6 +1064,27 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(cfg),
     }),
+  getJobLimits: (): Promise<JobLimitsResponse> =>
+    apiFetch<JobLimitsResponse>("/api/v1/settings/job-limits"),
+  updateJobLimits: (cfg: JobQueueLimitsConfig): Promise<JobLimitsResponse> =>
+    apiFetch<JobLimitsResponse>("/api/v1/settings/job-limits", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  getWorkspaceLocation: async (): Promise<{ workspace_location: WorkspaceLocationConfig }> =>
+    apiFetch<{ workspace_location: WorkspaceLocationConfig }>(
+      "/api/v1/settings/workspace"
+    ),
+  updateWorkspaceLocation: async (
+    cfg: WorkspaceLocationConfig
+  ): Promise<{ workspace_location: WorkspaceLocationConfig }> =>
+    apiFetch<{ workspace_location: WorkspaceLocationConfig }>(
+      "/api/v1/settings/workspace",
+      {
+        method: "PUT",
+        body: JSON.stringify(cfg),
+      }
+    ),
 
   // --- Phase 20: PWA & Mobile Web Push Subscriptions (VAPID) ---
   listMyPushSubscriptions: (): Promise<PushSubscriptionsResponse> =>

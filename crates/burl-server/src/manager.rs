@@ -8,6 +8,7 @@ use crate::provider_auth::ProviderAuthService;
 use crate::pty::PtyManager;
 use crate::redact::SecretRedactor;
 use crate::repos;
+use crate::scheduler::{AcquireOutcome, FairJobScheduler, JobOwner};
 use crate::settings::{ResolvedRuntimePlugin, SettingsService};
 use crate::workspace;
 use burl_agent::control::{AgentControl, ApprovalDecision, ApprovalRequest};
@@ -18,7 +19,8 @@ use burl_core::{
     ActorContext,
     AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, ComparisonDetail,
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
-    DashboardEvent, EventPayload, Job, JobComparison, JobEvent, JobRunner, JobStatus, LaunchSpec,
+    DashboardEvent, EventPayload, Job, JobComparison, JobEvent, JobQueueLimitsConfig,
+    JobQueueStatus, JobRunner, JobStatus, LaunchSpec,
     MonthlySpendStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
     PolicyEngine,
     PromoteWinnerRequest, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest,
@@ -36,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -65,6 +67,8 @@ pub struct JobManagerConfig {
     pub settings: Arc<SettingsService>,
     pub provider_auth: Arc<ProviderAuthService>,
     pub max_concurrent_jobs: usize,
+    pub max_concurrent_jobs_per_user: Option<usize>,
+    pub max_queued_jobs_per_user: Option<usize>,
     pub default_max_turns: Option<u32>,
     pub default_max_cost_usd: Option<f64>,
     pub audit: Arc<AuditService>,
@@ -126,8 +130,7 @@ pub struct JobManager {
     allowed_repo_roots: Vec<PathBuf>,
     settings: Arc<SettingsService>,
     provider_auth: Arc<ProviderAuthService>,
-    max_concurrent_jobs: usize,
-    concurrency_limit: Option<Arc<Semaphore>>,
+    scheduler: Arc<FairJobScheduler>,
     default_max_turns: Option<u32>,
     default_max_cost_usd: Option<f64>,
     max_job_age: Option<Duration>,
@@ -158,8 +161,11 @@ impl JobManager {
         config: JobManagerConfig,
     ) -> Arc<Self> {
         let (dashboard_tx, _) = broadcast::channel(DASHBOARD_CHANNEL_CAPACITY);
-        let concurrency_limit = (config.max_concurrent_jobs > 0)
-            .then(|| Arc::new(Semaphore::new(config.max_concurrent_jobs)));
+        let scheduler = FairJobScheduler::new(
+            config.max_concurrent_jobs,
+            config.max_concurrent_jobs_per_user,
+            config.max_queued_jobs_per_user,
+        );
 
         let allowed_repo_roots = config
             .allowed_repo_roots
@@ -185,8 +191,7 @@ impl JobManager {
             allowed_repo_roots,
             settings: config.settings,
             provider_auth: config.provider_auth,
-            max_concurrent_jobs: config.max_concurrent_jobs,
-            concurrency_limit,
+            scheduler,
             default_max_turns: config.default_max_turns.filter(|&t| t > 0),
             default_max_cost_usd: config.default_max_cost_usd.filter(|&c| c > 0.0),
             max_job_age: config.max_job_age.filter(|d| !d.is_zero()),
@@ -402,6 +407,7 @@ impl JobManager {
                 if owns_job {
                     debug!(job_id = %job_id, "applying cross-replica Cancel command");
                     self.cancelled_jobs.write().await.insert(job_id);
+                    self.scheduler.cancel_queued(job_id);
                     if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
                         tok.cancel();
                     }
@@ -702,8 +708,18 @@ impl JobManager {
         &self.notifier
     }
 
-    pub fn default_repo_path(&self) -> &PathBuf {
-        &self.default_repo_path
+    /// Effective default repository/workspace path for new jobs: the runtime-configured
+    /// workspace location takes precedence over the startup-time CLI default.
+    pub async fn effective_default_repo_path(&self) -> PathBuf {
+        let configured = self
+            .settings
+            .get_workspace_location()
+            .await
+            .ok()
+            .and_then(|c| c.default_workspace)
+            .map(|p| PathBuf::from(p))
+            .filter(|p| !p.as_os_str().is_empty());
+        configured.unwrap_or_else(|| self.default_repo_path.clone())
     }
 
     pub fn repos_dir(&self) -> &PathBuf {
@@ -965,7 +981,34 @@ impl JobManager {
 
 
     pub fn max_concurrent_jobs(&self) -> usize {
-        self.max_concurrent_jobs
+        self.scheduler.effective_global_max_concurrent()
+    }
+
+    pub fn max_concurrent_jobs_per_user(&self) -> Option<usize> {
+        self.scheduler.effective_default_user_max_concurrent()
+    }
+
+    pub fn max_queued_jobs_per_user(&self) -> Option<usize> {
+        self.scheduler.effective_default_user_max_queued()
+    }
+
+    pub fn fair_scheduling(&self) -> bool {
+        self.scheduler.fair_scheduling()
+    }
+
+    pub fn apply_job_limits(&self, limits: JobQueueLimitsConfig) {
+        self.scheduler.apply_limits(limits);
+    }
+
+    pub fn job_queue_status(&self, actor: Option<&ActorContext>) -> JobQueueStatus {
+        let filter = actor.and_then(|a| {
+            if a.role.can_manage_system() {
+                None
+            } else {
+                Some(JobOwner::from_actor(a.user_id, &a.username, &a.display_name).key())
+            }
+        });
+        self.scheduler.status_snapshot(filter.as_deref())
     }
 
     pub fn default_max_turns(&self) -> Option<u32> {
@@ -1365,6 +1408,43 @@ impl JobManager {
             .await
     }
 
+    /// Fails fast with `Forbidden` when a job explicitly targets a node (`node:<name>`) or
+    /// dedicated queue whose enrolled compute nodes are exclusively assigned to other users.
+    async fn validate_node_assignment_access(
+        &self,
+        required_tags: &[String],
+        job_queue: Option<&str>,
+        actor: &ActorContext,
+    ) -> Result<()> {
+        let has_dedicated_queue = job_queue
+            .and_then(burl_core::normalize_queue_name)
+            .is_some_and(|q| q != burl_core::DEFAULT_QUEUE_NAME);
+        if required_tags.is_empty() && !has_dedicated_queue {
+            return Ok(());
+        }
+        let nodes = self.store.list_runner_nodes().await?;
+        let matching_by_capability: Vec<&burl_core::RunnerNode> = nodes
+            .iter()
+            .filter(|n| {
+                burl_core::node_matches_required_tags(&n.name, &n.tags, required_tags)
+                    && burl_core::node_matches_queue(&n.assigned_queues, job_queue)
+            })
+            .collect();
+        if matching_by_capability.is_empty() {
+            return Ok(());
+        }
+        let any_authorized = matching_by_capability.iter().any(|n| {
+            burl_core::node_allows_user(&n.assigned_users, actor.user_id, Some(&actor.username))
+        });
+        if !any_authorized {
+            return Err(BurlError::Forbidden(
+                "You do not have access to any compute node matching the requested queue/tags (nodes are exclusively assigned to other users)."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn create_and_start_job(
         self: &Arc<Self>,
         req: CreateJobRequest,
@@ -1392,6 +1472,16 @@ impl JobManager {
     ) -> Result<Job> {
         let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
+        let job_queue = req
+            .queue
+            .as_deref()
+            .and_then(burl_core::normalize_queue_name);
+        let normalized_tags = burl_core::normalize_runner_tags(&req.runner_tags);
+        self.validate_node_assignment_access(&normalized_tags, job_queue.as_deref(), actor)
+            .await?;
+        let job_owner = JobOwner::from_actor(actor.user_id, &actor.username, &actor.display_name);
+        self.scheduler
+            .check_queue_capacity(job_queue.as_deref(), &job_owner)?;
 
         let has_cmd_override = req
             .command_override
@@ -1514,6 +1604,7 @@ impl JobManager {
             None => None,
         };
 
+        let effective_default = self.effective_default_repo_path().await;
         let mut repo_path = req
             .repo_path
             .as_deref()
@@ -1521,7 +1612,7 @@ impl JobManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| linked_project.as_ref().map(|p| p.workspace_path.clone()))
-            .unwrap_or_else(|| self.default_repo_path.display().to_string());
+            .unwrap_or_else(|| effective_default.display().to_string());
 
         if let Some(ref proj) = linked_project {
             if self.runner_name == "k8s-pod"
@@ -1637,7 +1728,8 @@ impl JobManager {
             comparison_id,
             project_id: resolved_project_id,
             task_id: resolved_task_id,
-            runner_tags: burl_core::normalize_runner_tags(&req.runner_tags),
+            runner_tags: normalized_tags,
+            queue: job_queue,
             assigned_node_id: None,
             assigned_node_name: None,
         };
@@ -1687,8 +1779,15 @@ impl JobManager {
         let mgr = Arc::clone(self);
         let job_clone = created.clone();
         tokio::spawn(async move {
-            mgr.execute_job(job_clone, None, None, extra_env, allow_privileged_exec)
-                .await;
+            mgr.execute_job(
+                job_clone,
+                job_owner,
+                None,
+                None,
+                extra_env,
+                allow_privileged_exec,
+            )
+            .await;
         });
 
         Ok(created)
@@ -1762,6 +1861,7 @@ impl JobManager {
             None => None,
         };
 
+        let effective_default = self.effective_default_repo_path().await;
         let mut repo_path = req
             .repo_path
             .as_deref()
@@ -1769,7 +1869,7 @@ impl JobManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| cmp_project.as_ref().map(|p| p.workspace_path.clone()))
-            .unwrap_or_else(|| self.default_repo_path.display().to_string());
+            .unwrap_or_else(|| effective_default.display().to_string());
 
         if repo_path.starts_with('-') {
             return Err(BurlError::InvalidRequest(
@@ -1945,6 +2045,7 @@ impl JobManager {
                 project_id: req.project_id,
                 task_id: None,
                 runner_tags: Vec::new(),
+                queue: None,
             };
             self.create_and_start_job_internal(
                 job_req,
@@ -2247,12 +2348,18 @@ impl JobManager {
     ) -> Result<Job> {
         let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
+        let job_owner = JobOwner::from_actor(actor.user_id, &actor.username, &actor.display_name);
 
         let existing = self
             .store
             .get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))?;
+
+        self.validate_node_assignment_access(&existing.runner_tags, existing.queue.as_deref(), actor)
+            .await?;
+        self.scheduler
+            .check_queue_capacity(existing.queue.as_deref(), &job_owner)?;
 
         if existing.status.is_active() {
             return Err(BurlError::InvalidState("job is already active".to_string()));
@@ -2304,6 +2411,7 @@ impl JobManager {
         tokio::spawn(async move {
             mgr.execute_job(
                 job_clone,
+                job_owner,
                 Some(checkpoint),
                 req.prompt,
                 HashMap::new(),
@@ -2759,6 +2867,7 @@ impl JobManager {
     async fn execute_job(
         self: Arc<Self>,
         job: Job,
+        owner: JobOwner,
         resume_checkpoint: Option<String>,
         followup_prompt: Option<String>,
         extra_env: HashMap<String, String>,
@@ -2774,54 +2883,98 @@ impl JobManager {
                 .clone()
         };
 
-        // Enforce concurrency queue limit with cancellation-aware waiting
-        let _concurrency_permit = if let Some(sem) = &self.concurrency_limit {
-            match sem.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    let _ = self
-                        .emit_event(
-                            job_id,
-                            EventPayload::SystemNotice {
-                                level: NoticeLevel::Info,
-                                message: format!(
-                                    "Queued: waiting for an open execution slot (max concurrency: {})",
-                                    self.max_concurrent_jobs
-                                ),
-                            },
-                        )
-                        .await;
+        // Enforce global + per-queue + per-user concurrency caps with fair-use queueing and cancellation-aware waiting
+        let _concurrency_permit = match self
+            .scheduler
+            .enqueue(job_id, job.queue.as_deref(), owner)
+        {
+            AcquireOutcome::Immediate(permit) => permit,
+            AcquireOutcome::Queued {
+                rx,
+                queue,
+                queue_position,
+                user_active,
+                user_limit,
+                queue_active,
+                queue_limit,
+                global_active,
+                global_limit,
+                fair_scheduling,
+            } => {
+                let mut reasons = Vec::new();
+                if let Some(ulim) = user_limit {
+                    reasons.push(format!("user active: {user_active}/{ulim}"));
+                }
+                if let Some(qlim) = queue_limit {
+                    reasons.push(format!("queue '{queue}' active: {queue_active}/{qlim}"));
+                }
+                if let Some(glim) = global_limit {
+                    reasons.push(format!("global active: {global_active}/{glim}"));
+                }
+                let queue_mode = if fair_scheduling {
+                    "fair-use queue"
+                } else {
+                    "FIFO queue"
+                };
+                let detail = if reasons.is_empty() {
+                    format!(
+                        "Queued in '{queue}' (position #{queue_position}, {queue_mode}): waiting for an open execution slot"
+                    )
+                } else {
+                    format!(
+                        "Queued in '{queue}' (position #{queue_position}, {queue_mode}): waiting for an open execution slot ({})",
+                        reasons.join(", ")
+                    )
+                };
+                let _ = self
+                    .emit_event(
+                        job_id,
+                        EventPayload::SystemNotice {
+                            level: NoticeLevel::Info,
+                            message: detail,
+                        },
+                    )
+                    .await;
 
-                    tokio::select! {
-                        _ = queued_cancel.cancelled() => {
-                            self.queued_cancels.write().await.remove(&job_id);
-                            self.cancelled_jobs.write().await.remove(&job_id);
-                            let _ = self
-                                .transition_status(
-                                    job_id,
-                                    Some(JobStatus::Queued),
-                                    JobStatus::Cancelled,
-                                    Some("Cancelled while queued".to_string()),
-                                    None,
-                                    None,
-                                )
-                                .await;
-                            return;
-                        }
-                        permit = sem.clone().acquire_owned() => {
-                            match permit {
-                                Ok(p) => Some(p),
-                                Err(_) => {
-                                    self.queued_cancels.write().await.remove(&job_id);
-                                    return;
-                                }
+                tokio::select! {
+                    _ = queued_cancel.cancelled() => {
+                        self.scheduler.cancel_queued(job_id);
+                        self.queued_cancels.write().await.remove(&job_id);
+                        self.cancelled_jobs.write().await.remove(&job_id);
+                        let _ = self
+                            .transition_status(
+                                job_id,
+                                Some(JobStatus::Queued),
+                                JobStatus::Cancelled,
+                                Some("Cancelled while queued".to_string()),
+                                None,
+                                None,
+                            )
+                            .await;
+                        return;
+                    }
+                    permit = rx => {
+                        match permit {
+                            Ok(p) => p,
+                            Err(_) => {
+                                self.queued_cancels.write().await.remove(&job_id);
+                                self.cancelled_jobs.write().await.remove(&job_id);
+                                let _ = self
+                                    .transition_status(
+                                        job_id,
+                                        Some(JobStatus::Queued),
+                                        JobStatus::Cancelled,
+                                        Some("Cancelled while queued".to_string()),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                return;
                             }
                         }
                     }
                 }
             }
-        } else {
-            None
         };
         self.queued_cancels.write().await.remove(&job_id);
 
@@ -4468,6 +4621,7 @@ impl JobManager {
             )
             .await;
 
+        self.scheduler.cancel_queued(job_id);
         if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
             tok.cancel();
         }
@@ -4516,6 +4670,7 @@ impl JobManager {
             project_id: existing.project_id,
             task_id: existing.task_id,
             runner_tags: existing.runner_tags,
+            queue: existing.queue,
         };
 
         self.create_and_start_job(req, actor).await

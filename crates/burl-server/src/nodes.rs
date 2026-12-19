@@ -6,10 +6,11 @@ use axum::extract::ws::{Message, WebSocket};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use burl_core::{
-    node_matches_required_tags, normalize_runner_tags, sha256_hex, AuthTerminalSpec, BurlError,
-    ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec, NodeToServer,
-    OutputChunk, PreviewEndpoint, RecoveredJob, RemoteTerminal, Result, RunSpec, RunnerNode,
-    RunnerNodeRuntimeUpdate, RunnerNodeStatus, RunningProcess, ServerToNode, WorkspaceHandle,
+    node_matches_assignment, normalize_queue_name, normalize_runner_tags, sha256_hex,
+    AuthTerminalSpec, BurlError, ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner,
+    LaunchSpec, NodeToServer, OutputChunk, PreviewEndpoint, RecoveredJob, RemoteTerminal, Result,
+    RunSpec, RunnerNode, RunnerNodeRuntimeUpdate, RunnerNodeStatus, RunningProcess, ServerToNode,
+    WorkspaceHandle, DEFAULT_QUEUE_NAME,
 };
 use burl_store::JobStore;
 use futures_util::{SinkExt, StreamExt};
@@ -49,6 +50,8 @@ struct ConnectedNode {
     node_id: Uuid,
     name: String,
     tags: Vec<String>,
+    assigned_queues: Vec<String>,
+    assigned_users: Vec<String>,
     executor: String,
     max_concurrency: u32,
     draining: bool,
@@ -168,13 +171,15 @@ impl NodeFleet {
         self.connected.read().await.len()
     }
 
-    /// Syncs admin DB edits (name, tags, max_concurrency, draining) to a live connected node.
+    /// Syncs admin DB edits (name, tags, assigned_queues, assigned_users, max_concurrency, draining) to a live connected node.
     pub async fn sync_node_config(&self, updated: &RunnerNode) {
         {
             let mut connected = self.connected.write().await;
             if let Some(live) = connected.get_mut(&updated.id) {
                 live.name = updated.name.clone();
                 live.tags = updated.tags.clone();
+                live.assigned_queues = updated.assigned_queues.clone();
+                live.assigned_users = updated.assigned_users.clone();
                 live.max_concurrency = updated.max_concurrency;
                 live.draining = updated.draining;
             }
@@ -235,11 +240,15 @@ impl NodeFleet {
         }
     }
 
-    /// Atomically picks and reserves the least-loaded eligible connected node matching `required_tags`.
+    /// Atomically picks and reserves the least-loaded eligible connected node matching
+    /// `required_tags`, `job_queue`, and exclusive `assigned_users` access control.
     pub async fn try_reserve_node(
         &self,
         job_id: Uuid,
         required_tags: &[String],
+        job_queue: Option<&str>,
+        owner_user_id: Option<Uuid>,
+        owner_username: Option<&str>,
     ) -> Option<(Uuid, String, String, mpsc::Sender<ServerToNode>)> {
         let mut connected = self.connected.write().await;
         let best_id = connected
@@ -247,7 +256,16 @@ impl NodeFleet {
             .filter(|n| {
                 !n.draining
                     && (n.active_jobs.len() as u32) < n.max_concurrency.max(1)
-                    && node_matches_required_tags(&n.name, &n.tags, required_tags)
+                    && node_matches_assignment(
+                        &n.name,
+                        &n.tags,
+                        &n.assigned_queues,
+                        &n.assigned_users,
+                        required_tags,
+                        job_queue,
+                        owner_user_id,
+                        owner_username,
+                    )
             })
             .min_by(|a, b| {
                 let a_load = a.active_jobs.len() as u64 * 1000 / (a.max_concurrency.max(1) as u64);
@@ -270,15 +288,28 @@ impl NodeFleet {
     }
 
     /// Waits up to `timeout` for a matching compute node with free capacity to become available.
+    #[allow(clippy::too_many_arguments)]
     pub async fn wait_and_reserve_node(
         &self,
         job_id: Uuid,
         required_tags: &[String],
+        job_queue: Option<&str>,
+        owner_user_id: Option<Uuid>,
+        owner_username: Option<&str>,
         timeout: Duration,
     ) -> Result<(Uuid, String, String, mpsc::Sender<ServerToNode>)> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(reserved) = self.try_reserve_node(job_id, required_tags).await {
+            if let Some(reserved) = self
+                .try_reserve_node(
+                    job_id,
+                    required_tags,
+                    job_queue,
+                    owner_user_id,
+                    owner_username,
+                )
+                .await
+            {
                 return Ok(reserved);
             }
 
@@ -288,13 +319,25 @@ impl NodeFleet {
             if now >= deadline {
                 let connected = self.connected.read().await;
                 let total_online = connected.len();
-                let tag_desc = if required_tags.is_empty() {
-                    "any online compute node".to_string()
+                let mut criteria = Vec::new();
+                if let Some(q) = job_queue.and_then(normalize_queue_name) {
+                    if q != DEFAULT_QUEUE_NAME {
+                        criteria.push(format!("queue '{q}'"));
+                    }
+                }
+                if !required_tags.is_empty() {
+                    criteria.push(format!("tags [{}]", required_tags.join(", ")));
+                }
+                let desc = if criteria.is_empty() {
+                    "an authorized online compute node".to_string()
                 } else {
-                    format!("a compute node matching tags [{}]", required_tags.join(", "))
+                    format!(
+                        "an authorized compute node matching {}",
+                        criteria.join(" and ")
+                    )
                 };
                 return Err(BurlError::Runner(format!(
-                    "timed out waiting for {tag_desc} ({total_online} node(s) currently connected). Enroll and start a node with `burl node --url ... --token ...`"
+                    "timed out waiting for {desc} ({total_online} node(s) currently connected). Enroll/assign a node or check node queue & user permissions"
                 )));
             }
 
@@ -779,6 +822,8 @@ impl NodeFleet {
                     node_id,
                     name: node.name.clone(),
                     tags: node.tags.clone(),
+                    assigned_queues: node.assigned_queues.clone(),
+                    assigned_users: node.assigned_users.clone(),
                     executor: node.executor.clone(),
                     max_concurrency: node.max_concurrency.max(1),
                     draining: node.draining,
@@ -1153,21 +1198,42 @@ impl HybridFleetRunner {
         })
     }
 
-    async fn should_use_remote_for_provision(&self, job_id: Uuid) -> Result<(bool, Vec<String>)> {
+    async fn resolve_provision_routing(
+        &self,
+        job_id: Uuid,
+    ) -> Result<(bool, Vec<String>, Option<String>, Option<Uuid>, Option<String>)> {
         let job = self.fleet.store.get_job(job_id).await?;
-        let tags = job.map(|j| j.runner_tags).unwrap_or_default();
-        if self.fleet_only || self.fallback.is_none() || !tags.is_empty() {
-            Ok((true, tags))
+        let (tags, queue, user_id, fallback_name) = match job {
+            Some(j) => (j.runner_tags, j.queue, j.created_by, j.created_by_name),
+            None => (Vec::new(), None, None, None),
+        };
+        let username = if let Some(uid) = user_id {
+            self.fleet
+                .store
+                .get_user(uid)
+                .await
+                .ok()
+                .flatten()
+                .map(|u| u.username)
+                .or(fallback_name)
         } else {
-            Ok((false, tags))
-        }
+            fallback_name
+        };
+        let has_dedicated_queue = queue
+            .as_deref()
+            .and_then(normalize_queue_name)
+            .is_some_and(|q| q != DEFAULT_QUEUE_NAME);
+        let use_remote =
+            self.fleet_only || self.fallback.is_none() || !tags.is_empty() || has_dedicated_queue;
+        Ok((use_remote, tags, queue, user_id, username))
     }
 }
 
 #[async_trait]
 impl JobRunner for HybridFleetRunner {
     async fn provision(&self, spec: &RunSpec) -> Result<WorkspaceHandle> {
-        let (use_remote, required_tags) = self.should_use_remote_for_provision(spec.job_id).await?;
+        let (use_remote, required_tags, job_queue, owner_user_id, owner_username) =
+            self.resolve_provision_routing(spec.job_id).await?;
         if !use_remote {
             let fb = self
                 .fallback
@@ -1181,6 +1247,9 @@ impl JobRunner for HybridFleetRunner {
             .wait_and_reserve_node(
                 spec.job_id,
                 &required_tags,
+                job_queue.as_deref(),
+                owner_user_id,
+                owner_username.as_deref(),
                 Duration::from_secs(NODE_PROVISION_WAIT_SECS),
             )
             .await?;
@@ -1393,6 +1462,8 @@ mod tests {
                     node_id: id_a,
                     name: "gpu-01".into(),
                     tags: vec!["linux".into(), "gpu".into()],
+                    assigned_queues: Vec::new(),
+                    assigned_users: Vec::new(),
                     executor: "docker".into(),
                     max_concurrency: 2,
                     draining: false,
@@ -1408,6 +1479,8 @@ mod tests {
                     node_id: id_b,
                     name: "gpu-02".into(),
                     tags: vec!["linux".into(), "gpu".into()],
+                    assigned_queues: Vec::new(),
+                    assigned_users: Vec::new(),
                     executor: "docker".into(),
                     max_concurrency: 2,
                     draining: false,
@@ -1423,6 +1496,8 @@ mod tests {
                     node_id: id_c,
                     name: "arm-01".into(),
                     tags: vec!["linux".into(), "arm64".into()],
+                    assigned_queues: Vec::new(),
+                    assigned_users: Vec::new(),
                     executor: "local".into(),
                     max_concurrency: 4,
                     draining: true, // draining!
@@ -1437,7 +1512,7 @@ mod tests {
         // Least-loaded GPU node should pick gpu-02 (0/2 vs 1/2)
         let job1 = Uuid::new_v4();
         let (picked, name, _, _) = fleet
-            .try_reserve_node(job1, &["gpu".into()])
+            .try_reserve_node(job1, &["gpu".into()], None, None, None)
             .await
             .expect("gpu node available");
         assert_eq!(picked, id_b);
@@ -1446,7 +1521,7 @@ mod tests {
         // Explicit pin `node:gpu-01` selects gpu-01 even though gpu-02 is also eligible
         let job2 = Uuid::new_v4();
         let (picked2, name2, _, _) = fleet
-            .try_reserve_node(job2, &["node:gpu-01".into()])
+            .try_reserve_node(job2, &["node:gpu-01".into()], None, None, None)
             .await
             .expect("pinned node available");
         assert_eq!(picked2, id_a);
@@ -1455,17 +1530,69 @@ mod tests {
         // Draining node arm-01 is excluded even when requested
         let job3 = Uuid::new_v4();
         assert!(fleet
-            .try_reserve_node(job3, &["arm64".into()])
+            .try_reserve_node(job3, &["arm64".into()], None, None, None)
             .await
             .is_none());
 
         // Release slot on gpu-01 and verify it becomes available again
         fleet.release_job_slot(job2).await;
         let (picked4, _, _, _) = fleet
-            .try_reserve_node(Uuid::new_v4(), &["node:gpu-01".into()])
+            .try_reserve_node(Uuid::new_v4(), &["node:gpu-01".into()], None, None, None)
             .await
             .expect("gpu-01 available after release");
         assert_eq!(picked4, id_a);
+
+        // Dedicated queue + exclusive user assignment enforcement
+        let alice_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let id_priv = Uuid::new_v4();
+        let (tx_priv, _rx_priv) = mpsc::channel(16);
+        {
+            let mut conn = fleet.connected.write().await;
+            conn.insert(
+                id_priv,
+                ConnectedNode {
+                    node_id: id_priv,
+                    name: "alice-gpu".into(),
+                    tags: vec!["linux".into(), "gpu".into()],
+                    assigned_queues: vec!["gpu-private".into()],
+                    assigned_users: vec![alice_id.to_string()],
+                    executor: "local".into(),
+                    max_concurrency: 2,
+                    draining: false,
+                    container_cli: None,
+                    tx: tx_priv,
+                    active_jobs: HashSet::new(),
+                    shutdown: CancellationToken::new(),
+                },
+            );
+        }
+
+        // Bob cannot schedule on Alice's exclusive queue/node
+        assert!(fleet
+            .try_reserve_node(
+                Uuid::new_v4(),
+                &[],
+                Some("gpu-private"),
+                Some(bob_id),
+                Some("bob"),
+            )
+            .await
+            .is_none());
+
+        // Alice can schedule on her exclusive queue/node
+        let (picked_alice, picked_name, _, _) = fleet
+            .try_reserve_node(
+                Uuid::new_v4(),
+                &[],
+                Some("gpu-private"),
+                Some(alice_id),
+                Some("alice"),
+            )
+            .await
+            .expect("Alice should be scheduled on her exclusive node");
+        assert_eq!(picked_alice, id_priv);
+        assert_eq!(picked_name, "alice-gpu");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

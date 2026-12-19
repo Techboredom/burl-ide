@@ -936,6 +936,7 @@ pub(super) async fn launch_project_task_job(
         project_id: Some(project_id),
         task_id: Some(task_id),
         runner_tags: Vec::new(),
+        queue: None,
     };
 
     let job = state.manager.create_and_start_job(job_req, &actor).await?;

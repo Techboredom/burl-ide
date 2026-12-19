@@ -20,7 +20,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-const MAX_TURNS_PER_RUN: u32 = 30;
 const DEFAULT_COMPACT_THRESHOLD_TOKENS: u64 = 80_000;
 const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 16_384;
 const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -550,9 +549,8 @@ pub async fn run_native_job_with_mcp_and_env(
         .unwrap_or(DEFAULT_COMPACT_THRESHOLD_TOKENS);
     let max_turns_budget = job.max_turns.filter(|&t| t > 0);
     let max_cost_budget = job.max_cost_usd.filter(|&c| c > 0.0);
-    let steps_per_run = max_turns_budget.unwrap_or(MAX_TURNS_PER_RUN).max(1);
 
-    for _step in 0..steps_per_run {
+    loop {
         control.wait_if_paused().await?;
         if control.cancel.is_cancelled() {
             save_checkpoint(&update_tx, &checkpoint).await;
@@ -746,6 +744,7 @@ pub async fn run_native_job_with_mcp_and_env(
                             call_id: Some(call.id.clone()),
                             tool: call.name.clone(),
                             input: call.input.clone(),
+                            subagent: None,
                         }))
                         .await;
                 }
@@ -759,6 +758,9 @@ pub async fn run_native_job_with_mcp_and_env(
                     let routing_clone = routing.clone();
                     let cancel_clone = control.cancel.clone();
                     let env_clone = std::sync::Arc::clone(&extra_env);
+                    let update_tx_clone = update_tx.clone();
+                    let turn_snapshot = checkpoint.turn;
+                    let parent_call_id = call.id.clone();
                     join_set.spawn(async move {
                         if call_clone.name == "spawn_subagent" {
                             match run_read_only_subagent(
@@ -767,6 +769,9 @@ pub async fn run_native_job_with_mcp_and_env(
                                 &ws_clone,
                                 &call_clone.input,
                                 &cancel_clone,
+                                &update_tx_clone,
+                                turn_snapshot,
+                                &parent_call_id,
                             )
                             .await
                             {
@@ -829,6 +834,7 @@ pub async fn run_native_job_with_mcp_and_env(
                             tool: Some(call.name.clone()),
                             output: Some(output.clone()),
                             is_error,
+                            subagent: None,
                         }))
                         .await;
                     checkpoint.messages.push(NativeMessage::tool_result(
@@ -932,6 +938,7 @@ pub async fn run_native_job_with_mcp_and_env(
                         call_id: Some(call.id.clone()),
                         tool: call.name.clone(),
                         input: call.input.clone(),
+                        subagent: None,
                     }))
                     .await;
                 (msg, true, ApprovalOutcome::PolicyDenied)
@@ -977,6 +984,7 @@ pub async fn run_native_job_with_mcp_and_env(
                                 call_id: Some(call.id.clone()),
                                 tool: call.name.clone(),
                                 input: call.input.clone(),
+                                subagent: None,
                             }))
                             .await;
                         let (out, err) = tokio::select! {
@@ -1000,6 +1008,7 @@ pub async fn run_native_job_with_mcp_and_env(
                             call_id: Some(call.id.clone()),
                             tool: call.name.clone(),
                             input: call.input.clone(),
+                            subagent: None,
                         }))
                         .await;
                     let (out, err) = tokio::select! {
@@ -1028,6 +1037,7 @@ pub async fn run_native_job_with_mcp_and_env(
                     tool: Some(call.name.clone()),
                     output: Some(output.clone()),
                     is_error,
+                    subagent: None,
                 }))
                 .await;
 
@@ -1144,30 +1154,6 @@ pub async fn run_native_job_with_mcp_and_env(
 
         save_checkpoint(&update_tx, &checkpoint).await;
     }
-
-    if let Some(limit) = max_turns_budget {
-        let msg = format!(
-            "Turn budget reached ({}/{} turns). Checkpoint saved.",
-            checkpoint.turn, limit
-        );
-        let _ = update_tx
-            .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
-                level: NoticeLevel::Warn,
-                message: msg.clone(),
-            }))
-            .await;
-        return Err(BurlError::Agent(msg));
-    }
-
-    let _ = update_tx
-        .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
-            level: NoticeLevel::Warn,
-            message: format!(
-                "Reached max turns ({MAX_TURNS_PER_RUN}); checkpoint saved so you can resume."
-            ),
-        }))
-        .await;
-    Ok(())
 }
 
 /// Auto-loads project agent instructions from `.burl/AGENTS.md`, `AGENTS.md`, or `CLAUDE.md`
@@ -1445,6 +1431,53 @@ fn deterministic_compaction_summary(middle: &[NativeMessage]) -> String {
     }
 }
 
+/// Summarizes a sub-agent read-only tool invocation as a compact one-line action description
+/// for the audit trail (e.g. `read_file alpha.txt`, `grep_search "auth"`).
+fn summarize_subagent_tool_action(name: &str, input: &Value) -> String {
+    fn str_field<'a>(input: &'a Value, key: &str) -> &'a str {
+        input.get(key).and_then(Value::as_str).unwrap_or("").trim()
+    }
+    match name {
+        "list_dir" => {
+            let path = str_field(input, "path");
+            if path.is_empty() || path == "." {
+                "list_dir .".to_string()
+            } else {
+                format!("list_dir {}", path)
+            }
+        }
+        "find_files" => {
+            let pattern = str_field(input, "pattern");
+            let path = str_field(input, "path");
+            if path.is_empty() {
+                format!("find_files {pattern}")
+            } else {
+                format!("find_files {pattern} (in {path})")
+            }
+        }
+        "read_file" => format!("read_file {}", str_field(input, "path")),
+        "grep_search" => {
+            let query = str_field(input, "query");
+            let path = str_field(input, "path");
+            if path.is_empty() {
+                format!("grep_search \"{query}\"")
+            } else {
+                format!("grep_search \"{query}\" (in {path})")
+            }
+        }
+        "git_status" => "git_status".to_string(),
+        "git_diff" => {
+            let path = str_field(input, "path");
+            if path.is_empty() {
+                "git_diff".to_string()
+            } else {
+                format!("git_diff {path}")
+            }
+        }
+        _ => format!("{name} {}", truncate_excerpt(&input.to_string(), 256)),
+    }
+}
+
 #[derive(Clone)]
 struct SubagentUsage {
     input_tokens: u64,
@@ -1460,6 +1493,9 @@ async fn run_read_only_subagent(
     workspace_dir: &Path,
     input: &Value,
     cancel: &CancellationToken,
+    update_tx: &mpsc::Sender<NativeRuntimeUpdate>,
+    turn: u32,
+    parent_call_id: &str,
 ) -> Result<(String, SubagentUsage)> {
     let task = input
         .get("task")
@@ -1477,6 +1513,10 @@ async fn run_read_only_subagent(
         .and_then(Value::as_u64)
         .map(|n| (n as u32).clamp(1, MAX_SUBAGENT_TURNS))
         .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS);
+
+    let task_label = task.to_string();
+    let workspace_display = workspace_dir.display().to_string();
+    let mut sub_tool_seq = 0u32;
 
     let sub_routing = parent_routing.for_auxiliary(parent_routing.max_retries, true);
 
@@ -1542,23 +1582,92 @@ async fn run_read_only_subagent(
             break;
         }
 
-        // Execute sub-agent's read-only tools (rejecting any non-read-only name defensively)
+        // Execute sub-agent's read-only tools (rejecting any non-read-only name defensively).
+        // Each tool call is surfaced in the job timeline and audit trail so the
+        // sub-agent's work is visible to the parent agent and the user.
         let mut join_set: JoinSet<(usize, String, bool)> = JoinSet::new();
         for (offset, tc) in resp.tool_calls.iter().enumerate() {
             let ws = workspace_dir.to_path_buf();
             let tc_clone = tc.clone();
+            let tool_call_id = format!("sub-{parent_call_id}-{sub_tool_seq}");
+            sub_tool_seq += 1;
+            let task_label_owned = task_label.clone();
+            let update_tx_clone = update_tx.clone();
+            let ws_display = workspace_display.clone();
+            let started_at = Utc::now();
+
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                    call_id: Some(tool_call_id.clone()),
+                    tool: tc_clone.name.clone(),
+                    input: tc_clone.input.clone(),
+                    subagent: Some(task_label_owned.clone()),
+                }))
+                .await;
+
             join_set.spawn(async move {
                 if !is_read_only_tool(tc_clone.name.as_str()) {
-                    return (
-                        offset,
-                        format!(
-                            "Error: tool '{}' is not permitted in read-only sub-agent",
-                            tc_clone.name
-                        ),
-                        true,
+                    let msg = format!(
+                        "Error: tool '{}' is not permitted in read-only sub-agent",
+                        tc_clone.name
                     );
+                    let finished_at = Utc::now();
+                    let _ = update_tx_clone
+                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                            call_id: Some(tool_call_id.clone()),
+                            tool: Some(tc_clone.name.clone()),
+                            output: Some(msg.clone()),
+                            is_error: true,
+                            subagent: Some(task_label_owned.clone()),
+                        }))
+                        .await;
+                    let _ = update_tx_clone
+                        .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                            turn,
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: format!("subagent:{}", tc_clone.name),
+                            command: summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input),
+                            working_dir: ws_display,
+                            started_at,
+                            finished_at,
+                            duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                            exit_code: Some(1),
+                            output_excerpt: Some(truncate_excerpt(&msg, 4096)),
+                            approval_outcome: ApprovalOutcome::Auto,
+                            policy_action: None,
+                            policy_rule: None,
+                        }))
+                        .await;
+                    return (offset, msg, true);
                 }
                 let (out, err) = execute_tool(&ws, &tc_clone.name, &tc_clone.input).await;
+                let finished_at = Utc::now();
+                let _ = update_tx_clone
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                        call_id: Some(tool_call_id.clone()),
+                        tool: Some(tc_clone.name.clone()),
+                        output: Some(truncate_excerpt(&out, 4096)),
+                        is_error: err,
+                        subagent: Some(task_label_owned.clone()),
+                    }))
+                    .await;
+                let _ = update_tx_clone
+                    .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                        turn,
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: format!("subagent:{}", tc_clone.name),
+                        command: summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input),
+                        working_dir: ws_display,
+                        started_at,
+                        finished_at,
+                        duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                        exit_code: Some(if err { 1 } else { 0 }),
+                        output_excerpt: Some(truncate_excerpt(&out, 4096)),
+                        approval_outcome: ApprovalOutcome::Auto,
+                        policy_action: None,
+                        policy_rule: None,
+                    }))
+                    .await;
                 (offset, out, err)
             });
         }
@@ -2609,6 +2718,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         }
@@ -2782,6 +2892,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagent_tool_calls_emit_timeline_and_audit_events() {
+        let ws = std::env::temp_dir().join(format!("burl-native-subagent-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("alpha.txt"), "hello alpha\n").unwrap();
+
+        // Parent calls spawn_subagent; fast model first requests a read_file, then answers.
+        let turn1_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c3\",\"function\":{\"name\":\"spawn_subagent\",\"arguments\":\"{\\\"task\\\":\\\"summarize alpha\\\"}\"}}]}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let turn2_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Result\"}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        let subagent_turn1 = json!({
+            "choices": [{ "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "s1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"alpha.txt\"}" }
+                }]
+            } }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 10 }
+        })
+        .to_string();
+        let subagent_turn2 = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "alpha is hello alpha" } }],
+            "usage": { "prompt_tokens": 60, "completion_tokens": 10 }
+        })
+        .to_string();
+
+        let (primary_url, _) = spawn_mock_http(vec![
+            (200, "text/event-stream", turn1_sse),
+            (200, "text/event-stream", turn2_sse),
+        ])
+        .await;
+        let (fast_url, _fast_hits) = spawn_mock_http(vec![
+            (200, "application/json", subagent_turn1),
+            (200, "application/json", subagent_turn2),
+        ])
+        .await;
+
+        let routing = NativeRoutingConfig {
+            primary: NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: primary_url,
+                api_key: "test".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            fallbacks: Vec::new(),
+            fast_provider: Some(NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: fast_url,
+                api_key: "test".into(),
+                model: "gpt-4o-mini".into(),
+            }),
+            max_retries: 1,
+            base_backoff_ms: 10,
+            compact_threshold_tokens: None,
+            system_prompt_profile: Some("default".into()),
+            custom_system_prompt: None,
+        };
+
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Summarize alpha");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut saw_subagent_started = false;
+        let mut saw_subagent_finished = false;
+        let mut saw_audit_cmd = false;
+        while let Ok(upd) = rx.try_recv() {
+            match upd {
+                NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                    tool,
+                    subagent: Some(task),
+                    ..
+                }) if tool == "read_file" && task == "summarize alpha" => {
+                    saw_subagent_started = true;
+                }
+                NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                    subagent: Some(task),
+                    ..
+                }) if task == "summarize alpha" => {
+                    saw_subagent_finished = true;
+                }
+                NativeRuntimeUpdate::AuditCommand(cap) => {
+                    if cap.tool_name == "subagent:read_file"
+                        && cap.command.contains("alpha.txt")
+                        && cap.approval_outcome == ApprovalOutcome::Auto
+                    {
+                        saw_audit_cmd = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_subagent_started, "expected a timeline ToolCallStarted event for the sub-agent's tool call");
+        assert!(saw_subagent_finished, "expected a timeline ToolCallFinished event for the sub-agent's tool call");
+        assert!(saw_audit_cmd, "expected an audit command record for the sub-agent's tool call");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
     async fn retries_429_and_falls_back_to_secondary_provider() {
         let ws = std::env::temp_dir().join(format!("burl-native-fb-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
@@ -2946,5 +3172,118 @@ mod tests {
             }
         }
         assert!(saw_notice);
+    }
+
+    #[tokio::test]
+    async fn runs_beyond_30_turns_when_max_turns_is_none_and_enforces_explicit_limit() {
+        let ws = std::env::temp_dir().join(format!("burl-native-turns-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "hi\n").unwrap();
+
+        let tool_turn_resp = |i: usize| {
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": format!("call_{i}"),
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"hello.txt\"}"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })
+            .to_string();
+            (200u16, "application/json", body)
+        };
+        let final_resp = (
+            200u16,
+            "application/json",
+            serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Finished after 33 turns." },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })
+            .to_string(),
+        );
+
+        // 1. Default max_turns = None runs past the old 30-turn cap cleanly
+        let mut responses: Vec<_> = (0..32).map(tool_turn_resp).collect();
+        responses.push(final_resp.clone());
+        let (base_url, calls) = spawn_mock_http(responses).await;
+        let routing = NativeRoutingConfig {
+            primary: NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url,
+                api_key: "test".into(),
+                model: "test-model".into(),
+            },
+            fallbacks: Vec::new(),
+            fast_provider: None,
+            max_retries: 0,
+            base_backoff_ms: 1,
+            compact_threshold_tokens: Some(1_000_000),
+            system_prompt_profile: None,
+            custom_system_prompt: None,
+        };
+
+        let mut job = test_job("Run 33 turns");
+        job.max_turns = None;
+        let (tx, mut rx) = mpsc::channel(256);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let (ctrl, _app_rx) = test_control();
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, ctrl)
+            .await
+            .expect("unlimited default max_turns should run 33 turns without failing");
+        let _ = drain.await;
+        assert_eq!(calls.load(Ordering::SeqCst), 33);
+
+        // 2. Explicit max_turns = Some(2) still enforces the budget
+        let limited_responses = vec![tool_turn_resp(0), tool_turn_resp(1), final_resp];
+        let (lim_url, lim_calls) = spawn_mock_http(limited_responses).await;
+        let lim_routing = NativeRoutingConfig {
+            primary: NativeProviderConfig {
+                provider: LlmProvider::OpenAiCompatible,
+                base_url: lim_url,
+                api_key: "test".into(),
+                model: "test-model".into(),
+            },
+            fallbacks: Vec::new(),
+            fast_provider: None,
+            max_retries: 0,
+            base_backoff_ms: 1,
+            compact_threshold_tokens: Some(1_000_000),
+            system_prompt_profile: None,
+            custom_system_prompt: None,
+        };
+        let mut lim_job = test_job("Run limited turns");
+        lim_job.max_turns = Some(2);
+        let (tx2, mut rx2) = mpsc::channel(64);
+        let drain2 = tokio::spawn(async move { while rx2.recv().await.is_some() {} });
+        let (ctrl2, _app_rx2) = test_control();
+        let err = run_native_job_with_routing(
+            &lim_job,
+            ws.clone(),
+            None,
+            None,
+            Some(lim_routing),
+            tx2,
+            ctrl2,
+        )
+        .await
+        .expect_err("explicit max_turns=2 should stop at 2 turns");
+        let _ = drain2.await;
+        assert!(err.to_string().contains("Turn budget reached (2/2 turns)"));
+        assert_eq!(lim_calls.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

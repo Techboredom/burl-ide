@@ -21,6 +21,9 @@ pub enum BurlError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+
     #[error("runner error: {0}")]
     Runner(String),
 

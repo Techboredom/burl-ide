@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   BarChart3,
+  Bot,
   Check,
   Clock,
   Code2,
@@ -10,6 +11,7 @@ import {
   Compass,
   Cpu,
   FileDiff,
+  Pencil,
   FolderGit2,
   FolderKanban,
   GitBranch,
@@ -48,6 +50,7 @@ import { api, UnauthorizedError } from "./api";
 import { AnalyticsPane } from "./components/AnalyticsPane";
 import { ApplyToProjectModal } from "./components/ApplyToProjectModal";
 import { ArenaPane } from "./components/ArenaPane";
+import { AgentChatPane } from "./components/AgentChatPane";
 import { AuditTrailPane } from "./components/AuditTrailPane";
 import { BurlAppIcon, BurlLockup, BurlMark, BurlWordmark } from "./components/BurlBrand";
 import { CodeExplorerPane } from "./components/CodeExplorerPane";
@@ -105,8 +108,8 @@ import {
 
 type FilterTab = "all" | "active" | "done" | "failed";
 type OwnerFilter = "all" | "mine" | "team";
-type IdeTab = "timeline" | "code" | "diff" | "audit" | "preview" | "terminal";
-type RightPaneTab = "code" | "diff" | "audit" | "preview" | "terminal";
+type IdeTab = "timeline" | "chat" | "code" | "diff" | "audit" | "preview" | "terminal";
+type RightPaneTab = "chat" | "code" | "diff" | "audit" | "preview" | "terminal";
 
 interface PendingApproval {
   requestId: string;
@@ -137,8 +140,8 @@ const DEFAULT_LAYOUT: PersistedLayout = {
   sidebarCollapsed: false,
   splitView: false,
   splitRatio: 0.5,
-  activeTab: "code",
-  rightPaneTab: "code",
+  activeTab: "chat",
+  rightPaneTab: "chat",
 };
 
 function loadLayout(): PersistedLayout {
@@ -150,8 +153,8 @@ function loadLayout(): PersistedLayout {
       typeof p.splitRatio === "number" && p.splitRatio >= 0.25 && p.splitRatio <= 0.75
         ? p.splitRatio
         : 0.5;
-    const validIdeTabs: IdeTab[] = ["timeline", "code", "diff", "audit", "preview", "terminal"];
-    const validRightTabs: RightPaneTab[] = ["code", "diff", "audit", "preview", "terminal"];
+    const validIdeTabs: IdeTab[] = ["timeline", "chat", "code", "diff", "audit", "preview", "terminal"];
+    const validRightTabs: RightPaneTab[] = ["chat", "code", "diff", "audit", "preview", "terminal"];
     return {
       sidebarCollapsed: Boolean(p.sidebarCollapsed),
       splitView: Boolean(p.splitView),
@@ -209,6 +212,7 @@ export function App() {
 
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -416,6 +420,31 @@ export function App() {
     void bootstrap();
   }, []);
 
+  // Mid-session expiry: the app is authenticated but a request comes back 401
+  // (e.g. stale/expired cookie). Auto-clear the session and re-prompt for sign-in.
+  useEffect(() => {
+    const onSessionExpired = () => {
+      if (needsAuth) return;
+      setSessionExpiredNotice("Your session expired. Please sign in again.");
+      setMe(null);
+      setNeedsAuth(true);
+      setAuthReady(false);
+      // Auto-clear the stale cookie server-side. The logout endpoint always
+      // returns a clear-cookie header, even when the session is already invalid.
+      // Use a raw fetch to avoid re-dispatching the session-expired event.
+      try {
+        void fetch("/api/v1/auth/logout", {
+          method: "POST",
+          credentials: "include",
+        }).catch(() => undefined);
+      } catch {
+        // ignore logout dispatch errors
+      }
+    };
+    window.addEventListener("burl:session-expired", onSessionExpired);
+    return () => window.removeEventListener("burl:session-expired", onSessionExpired);
+  }, [needsAuth]);
+
   const { jobs, connectionState } = useDashboardStream(authReady);
 
   // Tick every second only while at least one job is active on the jobs view;
@@ -502,7 +531,7 @@ export function App() {
             });
             notif.onclick = () => {
               window.focus();
-              setSelectedJobId(job.id);
+              attemptSwitchJob(job.id);
               notif.close();
             };
           }
@@ -561,6 +590,27 @@ export function App() {
   const selectedJob: Job | null = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
     [jobs, selectedJobId]
+  );
+
+  // Unsaved-changes guard for switching jobs in the Web IDE
+  const ideDirtyRef = useRef(false);
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    ideDirtyRef.current = dirty;
+  }, []);
+  const attemptSwitchJob = useCallback(
+    (jobId: string | null) => {
+      if (
+        ideDirtyRef.current &&
+        !window.confirm(
+          "You have unsaved changes in the editor. Switch jobs anyway and discard them?"
+        )
+      ) {
+        return;
+      }
+      ideDirtyRef.current = false;
+      setSelectedJobId(jobId);
+    },
+    [setSelectedJobId]
   );
 
   const { events, status: streamStatus, lastSeq, participants } = useJobStream(selectedJobId, authReady);
@@ -711,6 +761,7 @@ export function App() {
     if (!raw) return;
     setAuthSubmitting(true);
     setAuthError(null);
+    setSessionExpiredNotice(null);
     try {
       // Exchange token/PAT for an HttpOnly SameSite=Lax browser session cookie
       await api.tokenLogin(raw);
@@ -729,6 +780,7 @@ export function App() {
     if (!uname || !loginPassword) return;
     setAuthSubmitting(true);
     setAuthError(null);
+    setSessionExpiredNotice(null);
     try {
       await api.passwordLogin(uname, loginPassword);
       setLoginPassword("");
@@ -868,6 +920,30 @@ export function App() {
     } finally {
       setActionBusy(false);
     }
+  };
+
+  // Re-run a finished/failed job with edits to prompt, model, agent, queue/tags, or guardrails
+  const handleEditRetry = (job: Job) => {
+    setInitialTemplate(null);
+    setInitialJobRepo(null);
+    setInitialJobProject(null);
+    setInitialJobDraft({
+      title: job.title,
+      prompt: job.prompt,
+      projectId: job.project_id ?? null,
+      repoPath: job.repo_path,
+      baseBranch: job.base_branch ?? null,
+      agent: job.agent,
+      runtimePluginId: job.runtime_plugin_id ?? null,
+      model: job.model ?? null,
+      requireApproval: job.require_approval,
+      visibility: job.visibility ?? "shared",
+      maxTurns: job.max_turns ?? null,
+      maxCostUsd: job.max_cost_usd ?? null,
+      runnerTags: job.runner_tags ?? null,
+      queueName: job.queue ?? null,
+    });
+    setNewJobOpen(true);
   };
 
   const handleResume = async (e: FormEvent) => {
@@ -1103,6 +1179,12 @@ export function App() {
         });
       } else {
         cmds.push({
+          id: "edit-retry-current",
+          category: "Job",
+          label: `Edit & Retry "${selectedJob.title}"`,
+          run: () => handleEditRetry(selectedJob),
+        });
+        cmds.push({
           id: "retry-current",
           category: "Job",
           label: `Retry "${selectedJob.title}"`,
@@ -1118,7 +1200,7 @@ export function App() {
         label: job.title,
         hint: `${job.agent} · ${job.status}`,
         run: () => {
-          setSelectedJobId(job.id);
+          attemptSwitchJob(job.id);
           setMobileSidebarOpen(false);
         },
       });
@@ -1161,6 +1243,16 @@ export function App() {
               <p className="text-xs text-zinc-400">{subtitle}</p>
             </div>
           </div>
+
+          {sessionExpiredNotice && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-amber-700/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
+            >
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>{sessionExpiredNotice}</span>
+            </div>
+          )}
 
           {oidcEnabled && (
             <>
@@ -1316,6 +1408,63 @@ export function App() {
     if (!selectedJob) return null;
     return (
       <div className="flex min-h-0 flex-1 flex-col">
+        {/* Live Steering Composer for active Native/ACP jobs (pinned at top of Timeline) */}
+        {canControlActive && canWriteSelectedJob && (
+          <form
+            onSubmit={handleSteer}
+            className="shrink-0 border-b border-zinc-800/90 bg-zinc-900/80 px-4 py-2.5"
+          >
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Compass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-cyan-400" />
+                <input
+                  type="text"
+                  value={steerInput}
+                  onChange={(e) => setSteerInput(e.target.value)}
+                  placeholder="Steer running agent (e.g. 'Focus on the auth tests first, skip refactoring utils')…"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 focus:border-cyan-500/70 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={actionBusy || !steerInput.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Steer
+              </button>
+            </div>
+            {steerError && <p className="mt-1.5 text-xs text-rose-400">{steerError}</p>}
+          </form>
+        )}
+
+        {/* Checkpoint Resume Bar for finished Native Rust Agent jobs (pinned at top of Timeline) */}
+        {canResumeCheckpoint && canWriteSelectedJob && (
+          <form
+            onSubmit={handleResume}
+            className="shrink-0 border-b border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5"
+          >
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={followupPrompt}
+                onChange={(e) => setFollowupPrompt(e.target.value)}
+                placeholder="Continue from saved checkpoint with a follow-up instruction (or leave blank to resume)…"
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={actionBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Resume
+              </button>
+            </div>
+            {resumeError && <p className="mt-1.5 text-xs text-rose-400">{resumeError}</p>}
+          </form>
+        )}
+
         <JobEventStream
           job={selectedJob}
           events={events}
@@ -1402,76 +1551,81 @@ export function App() {
             setNewJobOpen(true);
           }}
         />
-
-        {/* Live Steering Composer for active Native/ACP jobs */}
-        {canControlActive && canWriteSelectedJob && (
-          <form
-            onSubmit={handleSteer}
-            className="border-t border-zinc-800/90 bg-zinc-900/75 px-4 py-2.5"
-          >
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Compass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-cyan-400" />
-                <input
-                  type="text"
-                  value={steerInput}
-                  onChange={(e) => setSteerInput(e.target.value)}
-                  placeholder="Steer running agent (e.g. 'Focus on the auth tests first, skip refactoring utils')…"
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder-zinc-500 focus:border-cyan-500/70 focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={actionBusy || !steerInput.trim()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Steer
-              </button>
-            </div>
-            {steerError && <p className="mt-1.5 text-xs text-rose-400">{steerError}</p>}
-          </form>
-        )}
-
-        {/* Checkpoint Resume Bar for finished Native Rust Agent jobs */}
-        {canResumeCheckpoint && canWriteSelectedJob && (
-          <form
-            onSubmit={handleResume}
-            className="border-t border-zinc-800/90 bg-zinc-900/70 px-4 py-2.5"
-          >
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={followupPrompt}
-                onChange={(e) => setFollowupPrompt(e.target.value)}
-                placeholder="Continue from saved checkpoint with a follow-up instruction (or leave blank to resume)…"
-                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={actionBusy}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Resume
-              </button>
-            </div>
-            {resumeError && <p className="mt-1.5 text-xs text-rose-400">{resumeError}</p>}
-          </form>
-        )}
       </div>
     );
   };
 
   const renderIdeToolPane = (tab: RightPaneTab) => {
     if (!selectedJob) return null;
+    if (tab === "chat") {
+      return (
+        <AgentChatPane
+          key={`chat-${selectedJob.id}`}
+          job={selectedJob}
+          events={events}
+          streamStatus={streamStatus}
+          canWrite={canWriteSelectedJob}
+          canControlActive={canControlActive}
+          canResumeCheckpoint={canResumeCheckpoint}
+          pendingApprovals={pendingApprovals}
+          canApproveOrHalt={canApproveOrHaltSelectedJob}
+          isActive={isActiveStatus(selectedJob.status)}
+          onSteer={async (message) => {
+            await api.steerJob(selectedJob.id, message);
+          }}
+          onResume={async (followup) => {
+            await api.resumeJob(selectedJob.id, followup);
+          }}
+          onResolveApproval={(requestId, approved) => {
+            void handleResolveApproval(requestId, approved);
+          }}
+          canCreateJobs={canCreateJobs}
+          onCreateJobFromText={(rawText) => {
+            const trimmed = rawText.trim();
+            if (!trimmed) return;
+            const firstLine = trimmed
+              .split("\n")
+              .map((l) => l.replace(/^[#*\-\d.)\s`]+/, "").trim())
+              .find((l) => l.length > 0) ?? `Follow-up: ${selectedJob.title}`;
+            const title =
+              firstLine.length > 88 ? `${firstLine.slice(0, 87).trim()}…` : firstLine;
+            const matchingProject =
+              (selectedJob.project_id && projectsById.get(selectedJob.project_id)) ||
+              projects.find(
+                (p) =>
+                  p.workspace_path === selectedJob.repo_path ||
+                  selectedJob.repo_path.startsWith(`${p.workspace_path}/`)
+              ) ||
+              null;
+            setInitialTemplate(null);
+            setInitialJobRepo(null);
+            setInitialJobProject(null);
+            setInitialJobDraft({
+              title,
+              prompt: `${trimmed}\n\nContext: Follow-up from job "${selectedJob.title}".`,
+              projectId: matchingProject?.id ?? selectedJob.project_id ?? null,
+              repoPath: matchingProject?.workspace_path ?? selectedJob.repo_path,
+              baseBranch: selectedJob.base_branch ?? null,
+              agent: selectedJob.agent,
+              runtimePluginId: selectedJob.runtime_plugin_id ?? null,
+              model: selectedJob.model ?? null,
+              requireApproval: selectedJob.require_approval,
+              visibility: selectedJob.visibility ?? "shared",
+            });
+            setNewJobOpen(true);
+          }}
+        />
+      );
+    }
     if (tab === "code") {
       return (
         <CodeExplorerPane
           key={`code-${selectedJob.id}`}
           jobId={selectedJob.id}
+          activeJob={isActiveStatus(selectedJob.status)}
           openFileRequest={openFileReq}
           searchFocusNonce={searchFocusNonce}
+          onDirtyChange={handleEditorDirtyChange}
         />
       );
     }
@@ -1972,7 +2126,7 @@ export function App() {
                         key={job.id}
                         type="button"
                         onClick={() => {
-                          setSelectedJobId(job.id);
+                          attemptSwitchJob(job.id);
                           setMobileSidebarOpen(false);
                         }}
                         className={`w-full rounded-lg border p-2.5 text-left transition ${
@@ -2012,7 +2166,7 @@ export function App() {
                     key={job.id}
                     type="button"
                     onClick={() => {
-                      setSelectedJobId(job.id);
+                      attemptSwitchJob(job.id);
                       setMobileSidebarOpen(false);
                     }}
                     className={`w-full rounded-lg border p-3 text-left transition ${
@@ -2241,6 +2395,14 @@ export function App() {
                           {selectedJob.worktree_branch}
                         </span>
                       )}
+                      {selectedJob.queue && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-indigo-800/70 bg-indigo-950/40 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+                          title="Execution queue"
+                        >
+                          queue:{selectedJob.queue}
+                        </span>
+                      )}
                       {selectedJob.assigned_node_name && (
                         <span
                           className="inline-flex items-center gap-1 rounded-full border border-sky-800/70 bg-sky-950/40 px-2 py-0.5 font-mono text-[11px] text-sky-300"
@@ -2337,6 +2499,18 @@ export function App() {
                           <button
                             type="button"
                             disabled={actionBusy}
+                            onClick={() => void handleEditRetry(selectedJob)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-600/50 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                            title="Edit prompt, model, agent, queue/tags, or guardrails, then re-run"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit &amp; Retry
+                          </button>
+                        )}
+                        {canCreateJobs && (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
                             onClick={() => void handleRetry(selectedJob)}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                           >
@@ -2393,6 +2567,7 @@ export function App() {
                 <div className="flex items-center gap-1 overflow-x-auto">
                   {(
                     [
+                      ["chat", "Agent Chat", Bot],
                       ["code", "Code", Code2],
                       ["timeline", "Timeline", MessageSquareText],
                       ["diff", "Diff & Git", FileDiff],
@@ -2417,11 +2592,12 @@ export function App() {
                       >
                         <Icon className="h-3.5 w-3.5" />
                         <span>{label}</span>
-                        {key === "timeline" && pendingApprovals.length > 0 && (
-                          <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
-                            {pendingApprovals.length}
-                          </span>
-                        )}
+                        {(key === "timeline" || key === "chat") &&
+                          pendingApprovals.length > 0 && (
+                            <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
+                              {pendingApprovals.length}
+                            </span>
+                          )}
                       </button>
                     );
                   })}

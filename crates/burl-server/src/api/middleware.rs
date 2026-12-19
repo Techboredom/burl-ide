@@ -1,5 +1,7 @@
 use super::{ApiError, AppState};
-use crate::auth::{extract_cookie, hash_token, is_https_request, SESSION_COOKIE_NAME};
+use crate::auth::{
+    build_clear_session_cookie, extract_cookie, hash_token, is_https_request, SESSION_COOKIE_NAME,
+};
 use crate::preview;
 use crate::workspace::GitAuthor;
 use axum::extract::connect_info::ConnectInfo;
@@ -451,6 +453,7 @@ pub(super) async fn auth_middleware(
 ) -> Response {
     let store = state.manager.store();
     let mut resolved: Option<ActorContext> = None;
+    let mut had_stale_session_cookie = false;
 
     // 1. Session cookie (`burl_session`, HttpOnly)
     if let Some(cookie_tok) = extract_cookie(req.headers(), SESSION_COOKIE_NAME) {
@@ -458,7 +461,11 @@ pub(super) async fn auth_middleware(
         if let Ok(Some((_session, user))) = store.resolve_session_by_hash(&hash).await {
             if !user.disabled {
                 resolved = Some(ActorContext::from_user(&user, AuthMethod::SessionCookie));
+            } else {
+                had_stale_session_cookie = true;
             }
+        } else {
+            had_stale_session_cookie = true;
         }
     }
 
@@ -554,11 +561,19 @@ pub(super) async fn auth_middleware(
     }
 
     let Some(actor) = resolved else {
-        return (
+        let mut resp = (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "unauthorized" })),
         )
             .into_response();
+        if had_stale_session_cookie {
+            let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+            let secure = is_request_https(&state, req.headers(), peer);
+            if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+        }
+        return resp;
     };
 
     if let Err(msg) = check_actor_scope(&actor, req.method(), req.uri().path()) {

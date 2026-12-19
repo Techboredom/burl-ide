@@ -104,6 +104,7 @@ impl IntoResponse for ApiError {
             BurlError::InvalidState(_) => StatusCode::CONFLICT,
             BurlError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             BurlError::Forbidden(_) => StatusCode::FORBIDDEN,
+            BurlError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             BurlError::Agent(_) => StatusCode::BAD_REQUEST,
             BurlError::Runner(_) | BurlError::Store(_) | BurlError::Io(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -671,6 +672,14 @@ pub fn router(state: AppState) -> Router {
             "/settings/spend-limits",
             get(settings::get_spend_limits).put(settings::update_spend_limits),
         )
+        .route(
+            "/settings/job-limits",
+            get(settings::get_job_limits).put(settings::update_job_limits),
+        )
+        .route(
+            "/settings/workspace",
+            get(settings::get_workspace_location).put(settings::update_workspace_location),
+        )
         .route("/jobs/{id}/terminal", get(ws::terminal_ws))
         .route("/stream", get(ws::dashboard_stream_ws))
         .route_layer(axum_middleware::from_fn_with_state(
@@ -841,6 +850,13 @@ struct ServerInfoResponse {
     store: &'static str,
     notifications_enabled: bool,
     max_concurrent_jobs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_concurrent_jobs_per_user: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_queued_jobs_per_user: Option<usize>,
+    fair_scheduling: bool,
+    active_jobs_count: usize,
+    queued_jobs_count: usize,
     default_max_turns: Option<u32>,
     default_max_cost_usd: Option<f64>,
     schema_version: i64,
@@ -882,14 +898,21 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
     let ldap_enabled = state.settings.ldap_enabled().await;
     let has_pw_users = state.manager.store().has_password_users().await.unwrap_or(false);
     let local_auth_enabled = state.local_auth_enabled || has_pw_users;
+    let queue_snap = state.manager.job_queue_status(None);
+    let effective_default_path = state.manager.effective_default_repo_path().await;
 
     Json(ServerInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
-        default_repo_path: state.manager.default_repo_path().display().to_string(),
+        default_repo_path: effective_default_path.display().to_string(),
         runner: state.manager.runner_name(),
         store: state.manager.store().backend_name(),
         notifications_enabled: state.manager.notifier().is_enabled(),
         max_concurrent_jobs: state.manager.max_concurrent_jobs(),
+        max_concurrent_jobs_per_user: state.manager.max_concurrent_jobs_per_user(),
+        max_queued_jobs_per_user: state.manager.max_queued_jobs_per_user(),
+        fair_scheduling: state.manager.fair_scheduling(),
+        active_jobs_count: queue_snap.active_total,
+        queued_jobs_count: queue_snap.queued_total,
         default_max_turns: state.manager.default_max_turns(),
         default_max_cost_usd: state.manager.default_max_cost_usd(),
         schema_version,

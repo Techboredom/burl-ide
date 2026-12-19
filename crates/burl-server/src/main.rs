@@ -21,6 +21,7 @@ mod pty;
 mod ratelimit;
 mod redact;
 mod repos;
+mod scheduler;
 mod settings;
 mod tls;
 mod webpush;
@@ -208,9 +209,17 @@ struct ServeArgs {
     allow_insecure_no_auth: bool,
 
     // --- Guardrails & Concurrency options ---
-    /// Maximum number of concurrently executing jobs (excess jobs wait in queue; 0 = unlimited)
+    /// Maximum number of concurrently executing jobs globally (excess jobs wait in fair-use queue; 0 = unlimited)
     #[arg(long, env = "BURL_MAX_CONCURRENT_JOBS", default_value_t = 4)]
     max_concurrent_jobs: usize,
+
+    /// Optional default maximum concurrently executing jobs per user (excess jobs wait in fair-use queue; 0 = unlimited)
+    #[arg(long, env = "BURL_MAX_CONCURRENT_JOBS_PER_USER")]
+    max_concurrent_jobs_per_user: Option<usize>,
+
+    /// Optional default maximum queued (waiting) jobs per user (0 or unset = unlimited)
+    #[arg(long, env = "BURL_MAX_QUEUED_JOBS_PER_USER")]
+    max_queued_jobs_per_user: Option<usize>,
 
     /// Optional default maximum turns per job when not explicitly set on job creation
     #[arg(long, env = "BURL_DEFAULT_MAX_TURNS")]
@@ -1464,6 +1473,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             settings: Arc::clone(&settings),
             provider_auth: Arc::clone(&provider_auth),
             max_concurrent_jobs: args.max_concurrent_jobs,
+            max_concurrent_jobs_per_user: args.max_concurrent_jobs_per_user,
+            max_queued_jobs_per_user: args.max_queued_jobs_per_user,
             default_max_turns: args.default_max_turns,
             default_max_cost_usd: args.default_max_cost_usd,
             audit: Arc::clone(&audit),
@@ -1477,6 +1488,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             node_fleet: Some(Arc::clone(&node_fleet)),
         },
     );
+
+    match settings.get_job_limits().await {
+        Ok(job_limits) => manager.apply_job_limits(job_limits),
+        Err(e) => warn!(error = %e, "failed loading persisted job_limits setting; using CLI defaults"),
+    }
 
     manager.reconcile_on_startup().await?;
     manager.start_cluster_sync();

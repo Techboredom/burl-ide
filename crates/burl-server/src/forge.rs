@@ -939,6 +939,7 @@ impl ForgeService {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
         };
 
         let job = self.jobs.create_and_start_job(req, &actor).await?;

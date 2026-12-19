@@ -633,10 +633,11 @@ pub(super) async fn git_log(
 // ---------------------------------------------------------------------------
 
 pub(super) async fn list_repos(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let effective_default = state.manager.effective_default_repo_path().await;
     let repos = repos::discover_repos(
         state.manager.repos_dir(),
         state.manager.allowed_repo_roots(),
-        state.manager.default_repo_path(),
+        &effective_default,
     )
     .await;
     Json(serde_json::json!({ "repos": repos }))
@@ -669,10 +670,11 @@ async fn resolve_repo_path(
     state: &AppState,
     repo_id: &str,
 ) -> Result<(repos::RepoSummary, std::path::PathBuf), ApiError> {
+    let effective_default = state.manager.effective_default_repo_path().await;
     let summary = repos::resolve_repo_by_id(
         state.manager.repos_dir(),
         state.manager.allowed_repo_roots(),
-        state.manager.default_repo_path(),
+        &effective_default,
         repo_id,
     )
     .await?;

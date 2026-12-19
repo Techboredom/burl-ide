@@ -98,6 +98,14 @@ spec:
             - name: BURL_CORS_ALLOWED_ORIGINS
               value: {{ .Values.config.corsAllowedOrigins | quote }}
             {{- end }}
+            {{- if .Values.config.maxConcurrentJobsPerUser }}
+            - name: BURL_MAX_CONCURRENT_JOBS_PER_USER
+              value: {{ .Values.config.maxConcurrentJobsPerUser | quote }}
+            {{- end }}
+            {{- if .Values.config.maxQueuedJobsPerUser }}
+            - name: BURL_MAX_QUEUED_JOBS_PER_USER
+              value: {{ .Values.config.maxQueuedJobsPerUser | quote }}
+            {{- end }}
             {{- if .Values.config.defaultMaxTurns }}
             - name: BURL_DEFAULT_MAX_TURNS
               value: {{ .Values.config.defaultMaxTurns | quote }}

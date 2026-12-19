@@ -89,6 +89,7 @@ export function NewJobModal({
   const [requireApproval, setRequireApproval] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>("shared");
   const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
+  const [queueName, setQueueName] = useState("");
   const [runnerNodes, setRunnerNodes] = useState<RunnerNode[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -97,6 +98,8 @@ export function NewJobModal({
   // Phase 7B: Discovered repos, inline clone panel, and live discovered models
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
+  const [nativeDefaultModel, setNativeDefaultModel] = useState<string | null>(null);
+  const [customModelOpen, setCustomModelOpen] = useState(false);
   const [gitCreds, setGitCreds] = useState<GitCredentialPublic[]>([]);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneUrl, setCloneUrl] = useState("");
@@ -167,6 +170,18 @@ export function NewJobModal({
       setTaskId("");
       setRequireApproval(initialDraft.requireApproval);
       setVisibility(initialDraft.visibility);
+      setMaxTurns(
+        initialDraft.maxTurns !== undefined && initialDraft.maxTurns !== null
+          ? String(initialDraft.maxTurns)
+          : ""
+      );
+      setMaxCostUsd(
+        initialDraft.maxCostUsd !== undefined && initialDraft.maxCostUsd !== null
+          ? String(initialDraft.maxCostUsd)
+          : ""
+      );
+      setRunnerTagsRaw((initialDraft.runnerTags ?? []).join(", "));
+      setQueueName(initialDraft.queueName ?? "");
     }
   }, [open, initialRepoPath, initialBaseBranch, initialProjectId, initialTask, initialDraft, projects]);
 
@@ -197,12 +212,15 @@ export function NewJobModal({
       api.discoverModels().catch(() => []),
       api.listGitCredentials().catch(() => []),
       api.listRunnerNodes().catch(() => []),
-    ]).then(([repoList, modelList, credList, nodeList]) => {
+      api.listRuntimes().catch(() => []),
+    ]).then(([repoList, modelList, credList, nodeList, runtimeList]) => {
       if (cancelled) return;
       setRepos(repoList);
       setDiscoveredModels(modelList);
       setGitCreds(credList);
       setRunnerNodes(nodeList);
+      const nativeRuntime = runtimeList.find((r) => r.kind === "native");
+      setNativeDefaultModel(nativeRuntime?.default_model?.trim() || null);
     });
     return () => {
       cancelled = true;
@@ -313,6 +331,7 @@ export function NewJobModal({
         project_id: projectId || undefined,
         task_id: projectId && taskId ? taskId : undefined,
         runner_tags: parsedRunnerTags.length > 0 ? parsedRunnerTags : undefined,
+        queue: queueName.trim() ? queueName.trim().toLowerCase() : undefined,
       });
       setTitle("");
       setPrompt("");
@@ -320,6 +339,7 @@ export function NewJobModal({
       setMaxTurns("");
       setMaxCostUsd("");
       setRunnerTagsRaw("");
+      setQueueName("");
       setRequireApproval(false);
       setVisibility("shared");
       onClose();
@@ -357,6 +377,39 @@ export function NewJobModal({
       : agent === "acp"
         ? "ACP Command Override"
         : "Binary Path Override";
+
+  const modelInList = discoveredModels.some((m) => m.qualified_id === model);
+  const modelInConfigured = nativeDefaultModel !== null && model === nativeDefaultModel;
+  const customModelActive =
+    customModelOpen || (!!model && !modelInList && !modelInConfigured);
+  const selectValue = customModelActive
+    ? "__custom__"
+    : model === ""
+      ? "__auto__"
+      : model;
+
+  // Reliably preselect the configured native default model when the form is
+  // opened fresh (no explicit model from a template, task, draft, or the user).
+  useEffect(() => {
+    if (!open || agent !== "native" || !nativeDefaultModel) return;
+    setModel((cur) => {
+      if (cur.trim() === "") return nativeDefaultModel;
+      return cur;
+    });
+    setCustomModelOpen(false);
+  }, [open, agent, nativeDefaultModel]);
+
+  const handleModelSelect = (value: string) => {
+    if (value === "__auto__") {
+      setModel("");
+      setCustomModelOpen(false);
+    } else if (value === "__custom__") {
+      setCustomModelOpen(true);
+    } else {
+      setCustomModelOpen(false);
+      setModel(value);
+    }
+  };
 
   const modelPlaceholder =
     agent === "native"
@@ -696,24 +749,46 @@ export function NewJobModal({
                 <label className="mb-1 block text-xs font-medium text-zinc-400">
                   Model{" "}
                   <span className="text-zinc-600">
-                    ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"})
+                    ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"}
+                    {nativeDefaultModel ? " · default configured" : ""})
                   </span>
                 </label>
-                <input
-                  type="text"
-                  list="burl-discovered-models"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={modelPlaceholder}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
-                />
-                <datalist id="burl-discovered-models">
+                <select
+                  value={selectValue}
+                  onChange={(e) => handleModelSelect(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                >
+                  <option value="__auto__">
+                    Server default (auto)
+                  </option>
+                  {nativeDefaultModel && (
+                    <option value={nativeDefaultModel}>
+                      {"● "}Configured default · {nativeDefaultModel}
+                    </option>
+                  )}
                   {discoveredModels.map((m) => (
                     <option key={`${m.provider_id}-${m.id}`} value={m.qualified_id}>
                       {m.provider_name} · {m.id}
                     </option>
                   ))}
-                </datalist>
+                  <option value="__custom__">Custom model…</option>
+                </select>
+                {customModelActive ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder={modelPlaceholder}
+                    className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                  />
+                ) : (
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    {model
+                      ? "Model is sent with the job. Changes in Settings apply to future jobs."
+                      : "Uses whatever the server resolves for this agent (Settings → Models)."}
+                  </p>
+                )}
               </div>
             )}
             {agent !== "native" && (
@@ -747,7 +822,7 @@ export function NewJobModal({
                 value={maxTurns}
                 onChange={(e) => setMaxTurns(e.target.value)}
                 placeholder={
-                  defaultMaxTurns ? `Server default: ${defaultMaxTurns}` : "e.g. 20"
+                  defaultMaxTurns ? `Server default: ${defaultMaxTurns}` : "Unlimited (optional)"
                 }
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
@@ -770,26 +845,44 @@ export function NewJobModal({
             </div>
           </div>
 
-          {/* Compute Node Target Tags (when remote compute nodes are enrolled or manually entered) */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+          {/* Execution Queue & Compute Node Target Tags */}
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
                 <Server className="h-3.5 w-3.5 text-sky-400" />
-                Compute Node Tags (Optional)
+                Queue & Compute Node Targeting (Optional)
               </label>
               <span className="font-mono text-[10px] text-zinc-500">
                 {runnerNodes.filter((n) => n.status === "online").length} online /{" "}
-                {runnerNodes.length} enrolled
+                {runnerNodes.length} accessible
               </span>
             </div>
-            <input
-              type="text"
-              value={runnerTagsRaw}
-              onChange={(e) => setRunnerTagsRaw(e.target.value)}
-              placeholder="Leave blank for default, or e.g. gpu, rust, node:gpu-box-01"
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
-            />
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Queue</label>
+                <input
+                  type="text"
+                  value={queueName}
+                  onChange={(e) => setQueueName(e.target.value)}
+                  placeholder="default (or e.g. gpu, batch)"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-[11px] text-zinc-400">Compute Node Tags</label>
+                <input
+                  type="text"
+                  value={runnerTagsRaw}
+                  onChange={(e) => setRunnerTagsRaw(e.target.value)}
+                  placeholder="Leave blank for default, or e.g. gpu, rust, node:gpu-box-01"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                />
+              </div>
+            </div>
             {runnerNodes.length > 0 && (() => {
+              const availableQueues = Array.from(
+                new Set(runnerNodes.flatMap((n) => n.assigned_queues ?? []))
+              ).sort();
               const selectedSet = new Set(
                 runnerTagsRaw
                   .split(/[,\s]+/)
@@ -808,28 +901,63 @@ export function NewJobModal({
                 )
               ).slice(0, 16);
               return (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <Tag className="h-3 w-3 text-zinc-500" />
-                  {availableTags.map((tag) => {
-                    const active = selectedSet.has(tag);
-                    const isPin = tag.startsWith("node:");
-                    return (
+                <div className="space-y-1.5 pt-0.5">
+                  {availableQueues.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[10px] text-zinc-500">queues:</span>
                       <button
-                        key={tag}
                         type="button"
-                        onClick={() => toggleTag(tag)}
+                        onClick={() => setQueueName("")}
                         className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
-                          active
-                            ? "border-amber-500/70 bg-amber-500/20 text-amber-200"
-                            : isPin
-                              ? "border-sky-900/70 bg-sky-950/30 text-sky-300 hover:border-sky-700"
-                              : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                          !queueName.trim()
+                            ? "border-indigo-500/70 bg-indigo-500/20 text-indigo-200"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700"
                         }`}
                       >
-                        {tag}
+                        default
                       </button>
-                    );
-                  })}
+                      {availableQueues.map((q) => {
+                        const active = queueName.trim().toLowerCase() === q;
+                        return (
+                          <button
+                            key={q}
+                            type="button"
+                            onClick={() => setQueueName(active ? "" : q)}
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
+                              active
+                                ? "border-indigo-500/70 bg-indigo-500/20 text-indigo-200"
+                                : "border-indigo-900/70 bg-indigo-950/30 text-indigo-300 hover:border-indigo-700"
+                            }`}
+                          >
+                            {q}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Tag className="h-3 w-3 text-zinc-500" />
+                    {availableTags.map((tag) => {
+                      const active = selectedSet.has(tag);
+                      const isPin = tag.startsWith("node:");
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => toggleTag(tag)}
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
+                            active
+                              ? "border-amber-500/70 bg-amber-500/20 text-amber-200"
+                              : isPin
+                                ? "border-sky-900/70 bg-sky-950/30 text-sky-300 hover:border-sky-700"
+                                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               );
             })()}

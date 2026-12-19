@@ -22,7 +22,6 @@ export const DEFAULT_TEMPLATES: JobTemplate[] = [
     agent: "native",
     prompt:
       "Inspect this repository's architecture, key modules, and test setup. Produce a concise Markdown summary of findings and any potential risks.",
-    max_turns: 12,
     max_cost_usd: 1.0,
     require_approval: false,
     visibility: "shared",
@@ -33,7 +32,6 @@ export const DEFAULT_TEMPLATES: JobTemplate[] = [
     agent: "native",
     prompt:
       "Run the project test suite, diagnose any failing tests, apply minimal surgical fixes, and re-run tests to confirm everything passes.",
-    max_turns: 20,
     max_cost_usd: 2.0,
     require_approval: true,
     visibility: "shared",

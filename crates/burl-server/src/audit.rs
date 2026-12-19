@@ -208,6 +208,7 @@ impl CliEventAuditTracker {
                 call_id,
                 tool,
                 input,
+                ..
             } => {
                 let command = extract_command_from_tool(tool, input);
                 let file_info = extract_file_change_from_tool(tool, input);
@@ -876,6 +877,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         };
@@ -889,6 +891,7 @@ mod tests {
                     call_id: Some("c1".into()),
                     tool: "Bash".into(),
                     input: json!({ "command": "git push --force origin main" }),
+                    subagent: None,
                 }
             )
             .is_none());
@@ -901,6 +904,7 @@ mod tests {
                     tool: Some("Bash".into()),
                     output: Some("exit_code: 0\nok".into()),
                     is_error: false,
+                    subagent: None,
                 },
             )
             .expect("should produce command audit entry");
@@ -952,6 +956,7 @@ mod tests {
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),
+            queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
         };

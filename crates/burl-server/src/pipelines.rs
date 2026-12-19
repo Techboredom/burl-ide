@@ -420,7 +420,7 @@ impl PipelineManager {
     ) -> Result<Vec<Pipeline>> {
         let trimmed = repo_path.trim();
         let repo_root = if trimmed.is_empty() {
-            self.jobs.default_repo_path().clone()
+            self.jobs.effective_default_repo_path().await
         } else {
             PathBuf::from(trimmed)
         };
@@ -1355,6 +1355,7 @@ impl PipelineManager {
                 project_id: pipeline.project_id,
                 task_id: None,
                 runner_tags: Vec::new(),
+                queue: None,
             };
 
             let created_job = match self

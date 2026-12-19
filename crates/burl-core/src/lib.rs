@@ -8,6 +8,7 @@ pub mod node;
 pub mod pipeline;
 pub mod plugin;
 pub mod project;
+pub mod queue;
 pub mod runner;
 pub mod security;
 pub mod webpush;
@@ -38,8 +39,10 @@ pub use job::{
     RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
 };
 pub use node::{
-    node_matches_required_tags, normalize_runner_tags, CreateRunnerNodeRequest, NodeToServer,
-    RunnerNode, RunnerNodeRuntimeUpdate, RunnerNodeStatus, ServerToNode, UpdateRunnerNodeRequest,
+    node_allows_user, node_matches_assignment, node_matches_queue, node_matches_required_tags,
+    normalize_assigned_users, normalize_queue_list, normalize_queue_name, normalize_runner_tags,
+    CreateRunnerNodeRequest, NodeToServer, RunnerNode, RunnerNodeRuntimeUpdate, RunnerNodeStatus,
+    ServerToNode, UpdateRunnerNodeRequest, DEFAULT_QUEUE_NAME,
 };
 pub use pipeline::{
     render_step_prompt, render_step_prompt_for_agent, starter_pipeline_templates,
@@ -61,6 +64,7 @@ pub use project::{
     ProjectTaskStatus, UpdateProjectRequest, UpdateProjectTaskRequest, UploadProjectFilesRequest,
     UploadProjectFilesResponse, UploadedProjectFile,
 };
+pub use queue::{JobQueueLimitsConfig, JobQueueStatus, QueueUsageSummary, UserQueueUsage};
 pub use runner::{
     resolve_container_exec_image, resolve_docker_host_path, AuthTerminalSpec, ContainerExecResult,
     ContainerExecSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
