@@ -1365,9 +1365,18 @@ impl PipelineManager {
             {
                 Ok(j) => j,
                 Err(e) => {
+                    let is_rate_limited = matches!(e, BurlError::RateLimited(_));
                     last_error = Some(format!(
                         "failed to launch step job (attempt {attempt}): {e}"
                     ));
+                    if is_rate_limited {
+                        tokio::select! {
+                            _ = handle.cancel.cancelled() => {
+                                return;
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        }
+                    }
                     continue;
                 }
             };

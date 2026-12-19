@@ -6,10 +6,17 @@ import type { WorkspaceLocationConfig } from "../types";
 interface Props {
   canManageSystem: boolean;
   defaultRepoPath?: string | null;
+  startupDefaultRepoPath?: string | null;
   onSaved?: () => void;
 }
 
-export function WorkspaceLocationSection({ canManageSystem, defaultRepoPath, onSaved }: Props) {
+export function WorkspaceLocationSection({
+  canManageSystem,
+  defaultRepoPath,
+  startupDefaultRepoPath,
+  onSaved,
+}: Props) {
+  const effectiveStartupDefault = startupDefaultRepoPath ?? defaultRepoPath ?? null;
   const [workspace, setWorkspace] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -68,7 +75,9 @@ export function WorkspaceLocationSection({ canManageSystem, defaultRepoPath, onS
           </h3>
         </div>
         <span className="text-[11px] text-zinc-500">
-          {defaultRepoPath ? `Startup default: ${defaultRepoPath}` : "Startup default not reported"}
+          {effectiveStartupDefault
+            ? `Startup default: ${effectiveStartupDefault}`
+            : "Startup default not reported"}
         </span>
       </div>
       <p className="text-xs text-zinc-500">
@@ -95,7 +104,7 @@ export function WorkspaceLocationSection({ canManageSystem, defaultRepoPath, onS
               type="text"
               value={workspace}
               onChange={(e) => setWorkspace(e.target.value)}
-              placeholder={defaultRepoPath ?? "/absolute/path/to/workspace"}
+              placeholder={effectiveStartupDefault ?? "/absolute/path/to/workspace"}
               title="Absolute path to the default workspace directory"
               className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
             />

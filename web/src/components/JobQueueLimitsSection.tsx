@@ -20,11 +20,16 @@ interface QueueOverrideRow {
   perUserMaxConcurrent: string;
 }
 
-function parseOptionalCap(raw: string): number | null {
+function parseOptionalCapStrict(raw: string, fieldLabel: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${fieldLabel} must be a non-negative integer (0 = unlimited)`);
+  }
   const n = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(n) || n < 0) return null;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`${fieldLabel} must be a non-negative integer (0 = unlimited)`);
+  }
   return n;
 }
 
@@ -121,12 +126,12 @@ export function JobQueueLimitsSection({ canManageSystem, onSaved }: Props) {
       const perUserConcurrent: Record<string, number> = {};
       const perUserQueued: Record<string, number> = {};
       for (const row of overrides) {
-        const k = row.key.trim();
+        const k = row.key.trim().toLowerCase();
         if (!k) continue;
-        const c = parseOptionalCap(row.maxConcurrent);
-        if (c != null && c > 0) perUserConcurrent[k] = c;
-        const q = parseOptionalCap(row.maxQueued);
-        if (q != null && q > 0) perUserQueued[k] = q;
+        const c = parseOptionalCapStrict(row.maxConcurrent, `Max concurrent for '${k}'`);
+        if (c != null) perUserConcurrent[k] = c;
+        const q = parseOptionalCapStrict(row.maxQueued, `Max queued for '${k}'`);
+        if (q != null) perUserQueued[k] = q;
       }
 
       const perQueueConcurrent: Record<string, number> = {};
@@ -134,17 +139,26 @@ export function JobQueueLimitsSection({ canManageSystem, onSaved }: Props) {
       for (const row of queueOverrides) {
         const q = row.queue.trim().toLowerCase();
         if (!q) continue;
-        const c = parseOptionalCap(row.maxConcurrent);
+        const c = parseOptionalCapStrict(row.maxConcurrent, `Queue '${q}' max concurrent`);
         if (c != null && c > 0) perQueueConcurrent[q] = c;
-        const uc = parseOptionalCap(row.perUserMaxConcurrent);
+        const uc = parseOptionalCapStrict(
+          row.perUserMaxConcurrent,
+          `Queue '${q}' per-user max concurrent`
+        );
         if (uc != null && uc > 0) perQueueUserConcurrent[q] = uc;
       }
 
       const payload: JobQueueLimitsConfig = {
-        global_max_concurrent: parseOptionalCap(globalMax),
-        default_user_max_concurrent: parseOptionalCap(defaultUserMax),
+        global_max_concurrent: parseOptionalCapStrict(globalMax, "Global max concurrent"),
+        default_user_max_concurrent: parseOptionalCapStrict(
+          defaultUserMax,
+          "Default per-user max concurrent"
+        ),
         per_user_max_concurrent: perUserConcurrent,
-        default_user_max_queued: parseOptionalCap(defaultUserQueued),
+        default_user_max_queued: parseOptionalCapStrict(
+          defaultUserQueued,
+          "Default per-user max queued"
+        ),
         per_user_max_queued: perUserQueued,
         per_queue_max_concurrent: perQueueConcurrent,
         per_queue_user_max_concurrent: perQueueUserConcurrent,

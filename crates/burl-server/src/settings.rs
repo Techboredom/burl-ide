@@ -44,19 +44,11 @@ const NS_WORKSPACE_LOCATION: &str = "workspace_location";
 
 /// Workspace location configuration. `default_workspace` overrides the startup-time
 /// CLI default repo path for new jobs that don't specify their own repo/project.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceLocationConfig {
     /// Runtime-configured default workspace directory for jobs/projects, if set.
     /// When unset, jobs fall back to the startup-time CLI default repo path.
     pub default_workspace: Option<String>,
-}
-
-impl Default for WorkspaceLocationConfig {
-    fn default() -> Self {
-        Self {
-            default_workspace: None,
-        }
-    }
 }
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
@@ -1476,8 +1468,8 @@ impl SettingsService {
         if let Some(m) = req {
             // 1. Match explicit `<provider_id|name|kind>/<model>`
             if let Some((prefix, rest)) = m.split_once('/') {
-                if prefix == "env" && providers.is_empty() {
-                    return detect_native_provider(Some(rest));
+                if prefix == "env" {
+                    return detect_native_provider(Some(m));
                 }
                 let matched = providers
                     .iter()
@@ -2259,20 +2251,22 @@ impl SettingsService {
     ) -> Result<JobQueueLimitsConfig> {
         let mut cleaned_concurrent = BTreeMap::new();
         for (k, v) in cfg.per_user_max_concurrent {
-            let key = k.trim().to_string();
-            if key.is_empty() || v == 0 {
+            let key = k.trim().to_ascii_lowercase();
+            if key.is_empty() {
                 continue;
             }
+            // Keep `0` as an explicit unlimited exemption overriding `default_user_max_concurrent`.
             cleaned_concurrent.insert(key, v);
         }
         cfg.per_user_max_concurrent = cleaned_concurrent;
 
         let mut cleaned_queued = BTreeMap::new();
         for (k, v) in cfg.per_user_max_queued {
-            let key = k.trim().to_string();
-            if key.is_empty() || v == 0 {
+            let key = k.trim().to_ascii_lowercase();
+            if key.is_empty() {
                 continue;
             }
+            // Keep `0` as an explicit unlimited exemption overriding `default_user_max_queued`.
             cleaned_queued.insert(key, v);
         }
         cfg.per_user_max_queued = cleaned_queued;
@@ -2348,9 +2342,9 @@ impl SettingsService {
                     canonical.starts_with(&r)
                 });
                 if !ok {
-                    return Err(BurlError::Forbidden(format!(
-                        "workspace location is outside the configured allowed roots"
-                    )));
+                    return Err(BurlError::Forbidden(
+                        "workspace location is outside the configured allowed roots".to_string(),
+                    ));
                 }
             }
             cfg.default_workspace = Some(canonical.display().to_string());
@@ -3998,6 +3992,68 @@ version_args: ["v1.0.0"]
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a directory"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_location_enforces_allowed_roots_and_job_limits_preserves_zero_exemption() {
+        let dir = std::env::temp_dir().join(format!("burl-ws-roots-{}", Uuid::new_v4()));
+        let allowed = dir.join("data");
+        let sibling_prefix = dir.join("data2");
+        let inside = allowed.join("proj");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&sibling_prefix).unwrap();
+
+        let store = JobStore::connect_sqlite(&dir.join("burl.db"))
+            .await
+            .unwrap();
+        let sb = SecretBox::from_env_or_data_dir(None, &dir).unwrap();
+        let redactor = Arc::new(SecretRedactor::new(Vec::new()));
+        let svc = SettingsService::new(store, sb, redactor)
+            .await
+            .unwrap()
+            .with_allowed_roots(vec![allowed.clone()]);
+
+        // Inside allowed root succeeds
+        let ok = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: Some(inside.display().to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(ok.default_workspace.is_some());
+
+        // Sibling `/data2` must NOT pass prefix check against `/data`
+        let err = svc
+            .set_workspace_location(WorkspaceLocationConfig {
+                default_workspace: Some(sibling_prefix.display().to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BurlError::Forbidden(_)));
+
+        // Symlink inside `/data` pointing to `/data2` must also be rejected
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape");
+            std::os::unix::fs::symlink(&sibling_prefix, &link).unwrap();
+            let sym_err = svc
+                .set_workspace_location(WorkspaceLocationConfig {
+                    default_workspace: Some(link.display().to_string()),
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(sym_err, BurlError::Forbidden(_)));
+        }
+
+        // Job limits: lowercases keys and preserves 0 = explicit unlimited exemption
+        let mut cfg = JobQueueLimitsConfig::default();
+        cfg.per_user_max_concurrent.insert("Alice".to_string(), 0);
+        cfg.per_user_max_queued.insert("Bob".to_string(), 0);
+        let saved = svc.set_job_limits(cfg).await.unwrap();
+        assert_eq!(saved.per_user_max_concurrent.get("alice"), Some(&0));
+        assert_eq!(saved.per_user_max_queued.get("bob"), Some(&0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

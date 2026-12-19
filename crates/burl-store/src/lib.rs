@@ -534,6 +534,15 @@ impl JobStore {
         }
     }
 
+    /// Prunes older turn checkpoints for a job while preserving turn 1 and the latest
+    /// `keep_latest` turns so long-running jobs do not grow checkpoint storage unboundedly.
+    pub async fn prune_turn_checkpoints(&self, job_id: Uuid, keep_latest: u32) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.prune_turn_checkpoints(job_id, keep_latest).await,
+            Self::Postgres(p) => p.prune_turn_checkpoints(job_id, keep_latest).await,
+        }
+    }
+
     pub async fn delete_job(&self, job_id: Uuid) -> Result<bool> {
         match self {
             Self::Sqlite(s) => s.delete_job(job_id).await,
@@ -1306,6 +1315,11 @@ impl JobStore {
                 continue;
             }
             if let Some(min_age) = min_age_secs {
+                // In multi-replica cluster mode, never mark Queued jobs interrupted on startup —
+                // they may be actively waiting in another healthy replica's fair-use scheduler.
+                if job.status == JobStatus::Queued {
+                    continue;
+                }
                 let ref_ts = job.started_at.unwrap_or(job.created_at);
                 if (now - ref_ts).num_seconds() < min_age {
                     continue;
@@ -1865,6 +1879,28 @@ impl SqliteStore {
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("truncate_turn_checkpoints_after failed: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn prune_turn_checkpoints(&self, job_id: Uuid, keep_latest: u32) -> Result<u64> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM job_turn_checkpoints
+            WHERE job_id = ?1
+              AND turn > 1
+              AND turn NOT IN (
+                  SELECT turn FROM job_turn_checkpoints
+                  WHERE job_id = ?1
+                  ORDER BY turn DESC
+                  LIMIT ?2
+              )
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(keep_latest as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("prune_turn_checkpoints failed: {e}")))?;
         Ok(res.rows_affected())
     }
 

@@ -306,14 +306,20 @@ pub async fn discover_repos(
         }
     }
 
-    // 3. Repositories under `--allowed-repo-roots` (or default_repo parent if unrestricted)
+    // 3. Repositories under `--allowed-repo-roots` (or default_repo children/parent if unrestricted)
     let mut local_paths = Vec::new();
     if !allowed_roots.is_empty() {
         for root in allowed_roots {
             collect_git_dirs(root, 2, &mut local_paths);
         }
-    } else if let Some(parent) = default_repo.parent() {
-        collect_git_dirs(parent, 1, &mut local_paths);
+    } else if default_repo.join(".git").exists() {
+        if let Some(parent) = default_repo.parent() {
+            collect_git_dirs(parent, 1, &mut local_paths);
+        }
+    } else {
+        // When default_repo is a workspace folder containing repositories rather than a repo
+        // itself, scan its children rather than exposing unrelated sibling directories of its parent.
+        collect_git_dirs(default_repo, 1, &mut local_paths);
     }
 
     for p in local_paths {

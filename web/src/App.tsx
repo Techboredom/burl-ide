@@ -213,6 +213,9 @@ export function App() {
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState<string | null>(null);
+  const wasAuthenticatedRef = useRef(false);
+  const loggingOutRef = useRef(false);
+  const handlingExpiryRef = useRef(false);
   const [tokenInput, setTokenInput] = useState("");
   const [loginUsername, setLoginUsername] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -322,6 +325,15 @@ export function App() {
       const msg = ev.data;
       if (!msg || typeof msg !== "object" || msg.type !== "burl:navigate") return;
       if (typeof msg.job_id === "string" && msg.job_id) {
+        if (
+          ideDirtyRef.current &&
+          !window.confirm(
+            "You have unsaved changes in the editor. Navigate to the notification job and discard them?"
+          )
+        ) {
+          return;
+        }
+        ideDirtyRef.current = false;
         setWorkspaceMode("jobs");
         setSelectedJobId(msg.job_id);
         setActiveTab("timeline");
@@ -403,6 +415,9 @@ export function App() {
         setTemplates(mapped);
         saveJobTemplates(mapped);
       }
+      wasAuthenticatedRef.current = true;
+      handlingExpiryRef.current = false;
+      setSessionExpiredNotice(null);
       setNeedsAuth(false);
       setAuthReady(true);
     } catch (err) {
@@ -420,30 +435,49 @@ export function App() {
     void bootstrap();
   }, []);
 
-  // Mid-session expiry: the app is authenticated but a request comes back 401
-  // (e.g. stale/expired cookie). Auto-clear the session and re-prompt for sign-in.
+  // Warn before closing/reloading the browser tab while the Web IDE has unsaved edits.
   useEffect(() => {
-    const onSessionExpired = () => {
-      if (needsAuth) return;
-      setSessionExpiredNotice("Your session expired. Please sign in again.");
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!ideDirtyRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  // Mid-session expiry: only trigger once the user was previously authenticated and
+  // is not deliberately logging out, deduplicated across parallel in-flight requests.
+  useEffect(() => {
+    const onSessionExpired = (event: Event) => {
+      if (!wasAuthenticatedRef.current || loggingOutRef.current || handlingExpiryRef.current) {
+        return;
+      }
+      handlingExpiryRef.current = true;
+      const detail = (event as CustomEvent<{ path?: string; staleCookie?: boolean }>).detail;
+      setSessionExpiredNotice(
+        ideDirtyRef.current
+          ? "Your session expired. Sign in again to keep your unsaved editor changes."
+          : "Your session expired. Please sign in again."
+      );
       setMe(null);
       setNeedsAuth(true);
       setAuthReady(false);
-      // Auto-clear the stale cookie server-side. The logout endpoint always
-      // returns a clear-cookie header, even when the session is already invalid.
-      // Use a raw fetch to avoid re-dispatching the session-expired event.
-      try {
-        void fetch("/api/v1/auth/logout", {
-          method: "POST",
-          credentials: "include",
-        }).catch(() => undefined);
-      } catch {
-        // ignore logout dispatch errors
+      // Clear the stale cookie server-side if middleware did not already send a Clear-Cookie header.
+      if (!detail?.staleCookie) {
+        try {
+          void fetch("/api/v1/auth/logout", {
+            method: "POST",
+            credentials: "include",
+          }).catch(() => undefined);
+        } catch {
+          // ignore logout dispatch errors
+        }
       }
     };
     window.addEventListener("burl:session-expired", onSessionExpired);
     return () => window.removeEventListener("burl:session-expired", onSessionExpired);
-  }, [needsAuth]);
+  }, []);
 
   const { jobs, connectionState } = useDashboardStream(authReady);
 
@@ -592,25 +626,53 @@ export function App() {
     [jobs, selectedJobId]
   );
 
-  // Unsaved-changes guard for switching jobs in the Web IDE
+  // Unsaved-changes guard for switching jobs, IDE tabs, or workspace modes
   const ideDirtyRef = useRef(false);
+  const selectedJobIdRef = useRef<string | null>(selectedJobId);
+  selectedJobIdRef.current = selectedJobId;
   const handleEditorDirtyChange = useCallback((dirty: boolean) => {
     ideDirtyRef.current = dirty;
   }, []);
+  const confirmDiscardEditorIfNeeded = useCallback((promptText: string): boolean => {
+    if (!ideDirtyRef.current) return true;
+    if (!window.confirm(promptText)) {
+      return false;
+    }
+    ideDirtyRef.current = false;
+    return true;
+  }, []);
   const attemptSwitchJob = useCallback(
-    (jobId: string | null) => {
+    (jobId: string | null): boolean => {
+      if (jobId === selectedJobIdRef.current) {
+        return true;
+      }
       if (
-        ideDirtyRef.current &&
-        !window.confirm(
+        !confirmDiscardEditorIfNeeded(
           "You have unsaved changes in the editor. Switch jobs anyway and discard them?"
         )
       ) {
-        return;
+        return false;
       }
-      ideDirtyRef.current = false;
       setSelectedJobId(jobId);
+      return true;
     },
-    [setSelectedJobId]
+    [confirmDiscardEditorIfNeeded]
+  );
+  const attemptSetWorkspaceMode = useCallback(
+    (mode: "projects" | "jobs" | "explorer" | "pipelines" | "arena" | "analytics"): boolean => {
+      if (mode === workspaceMode) return true;
+      if (
+        workspaceMode === "jobs" &&
+        !confirmDiscardEditorIfNeeded(
+          "You have unsaved changes in the editor. Leave the Jobs IDE and discard them?"
+        )
+      ) {
+        return false;
+      }
+      setWorkspaceMode(mode);
+      return true;
+    },
+    [workspaceMode, confirmDiscardEditorIfNeeded]
   );
 
   const { events, status: streamStatus, lastSeq, participants } = useJobStream(selectedJobId, authReady);
@@ -794,21 +856,29 @@ export function App() {
 
   const handleLogout = async () => {
     setProfileMenuOpen(false);
+    loggingOutRef.current = true;
+    wasAuthenticatedRef.current = false;
+    handlingExpiryRef.current = false;
+    setSessionExpiredNotice(null);
+    setMe(null);
+    setAuthReady(false);
+    setNeedsAuth(true);
     try {
       await api.logout();
     } catch {
       // ignore logout errors
+    } finally {
+      await bootstrap();
+      loggingOutRef.current = false;
     }
-    setMe(null);
-    setAuthReady(false);
-    await bootstrap();
   };
 
   const handleCreateJob = async (req: CreateJobRequest) => {
     const created = await api.createJob(req);
-    setSelectedJobId(created.id);
-    setActiveTab("code");
-    setMobileSidebarOpen(false);
+    if (attemptSwitchJob(created.id)) {
+      setActiveTab("code");
+      setMobileSidebarOpen(false);
+    }
   };
 
   const handleSaveTemplate = (tpl: Omit<JobTemplate, "id">) => {
@@ -914,7 +984,7 @@ export function App() {
     setActionBusy(true);
     try {
       const created = await api.retryJob(job.id);
-      setSelectedJobId(created.id);
+      attemptSwitchJob(created.id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to retry job");
     } finally {
@@ -931,11 +1001,13 @@ export function App() {
       title: job.title,
       prompt: job.prompt,
       projectId: job.project_id ?? null,
+      taskId: job.task_id ?? null,
       repoPath: job.repo_path,
       baseBranch: job.base_branch ?? null,
       agent: job.agent,
       runtimePluginId: job.runtime_plugin_id ?? null,
       model: job.model ?? null,
+      commandOverride: job.command_override ?? null,
       requireApproval: job.require_approval,
       visibility: job.visibility ?? "shared",
       maxTurns: job.max_turns ?? null,
@@ -1039,6 +1111,17 @@ export function App() {
   };
 
   const selectIdeTab = (tab: IdeTab) => {
+    const leavingCodePane =
+      (!splitView && activeTab === "code" && tab !== "code") ||
+      (splitView && rightPaneTab === "code" && tab !== "code" && tab !== "timeline");
+    if (
+      leavingCodePane &&
+      !confirmDiscardEditorIfNeeded(
+        "You have unsaved changes in the Code editor. Switch tabs and discard them?"
+      )
+    ) {
+      return;
+    }
     setActiveTab(tab);
     if (tab !== "timeline") {
       setRightPaneTab(tab);
@@ -1209,7 +1292,7 @@ export function App() {
     return cmds;
   }, [splitView, sidebarCollapsed, selectedJob, jobs]);
 
-  if (needsAuth) {
+  const renderAuthCard = () => {
     const oidcEnabled = Boolean(healthInfo?.oidc_enabled);
     const oidcProvider = healthInfo?.oidc_provider_name || "SSO";
     const passwordEnabled = Boolean(
@@ -1231,8 +1314,7 @@ export function App() {
         : "Sign in with your server token or Personal Access Token.";
 
     return (
-      <div className="flex h-full items-center justify-center bg-zinc-950 p-4">
-        <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
+      <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
           <div className="flex flex-col items-center text-center space-y-3">
             <BurlAppIcon
               size={64}
@@ -1380,6 +1462,13 @@ export function App() {
             </form>
           )}
         </div>
+    );
+  };
+
+  if (needsAuth && !sessionExpiredNotice) {
+    return (
+      <div className="flex h-full items-center justify-center bg-zinc-950 p-4">
+        {renderAuthCard()}
       </div>
     );
   }
@@ -1539,9 +1628,10 @@ export function App() {
             void reloadProjects();
           }}
           onOpenJob={(jobId) => {
-            setSelectedJobId(jobId);
-            setActiveTab("timeline");
-            setWorkspaceMode("jobs");
+            if (attemptSwitchJob(jobId)) {
+              setActiveTab("timeline");
+              setWorkspaceMode("jobs");
+            }
           }}
           onCustomizeDraft={(draft) => {
             setInitialTemplate(null);
@@ -1576,8 +1666,8 @@ export function App() {
           onResume={async (followup) => {
             await api.resumeJob(selectedJob.id, followup);
           }}
-          onResolveApproval={(requestId, approved) => {
-            void handleResolveApproval(requestId, approved);
+          onResolveApproval={async (requestId, approved) => {
+            await api.resolveApproval(selectedJob.id, requestId, approved);
           }}
           canCreateJobs={canCreateJobs}
           onCreateJobFromText={(rawText) => {
@@ -1585,7 +1675,7 @@ export function App() {
             if (!trimmed) return;
             const firstLine = trimmed
               .split("\n")
-              .map((l) => l.replace(/^[#*\-\d.)\s`]+/, "").trim())
+              .map((l) => l.replace(/^(?:[#*\->`]+\s*|\d+[.)]\s+)/, "").trim())
               .find((l) => l.length > 0) ?? `Follow-up: ${selectedJob.title}`;
             const title =
               firstLine.length > 88 ? `${firstLine.slice(0, 87).trim()}…` : firstLine;
@@ -1699,7 +1789,7 @@ export function App() {
             <div className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("projects")}
+                onClick={() => attemptSetWorkspaceMode("projects")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "projects"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1716,7 +1806,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("jobs")}
+                onClick={() => attemptSetWorkspaceMode("jobs")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "jobs"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1728,7 +1818,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("explorer")}
+                onClick={() => attemptSetWorkspaceMode("explorer")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "explorer"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1740,7 +1830,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("pipelines")}
+                onClick={() => attemptSetWorkspaceMode("pipelines")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "pipelines"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1752,7 +1842,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("arena")}
+                onClick={() => attemptSetWorkspaceMode("arena")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "arena"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1764,7 +1854,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setWorkspaceMode("analytics")}
+                onClick={() => attemptSetWorkspaceMode("analytics")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "analytics"
                     ? "bg-zinc-800 text-amber-300 shadow-xs"
@@ -1948,8 +2038,9 @@ export function App() {
           onSelectProject={setSelectedProjectId}
           onProjectsChanged={reloadProjects}
           onOpenJob={(jobId) => {
-            setSelectedJobId(jobId);
-            setWorkspaceMode("jobs");
+            if (attemptSwitchJob(jobId)) {
+              setWorkspaceMode("jobs");
+            }
           }}
           onLaunchJobForProject={(project, task) => {
             setInitialTemplate(null);
@@ -1979,8 +2070,9 @@ export function App() {
           serverInfo={serverInfo}
           projects={projects}
           onOpenJob={(jobId) => {
-            setSelectedJobId(jobId);
-            setWorkspaceMode("jobs");
+            if (attemptSwitchJob(jobId)) {
+              setWorkspaceMode("jobs");
+            }
           }}
           onOpenMcpSettings={() => openSettingsTab("mcp-knowledge")}
         />
@@ -1991,7 +2083,7 @@ export function App() {
           agents={agents}
           projects={projects}
           onOpenJob={(jobId, tab) => {
-            setSelectedJobId(jobId);
+            if (!attemptSwitchJob(jobId)) return;
             if (tab === "diff") {
               setActiveTab("diff");
               setRightPaneTab("diff");
@@ -2745,6 +2837,7 @@ export function App() {
         onDesktopAlertsChange={handleDesktopAlertsChange}
         onConfigChanged={() => {
           void api.agents().then(setAgents).catch(() => {});
+          void api.info().then(setServerInfo).catch(() => {});
         }}
         onClose={() => setSettingsOpen(false)}
         onResetLayout={handleResetLayout}
@@ -2812,6 +2905,13 @@ export function App() {
           <button type="button" onClick={() => setApplyNotice(null)} className="ml-1 text-emerald-400 hover:text-white">
             <X className="h-3 w-3" />
           </button>
+        </div>
+      )}
+
+      {/* Mid-session expiry re-auth overlay: preserves any unsaved IDE edits underneath */}
+      {needsAuth && sessionExpiredNotice && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/90 p-4 backdrop-blur-sm">
+          {renderAuthCard()}
         </div>
       )}
     </div>

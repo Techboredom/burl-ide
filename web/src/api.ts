@@ -132,13 +132,20 @@ async function authedFetch(
 
   const res = await fetch(path, { ...init, headers, credentials: "include" });
   if (res.status === 401) {
-    // Surface expired/invalid sessions to the app so it can auto-clear and re-prompt.
-    // The login/token endpoints throw 401 for bad credentials too; the App ignores
-    // the event while it is already on the sign-in screen.
-    if (typeof window !== "undefined") {
+    // Only dispatch session-expired for auth-middleware 401s on non-credential endpoints
+    // (never for login/token-login or /me/password wrong-password responses).
+    const isCredentialPath =
+      path.startsWith("/api/v1/auth/") || path === "/api/v1/me/password";
+    const sessionHeader = res.headers.get("x-burl-session");
+    const authRequired = res.headers.get("x-burl-auth-required");
+    const isMiddlewareAuthFailure =
+      sessionHeader === "expired" || authRequired === "1";
+    if (!isCredentialPath && isMiddlewareAuthFailure && typeof window !== "undefined") {
       try {
         window.dispatchEvent(
-          new CustomEvent("burl:session-expired", { detail: { path } })
+          new CustomEvent("burl:session-expired", {
+            detail: { path, staleCookie: sessionHeader === "expired" },
+          })
         );
       } catch {
         // ignore event dispatch errors

@@ -242,14 +242,14 @@ pub fn node_allows_user(
     if assigned_users.is_empty() {
         return true;
     }
-    let uid_str = user_id.map(|u| u.to_string());
     let uname = username.map(str::trim).filter(|s| !s.is_empty());
     assigned_users.iter().any(|allowed| {
         let a = allowed.trim();
-        uid_str
-            .as_deref()
-            .is_some_and(|u| a.eq_ignore_ascii_case(u))
-            || uname.is_some_and(|n| a.eq_ignore_ascii_case(n))
+        if let Ok(allowed_uid) = Uuid::parse_str(a) {
+            user_id == Some(allowed_uid)
+        } else {
+            uname.is_some_and(|n| a.eq_ignore_ascii_case(n))
+        }
     })
 }
 
@@ -524,6 +524,9 @@ mod tests {
         assert!(node_allows_user(&users, None, Some("carol")));
         assert!(!node_allows_user(&users, Some(bob_id), Some("bob")));
         assert!(!node_allows_user(&users, None, None));
+        // A user whose username equals another user's UUID must NOT match a UUID allowlist entry
+        let spoofed_username = alice_id.to_string();
+        assert!(!node_allows_user(&users, Some(bob_id), Some(&spoofed_username)));
 
         assert!(node_matches_assignment(
             "gpu-01",

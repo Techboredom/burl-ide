@@ -198,6 +198,11 @@ pub(super) async fn update_node(
         .await?;
 
     state.node_fleet.sync_node_config(&updated).await;
+    let _ = state
+        .manager
+        .store()
+        .publish_control_command(&burl_store::ControlCommand::RunnerNodeUpdated { node_id: id })
+        .await;
 
     let ip = extract_client_ip(&state, &headers, Some(peer));
     record_control_audit(
@@ -248,6 +253,11 @@ pub(super) async fn delete_node(
         .ok_or_else(|| BurlError::NotFound(format!("compute node {id} not found")))?;
 
     state.node_fleet.disconnect_node(id).await;
+    let _ = state
+        .manager
+        .store()
+        .publish_control_command(&burl_store::ControlCommand::RunnerNodeDeleted { node_id: id })
+        .await;
     state.manager.store().delete_runner_node(id).await?;
 
     let ip = extract_client_ip(&state, &headers, Some(peer));

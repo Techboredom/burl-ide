@@ -27,6 +27,12 @@ const DEFAULT_BASE_BACKOFF_MS: u64 = 600;
 const MAX_RETRY_DELAY_SECS: u64 = 30;
 const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 8;
 const MAX_SUBAGENT_TURNS: u32 = 12;
+const MAX_SUBAGENT_CALLS_PER_TURN: usize = 16;
+const MAX_CONCURRENT_SUBAGENTS_PER_BATCH: usize = 8;
+const MAX_SUBAGENT_TASK_LABEL_BYTES: usize = 120;
+const DEFAULT_NATIVE_SAFETY_MAX_TURNS: u32 = 500;
+const REPEATED_ERROR_LOOP_THRESHOLD: u32 = 10;
+const REPEATED_IDENTICAL_LOOP_THRESHOLD: u32 = 40;
 
 fn default_max_retries() -> u32 {
     DEFAULT_MAX_RETRIES
@@ -197,45 +203,54 @@ pub struct NativeCheckpoint {
 pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativeProviderConfig> {
     let req = requested_model.map(str::trim).filter(|s| !s.is_empty());
 
+    // `env/<exact-model>` binds directly to the environment-configured provider without stripping
+    // vendor slashes such as `openai/gpt-4o` (OpenRouter / LiteLLM style model IDs).
+    let (req, skip_prefix_strip) = match req.and_then(|m| m.strip_prefix("env/")) {
+        Some(rest) if !rest.trim().is_empty() => (Some(rest.trim()), true),
+        _ => (req, false),
+    };
+
     // Explicit provider prefixes: `anthropic/<model>`, `openai/<model>`, `ollama/<model>`
-    if let Some(m) = req {
-        if let Some(model) = m.strip_prefix("anthropic/") {
-            let api_key = std::env::var("ANTHROPIC_API_KEY").ok()?;
-            let base_url = std::env::var("ANTHROPIC_BASE_URL")
-                .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
-            return Some(NativeProviderConfig {
-                provider: LlmProvider::Anthropic,
-                base_url,
-                api_key,
-                model: model.to_string(),
-            });
-        }
-        if let Some(model) = m.strip_prefix("openai/") {
-            let api_key = std::env::var("OPENAI_API_KEY")
-                .or_else(|_| std::env::var("BURL_LLM_API_KEY"))
-                .ok()?;
-            let base_url = std::env::var("OPENAI_BASE_URL")
-                .or_else(|_| std::env::var("BURL_LLM_BASE_URL"))
-                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-            return Some(NativeProviderConfig {
-                provider: LlmProvider::OpenAiCompatible,
-                base_url,
-                api_key,
-                model: model.to_string(),
-            });
-        }
-        if let Some(model) = m.strip_prefix("ollama/") {
-            let base_url = std::env::var("OLLAMA_BASE_URL")
-                .or_else(|_| std::env::var("BURL_LLM_BASE_URL"))
-                .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
-            let api_key =
-                std::env::var("BURL_LLM_API_KEY").unwrap_or_else(|_| "ollama".to_string());
-            return Some(NativeProviderConfig {
-                provider: LlmProvider::OpenAiCompatible,
-                base_url,
-                api_key,
-                model: model.to_string(),
-            });
+    if !skip_prefix_strip {
+        if let Some(m) = req {
+            if let Some(model) = m.strip_prefix("anthropic/") {
+                let api_key = std::env::var("ANTHROPIC_API_KEY").ok()?;
+                let base_url = std::env::var("ANTHROPIC_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::Anthropic,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m.strip_prefix("openai/") {
+                let api_key = std::env::var("OPENAI_API_KEY")
+                    .or_else(|_| std::env::var("BURL_LLM_API_KEY"))
+                    .ok()?;
+                let base_url = std::env::var("OPENAI_BASE_URL")
+                    .or_else(|_| std::env::var("BURL_LLM_BASE_URL"))
+                    .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::OpenAiCompatible,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m.strip_prefix("ollama/") {
+                let base_url = std::env::var("OLLAMA_BASE_URL")
+                    .or_else(|_| std::env::var("BURL_LLM_BASE_URL"))
+                    .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
+                let api_key =
+                    std::env::var("BURL_LLM_API_KEY").unwrap_or_else(|_| "ollama".to_string());
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::OpenAiCompatible,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
         }
     }
 
@@ -548,7 +563,18 @@ pub async fn run_native_job_with_mcp_and_env(
         .compact_threshold_tokens
         .unwrap_or(DEFAULT_COMPACT_THRESHOLD_TOKENS);
     let max_turns_budget = job.max_turns.filter(|&t| t > 0);
+    // High safety ceiling when no explicit turn cap is configured (`BURL_NATIVE_SAFETY_MAX_TURNS=0`
+    // disables it completely). Prevents runaway infinite billing loops on unpriced models.
+    let safety_turn_ceiling = std::env::var("BURL_NATIVE_SAFETY_MAX_TURNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_NATIVE_SAFETY_MAX_TURNS);
+    let effective_turn_cap =
+        max_turns_budget.or_else(|| (safety_turn_ceiling > 0).then_some(safety_turn_ceiling));
     let max_cost_budget = job.max_cost_usd.filter(|&c| c > 0.0);
+    let mut warned_unpriced_model = false;
+    let mut last_tool_signature: Option<String> = None;
+    let mut repeated_tool_turns: u32 = 0;
 
     loop {
         control.wait_if_paused().await?;
@@ -557,12 +583,19 @@ pub async fn run_native_job_with_mcp_and_env(
             return Err(BurlError::Agent("Native agent cancelled".to_string()));
         }
 
-        if let Some(limit) = max_turns_budget {
+        if let Some(limit) = effective_turn_cap {
             if checkpoint.turn >= limit {
-                let msg = format!(
-                    "Turn budget reached ({}/{} turns). Checkpoint saved.",
-                    checkpoint.turn, limit
-                );
+                let msg = if max_turns_budget.is_some() {
+                    format!(
+                        "Turn budget reached ({}/{} turns). Checkpoint saved.",
+                        checkpoint.turn, limit
+                    )
+                } else {
+                    format!(
+                        "Safety turn ceiling reached ({}/{} turns; configure max_turns or BURL_NATIVE_SAFETY_MAX_TURNS=0 to override). Checkpoint saved.",
+                        checkpoint.turn, limit
+                    )
+                };
                 let _ = update_tx
                     .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
                         level: NoticeLevel::Warn,
@@ -634,6 +667,17 @@ pub async fn run_native_job_with_mcp_and_env(
         ) {
             checkpoint.estimated_cost_usd =
                 Some(checkpoint.estimated_cost_usd.unwrap_or(0.0) + turn_cost);
+        } else if max_cost_budget.is_some() && !warned_unpriced_model {
+            warned_unpriced_model = true;
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                    level: NoticeLevel::Warn,
+                    message: format!(
+                        "Cost pricing is unknown for model '{}' — max_cost_usd cannot be enforced accurately; relying on safety turn ceiling ({} turns) and loop guard.",
+                        active_provider.model, safety_turn_ceiling
+                    ),
+                }))
+                .await;
         }
 
         let _ = update_tx
@@ -751,6 +795,9 @@ pub async fn run_native_job_with_mcp_and_env(
 
                 let mut join_set: JoinSet<(usize, String, bool, Option<SubagentUsage>)> =
                     JoinSet::new();
+                let mut subagents_spawned = 0usize;
+                let remaining_cost_budget = max_cost_budget
+                    .map(|limit| (limit - checkpoint.estimated_cost_usd.unwrap_or(0.0)).max(0.0));
                 for (offset, call) in batch.iter().enumerate() {
                     let call_clone = call.clone();
                     let ws_clone = workspace_dir.clone();
@@ -761,20 +808,35 @@ pub async fn run_native_job_with_mcp_and_env(
                     let update_tx_clone = update_tx.clone();
                     let turn_snapshot = checkpoint.turn;
                     let parent_call_id = call.id.clone();
+                    let is_subagent = call_clone.name == "spawn_subagent";
+                    if is_subagent {
+                        subagents_spawned += 1;
+                    }
+                    let subagent_over_limit =
+                        is_subagent && subagents_spawned > MAX_CONCURRENT_SUBAGENTS_PER_BATCH;
                     join_set.spawn(async move {
-                        if call_clone.name == "spawn_subagent" {
-                            match run_read_only_subagent(
-                                &client_clone,
-                                &routing_clone,
-                                &ws_clone,
-                                &call_clone.input,
-                                &cancel_clone,
-                                &update_tx_clone,
-                                turn_snapshot,
-                                &parent_call_id,
-                            )
-                            .await
-                            {
+                        if is_subagent {
+                            if subagent_over_limit {
+                                return (
+                                    offset,
+                                    format!(
+                                        "Sub-agent error: exceeded max concurrent sub-agents per batch ({MAX_CONCURRENT_SUBAGENTS_PER_BATCH})"
+                                    ),
+                                    true,
+                                    None,
+                                );
+                            }
+                            let sub_ctx = SubagentRunContext {
+                                client: &client_clone,
+                                parent_routing: &routing_clone,
+                                workspace_dir: &ws_clone,
+                                cancel: &cancel_clone,
+                                update_tx: &update_tx_clone,
+                                turn: turn_snapshot,
+                                parent_call_id: &parent_call_id,
+                                remaining_cost_budget,
+                            };
+                            match run_read_only_subagent(&sub_ctx, &call_clone.input).await {
                                 Ok((report, usage)) => (offset, report, false, Some(usage)),
                                 Err(e) => (offset, format!("Sub-agent error: {e}"), true, None),
                             }
@@ -1153,6 +1215,44 @@ pub async fn run_native_job_with_mcp_and_env(
         }
 
         save_checkpoint(&update_tx, &checkpoint).await;
+
+        // Loop guard: stop with a saved checkpoint if the model repeats the exact same
+        // tool calls turn after turn without making progress.
+        let turn_sig = response
+            .tool_calls
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.input))
+            .collect::<Vec<_>>()
+            .join("|");
+        let turn_all_errors = checkpoint
+            .messages
+            .iter()
+            .rev()
+            .take(response.tool_calls.len())
+            .all(|m| m.is_error);
+        if last_tool_signature.as_deref() == Some(turn_sig.as_str()) {
+            repeated_tool_turns += 1;
+        } else {
+            last_tool_signature = Some(turn_sig);
+            repeated_tool_turns = 1;
+        }
+        let loop_threshold = if turn_all_errors {
+            REPEATED_ERROR_LOOP_THRESHOLD
+        } else {
+            REPEATED_IDENTICAL_LOOP_THRESHOLD
+        };
+        if repeated_tool_turns >= loop_threshold {
+            let msg = format!(
+                "Stopped after {repeated_tool_turns} consecutive identical tool-call turns without progress. Checkpoint saved."
+            );
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                    level: NoticeLevel::Warn,
+                    message: msg.clone(),
+                }))
+                .await;
+            return Err(BurlError::Agent(msg));
+        }
     }
 }
 
@@ -1485,18 +1585,31 @@ struct SubagentUsage {
     estimated_cost_usd: Option<f64>,
 }
 
+struct SubagentRunContext<'a> {
+    client: &'a reqwest::Client,
+    parent_routing: &'a NativeRoutingConfig,
+    workspace_dir: &'a Path,
+    cancel: &'a CancellationToken,
+    update_tx: &'a mpsc::Sender<NativeRuntimeUpdate>,
+    turn: u32,
+    parent_call_id: &'a str,
+    remaining_cost_budget: Option<f64>,
+}
+
 /// Executes an isolated, read-only native sub-agent loop (depth-1, no writes/shell/recursion)
 /// and returns its final report plus rolled-up token/cost telemetry.
 async fn run_read_only_subagent(
-    client: &reqwest::Client,
-    parent_routing: &NativeRoutingConfig,
-    workspace_dir: &Path,
+    ctx: &SubagentRunContext<'_>,
     input: &Value,
-    cancel: &CancellationToken,
-    update_tx: &mpsc::Sender<NativeRuntimeUpdate>,
-    turn: u32,
-    parent_call_id: &str,
 ) -> Result<(String, SubagentUsage)> {
+    let client = ctx.client;
+    let parent_routing = ctx.parent_routing;
+    let workspace_dir = ctx.workspace_dir;
+    let cancel = ctx.cancel;
+    let update_tx = ctx.update_tx;
+    let turn = ctx.turn;
+    let parent_call_id = ctx.parent_call_id;
+
     let task = input
         .get("task")
         .and_then(Value::as_str)
@@ -1514,7 +1627,7 @@ async fn run_read_only_subagent(
         .map(|n| (n as u32).clamp(1, MAX_SUBAGENT_TURNS))
         .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS);
 
-    let task_label = task.to_string();
+    let task_label = truncate_utf8(task, MAX_SUBAGENT_TASK_LABEL_BYTES, "…");
     let workspace_display = workspace_dir.display().to_string();
     let mut sub_tool_seq = 0u32;
 
@@ -1523,7 +1636,7 @@ async fn run_read_only_subagent(
     let sub_system = format!(
         "You are a focused read-only research sub-agent operating inside '{}'. \
          You only have read-only inspection tools (list_dir, find_files, read_file, grep_search, \
-         git_status, git_diff, web_fetch). Gather exact facts, file paths, and line numbers, \
+         git_status, git_diff). Gather exact facts, file paths, and line numbers, \
          then return a concise, structured answer for the parent coding agent.",
         workspace_dir.display()
     );
@@ -1547,6 +1660,18 @@ async fn run_read_only_subagent(
     for _ in 0..max_turns {
         if cancel.is_cancelled() {
             return Err(BurlError::Agent("Sub-agent cancelled".into()));
+        }
+        if let Some(remaining) = ctx.remaining_cost_budget {
+            if has_cost && total_cost >= remaining {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: "Sub-agent stopped early: parent job cost budget reached."
+                            .to_string(),
+                    }))
+                    .await;
+                break;
+            }
         }
         let (resp, used_cfg) = call_llm_with_routing(
             client,
@@ -1585,27 +1710,77 @@ async fn run_read_only_subagent(
         // Execute sub-agent's read-only tools (rejecting any non-read-only name defensively).
         // Each tool call is surfaced in the job timeline and audit trail so the
         // sub-agent's work is visible to the parent agent and the user.
+        struct PendingSubTool {
+            tool_call_id: String,
+            tool_name: String,
+            command_summary: String,
+            started_at: DateTime<Utc>,
+        }
+        let mut pending_meta: Vec<PendingSubTool> = Vec::with_capacity(resp.tool_calls.len());
         let mut join_set: JoinSet<(usize, String, bool)> = JoinSet::new();
         for (offset, tc) in resp.tool_calls.iter().enumerate() {
             let ws = workspace_dir.to_path_buf();
             let tc_clone = tc.clone();
-            let tool_call_id = format!("sub-{parent_call_id}-{sub_tool_seq}");
+            let tool_call_id = format!("sub-t{turn}-{parent_call_id}-{sub_tool_seq}");
             sub_tool_seq += 1;
             let task_label_owned = task_label.clone();
             let update_tx_clone = update_tx.clone();
             let ws_display = workspace_display.clone();
             let started_at = Utc::now();
+            let action_summary = summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input);
+            let over_turn_limit = offset >= MAX_SUBAGENT_CALLS_PER_TURN;
 
+            pending_meta.push(PendingSubTool {
+                tool_call_id: tool_call_id.clone(),
+                tool_name: tc_clone.name.clone(),
+                command_summary: action_summary.clone(),
+                started_at,
+            });
+
+            let truncated_input = truncate_json_for_event(&tc_clone.input, 4096);
             let _ = update_tx
                 .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
                     call_id: Some(tool_call_id.clone()),
                     tool: tc_clone.name.clone(),
-                    input: tc_clone.input.clone(),
+                    input: truncated_input,
                     subagent: Some(task_label_owned.clone()),
                 }))
                 .await;
 
             join_set.spawn(async move {
+                if over_turn_limit {
+                    let msg = format!(
+                        "Error: exceeded max tool calls per sub-agent turn ({MAX_SUBAGENT_CALLS_PER_TURN})"
+                    );
+                    let finished_at = Utc::now();
+                    let _ = update_tx_clone
+                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                            call_id: Some(tool_call_id.clone()),
+                            tool: Some(tc_clone.name.clone()),
+                            output: Some(msg.clone()),
+                            is_error: true,
+                            subagent: Some(task_label_owned.clone()),
+                        }))
+                        .await;
+                    let _ = update_tx_clone
+                        .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                            turn,
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: format!("subagent:{}", tc_clone.name),
+                            command: action_summary,
+                            working_dir: ws_display,
+                            started_at,
+                            finished_at,
+                            duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                            exit_code: Some(1),
+                            output_excerpt: Some(msg.clone()),
+                            approval_outcome: ApprovalOutcome::Auto,
+                            policy_action: None,
+                            policy_rule: None,
+                        }))
+                        .await;
+                    return (offset, msg, true);
+                }
                 if !is_read_only_tool(tc_clone.name.as_str()) {
                     let msg = format!(
                         "Error: tool '{}' is not permitted in read-only sub-agent",
@@ -1626,13 +1801,13 @@ async fn run_read_only_subagent(
                             turn,
                             tool_call_id: tool_call_id.clone(),
                             tool_name: format!("subagent:{}", tc_clone.name),
-                            command: summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input),
+                            command: action_summary,
                             working_dir: ws_display,
                             started_at,
                             finished_at,
                             duration_ms: (finished_at - started_at).num_milliseconds().max(0),
                             exit_code: Some(1),
-                            output_excerpt: Some(truncate_excerpt(&msg, 4096)),
+                            output_excerpt: Some(msg.clone()),
                             approval_outcome: ApprovalOutcome::Auto,
                             policy_action: None,
                             policy_rule: None,
@@ -1642,27 +1817,37 @@ async fn run_read_only_subagent(
                 }
                 let (out, err) = execute_tool(&ws, &tc_clone.name, &tc_clone.input).await;
                 let finished_at = Utc::now();
+                // Send full output (already bounded by execute_tool's MAX_OUTPUT_BYTES) so the
+                // server's redactor sees complete secrets/PEM blocks before any truncation.
                 let _ = update_tx_clone
                     .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
                         call_id: Some(tool_call_id.clone()),
                         tool: Some(tc_clone.name.clone()),
-                        output: Some(truncate_excerpt(&out, 4096)),
+                        output: Some(out.clone()),
                         is_error: err,
                         subagent: Some(task_label_owned.clone()),
                     }))
                     .await;
+                // Avoid dumping raw source/config file contents into the immutable audit ledger & SIEM:
+                // record a concise metadata summary for successful read-only inspections, while still
+                // capturing error messages (which the server redacts before truncating).
+                let audit_excerpt = if err {
+                    Some(out.clone())
+                } else {
+                    Some(format!("[{}: {} bytes]", tc_clone.name, out.len()))
+                };
                 let _ = update_tx_clone
                     .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
                         turn,
                         tool_call_id: tool_call_id.clone(),
                         tool_name: format!("subagent:{}", tc_clone.name),
-                        command: summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input),
+                        command: action_summary,
                         working_dir: ws_display,
                         started_at,
                         finished_at,
                         duration_ms: (finished_at - started_at).num_milliseconds().max(0),
                         exit_code: Some(if err { 1 } else { 0 }),
-                        output_excerpt: Some(truncate_excerpt(&out, 4096)),
+                        output_excerpt: audit_excerpt,
                         approval_outcome: ApprovalOutcome::Auto,
                         policy_action: None,
                         policy_rule: None,
@@ -1677,6 +1862,38 @@ async fn run_read_only_subagent(
             tokio::select! {
                 _ = cancel.cancelled() => {
                     join_set.abort_all();
+                    let finished_at = Utc::now();
+                    for (idx, meta) in pending_meta.iter().enumerate() {
+                        if results[idx].is_none() {
+                            let msg = "Sub-agent tool cancelled".to_string();
+                            let _ = update_tx
+                                .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                    call_id: Some(meta.tool_call_id.clone()),
+                                    tool: Some(meta.tool_name.clone()),
+                                    output: Some(msg.clone()),
+                                    is_error: true,
+                                    subagent: Some(task_label.clone()),
+                                }))
+                                .await;
+                            let _ = update_tx
+                                .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                    turn,
+                                    tool_call_id: meta.tool_call_id.clone(),
+                                    tool_name: format!("subagent:{}", meta.tool_name),
+                                    command: meta.command_summary.clone(),
+                                    working_dir: workspace_display.clone(),
+                                    started_at: meta.started_at,
+                                    finished_at,
+                                    duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                                    exit_code: Some(130),
+                                    output_excerpt: Some(msg),
+                                    approval_outcome: ApprovalOutcome::Auto,
+                                    policy_action: None,
+                                    policy_rule: None,
+                                }))
+                                .await;
+                        }
+                    }
                     return Err(BurlError::Agent("Sub-agent cancelled".into()));
                 }
                 joined = join_set.join_next() => {
@@ -1686,6 +1903,40 @@ async fn run_read_only_subagent(
                         None => break,
                     }
                 }
+            }
+        }
+
+        // Emit synthetic finish/audit records for any sub-agent tool task that panicked.
+        let finished_at = Utc::now();
+        for (idx, meta) in pending_meta.iter().enumerate() {
+            if results[idx].is_none() {
+                let msg = "Sub-agent tool failed unexpectedly".to_string();
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                        call_id: Some(meta.tool_call_id.clone()),
+                        tool: Some(meta.tool_name.clone()),
+                        output: Some(msg.clone()),
+                        is_error: true,
+                        subagent: Some(task_label.clone()),
+                    }))
+                    .await;
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                        turn,
+                        tool_call_id: meta.tool_call_id.clone(),
+                        tool_name: format!("subagent:{}", meta.tool_name),
+                        command: meta.command_summary.clone(),
+                        working_dir: workspace_display.clone(),
+                        started_at: meta.started_at,
+                        finished_at,
+                        duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                        exit_code: Some(1),
+                        output_excerpt: Some(msg),
+                        approval_outcome: ApprovalOutcome::Auto,
+                        policy_action: None,
+                        policy_rule: None,
+                    }))
+                    .await;
             }
         }
 
@@ -2560,18 +2811,43 @@ fn parse_openai_json_response(
     })
 }
 
+fn truncate_json_for_event(val: &Value, max_bytes: usize) -> Value {
+    let encoded = val.to_string();
+    if encoded.len() <= max_bytes {
+        return val.clone();
+    }
+    json!({ "_truncated": truncate_utf8(&encoded, max_bytes, "…") })
+}
+
 fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> Option<f64> {
     let m = model.to_lowercase();
-    let (in_per_m, out_per_m) = if m.contains("claude-sonnet") || m.contains("claude-3-5-sonnet") {
-        (3.0, 15.0)
-    } else if m.contains("claude-opus") {
+    let (in_per_m, out_per_m) = if m.contains("claude") && m.contains("opus") {
         (15.0, 75.0)
-    } else if m.contains("claude-haiku") {
+    } else if m.contains("claude") && m.contains("sonnet") {
+        (3.0, 15.0)
+    } else if m.contains("claude") && m.contains("haiku") {
         (0.8, 4.0)
-    } else if m.contains("gpt-4o-mini") || m.contains("gpt-4.1-mini") {
+    } else if m.contains("gpt-5-mini") || m.contains("gpt-5-nano") {
+        (0.25, 2.0)
+    } else if m.contains("gpt-5") {
+        (1.25, 10.0)
+    } else if m.contains("o3-mini") || m.contains("o4-mini") || m.contains("o1-mini") {
+        (1.10, 4.40)
+    } else if m.contains("o3") || m.contains("o1") {
+        (10.0, 40.0)
+    } else if m.contains("gpt-4o-mini") || m.contains("gpt-4.1-mini") || m.contains("gpt-4.1-nano")
+    {
         (0.15, 0.60)
     } else if m.contains("gpt-4o") || m.contains("gpt-4.1") {
         (2.50, 10.0)
+    } else if m.contains("gemini-2.5-pro") || m.contains("gemini-1.5-pro") {
+        (1.25, 10.0)
+    } else if m.contains("gemini") && m.contains("flash") {
+        (0.15, 0.60)
+    } else if m.contains("deepseek-r1") || m.contains("deepseek-reasoner") {
+        (0.55, 2.19)
+    } else if m.contains("deepseek") {
+        (0.27, 1.10)
     } else {
         return None;
     };
@@ -2988,13 +3264,12 @@ mod tests {
                 }) if task == "summarize alpha" => {
                     saw_subagent_finished = true;
                 }
-                NativeRuntimeUpdate::AuditCommand(cap) => {
+                NativeRuntimeUpdate::AuditCommand(cap)
                     if cap.tool_name == "subagent:read_file"
                         && cap.command.contains("alpha.txt")
-                        && cap.approval_outcome == ApprovalOutcome::Auto
-                    {
-                        saw_audit_cmd = true;
-                    }
+                        && cap.approval_outcome == ApprovalOutcome::Auto =>
+                {
+                    saw_audit_cmd = true;
                 }
                 _ => {}
             }
@@ -3285,5 +3560,41 @@ mod tests {
         assert_eq!(lim_calls.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn event_payload_back_compat_and_expanded_model_pricing() {
+        // Legacy ToolCallStarted/ToolCallFinished JSON without `subagent` deserializes cleanly
+        let legacy_start = r#"{"kind":"tool_call_started","call_id":"c1","tool":"read_file","input":{"path":"a.rs"}}"#;
+        let parsed_start: EventPayload = serde_json::from_str(legacy_start).unwrap();
+        assert!(matches!(
+            parsed_start,
+            EventPayload::ToolCallStarted { subagent: None, .. }
+        ));
+
+        let legacy_finish = r#"{"kind":"tool_call_finished","call_id":"c1","tool":"read_file","output":"ok","is_error":false}"#;
+        let parsed_finish: EventPayload = serde_json::from_str(legacy_finish).unwrap();
+        assert!(matches!(
+            parsed_finish,
+            EventPayload::ToolCallFinished { subagent: None, .. }
+        ));
+
+        // Expanded pricing covers Claude 3.7/3.5/4, GPT-5, o3/o4, Gemini, DeepSeek, and OpenRouter prefixes
+        for model in [
+            "claude-3-7-sonnet-20250219",
+            "claude-3-5-haiku-20241022",
+            "anthropic/claude-opus-4",
+            "gpt-5",
+            "openai/gpt-5-mini",
+            "o3-mini",
+            "gemini-2.5-pro",
+            "google/gemini-2.5-flash",
+            "deepseek/deepseek-r1",
+        ] {
+            assert!(
+                estimate_cost_usd(model, 1000, 500).is_some(),
+                "expected pricing estimate for {model}"
+            );
+        }
     }
 }

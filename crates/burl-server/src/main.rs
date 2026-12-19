@@ -1209,12 +1209,53 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
 
+    let repos_dir = if let Some(explicit) = args
+        .repos_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        explicit
+    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
+        pvc_mount.join("repos")
+    } else {
+        args.data_dir.join("repos")
+    };
+    if let Err(e) = std::fs::create_dir_all(&repos_dir) {
+        warn!(path = %repos_dir.display(), error = %e, "could not pre-create shared repos directory");
+    }
+
+    let projects_dir = if let Some(explicit) = args
+        .projects_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        explicit
+    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
+        pvc_mount.join("projects")
+    } else {
+        args.data_dir.join("projects")
+    };
+    if let Err(e) = std::fs::create_dir_all(&projects_dir) {
+        warn!(path = %projects_dir.display(), error = %e, "could not pre-create projects directory");
+    }
+
+    // Match JobManager/Project allowed roots: when `--allowed-repo-roots` is set, also permit
+    // Burl's managed `repos_dir` and `projects_dir`.
+    let settings_allowed_roots = if allowed_repo_roots.is_empty() {
+        Vec::new()
+    } else {
+        let mut combined = allowed_repo_roots.clone();
+        combined.push(repos_dir.clone());
+        combined.push(projects_dir.clone());
+        combined
+    };
+
     let secret_box = SecretBox::from_env_or_data_dir(encryption_key.as_deref(), &args.data_dir)?;
     let settings = Arc::new(
         SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor))
             .await?
             .with_plugins_dir(args.data_dir.join("plugins").join("runtimes"))
-            .with_allowed_roots(allowed_repo_roots.clone())
+            .with_allowed_roots(settings_allowed_roots)
             .with_env_ldap(env_ldap_config),
     );
 
@@ -1298,35 +1339,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         k8s_auth_pvc_configured,
     )
     .await?;
-    let repos_dir = if let Some(explicit) = args
-        .repos_dir
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        explicit
-    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
-        pvc_mount.join("repos")
-    } else {
-        args.data_dir.join("repos")
-    };
-    if let Err(e) = std::fs::create_dir_all(&repos_dir) {
-        warn!(path = %repos_dir.display(), error = %e, "could not pre-create shared repos directory");
-    }
-
-    let projects_dir = if let Some(explicit) = args
-        .projects_dir
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        explicit
-    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
-        pvc_mount.join("projects")
-    } else {
-        args.data_dir.join("projects")
-    };
-    if let Err(e) = std::fs::create_dir_all(&projects_dir) {
-        warn!(path = %projects_dir.display(), error = %e, "could not pre-create projects directory");
-    }
 
     let webpush = WebPushService::new(store.clone(), Arc::clone(&settings), public_url.clone());
 
@@ -1493,6 +1505,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         Ok(job_limits) => manager.apply_job_limits(job_limits),
         Err(e) => warn!(error = %e, "failed loading persisted job_limits setting; using CLI defaults"),
     }
+    // Eagerly validate any persisted workspace_location at startup so broken paths log immediately.
+    let _ = manager.effective_default_repo_path().await;
 
     manager.reconcile_on_startup().await?;
     manager.start_cluster_sync();

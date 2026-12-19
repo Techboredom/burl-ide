@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Bookmark,
   CheckCircle2,
@@ -108,12 +108,20 @@ export function NewJobModal({
   const [cloning, setCloning] = useState(false);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const wasOpenRef = useRef(false);
+  const modelTouchedRef = useRef(false);
+  const repoPathTouchedRef = useRef(false);
+
   const applyTemplate = (tpl: JobTemplate) => {
+    modelTouchedRef.current = true;
     setAgent(tpl.agent);
     setRuntimePluginId(null);
     setTitle(tpl.name);
     setPrompt(tpl.prompt);
     setModel(tpl.model ?? "");
+    setCustomModelOpen(false);
     setMaxTurns(tpl.max_turns ? String(tpl.max_turns) : "");
     setMaxCostUsd(tpl.max_cost_usd ? String(tpl.max_cost_usd) : "");
     setRequireApproval(Boolean(tpl.require_approval));
@@ -126,12 +134,54 @@ export function NewJobModal({
     }
   }, [open, initialTemplate]);
 
+  // Keep repoPath synced to the latest server default when untouched on a fresh form.
   useEffect(() => {
-    if (!open) return;
+    if (!repoPathTouchedRef.current && !initialRepoPath && !initialDraft && !initialProjectId) {
+      setRepoPath(defaultRepoPath);
+    }
+  }, [defaultRepoPath, initialRepoPath, initialDraft, initialProjectId]);
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    const hasSeed = Boolean(
+      initialTemplate || initialDraft || initialTask || initialProjectId || initialRepoPath
+    );
+    if (justOpened && !hasSeed) {
+      // Fresh plain open: reset any stale fields left over from a cancelled draft/Edit & Retry.
+      modelTouchedRef.current = false;
+      repoPathTouchedRef.current = false;
+      setAgent(defaultAgent);
+      setRuntimePluginId(null);
+      setTitle("");
+      setPrompt("");
+      setRepoPath(defaultRepoPath);
+      setBaseBranch("");
+      setProjectId("");
+      setTaskId("");
+      setModel("");
+      setCustomModelOpen(false);
+      setCommandOverride("");
+      setMaxTurns("");
+      setMaxCostUsd("");
+      setRequireApproval(false);
+      setVisibility("shared");
+      setRunnerTagsRaw("");
+      setQueueName("");
+      setError(null);
+      return;
+    }
+
     if (initialProjectId) {
       setProjectId(initialProjectId);
-      const proj = projects.find((p) => p.id === initialProjectId);
+      const proj = projectsRef.current.find((p) => p.id === initialProjectId);
       if (proj) {
+        repoPathTouchedRef.current = true;
         setRepoPath(proj.workspace_path);
         if (proj.default_branch) setBaseBranch(proj.default_branch);
       }
@@ -147,27 +197,35 @@ export function NewJobModal({
           : initialTask.title
       );
       if (initialTask.default_agent) setAgent(initialTask.default_agent);
-      if (initialTask.default_model) setModel(initialTask.default_model);
+      if (initialTask.default_model) {
+        modelTouchedRef.current = true;
+        setModel(initialTask.default_model);
+      }
       if (initialTask.base_branch) setBaseBranch(initialTask.base_branch);
-    } else if (initialTask === null) {
+    } else if (initialTask === null && !initialDraft) {
       setTaskId("");
     }
     if (initialRepoPath) {
+      repoPathTouchedRef.current = true;
       setRepoPath(initialRepoPath);
     }
     if (initialBaseBranch !== undefined) {
       setBaseBranch(initialBaseBranch ?? "");
     }
     if (initialDraft) {
+      modelTouchedRef.current = true;
+      repoPathTouchedRef.current = true;
       setTitle(initialDraft.title);
       setPrompt(initialDraft.prompt);
       setAgent(initialDraft.agent);
       setRuntimePluginId(initialDraft.runtimePluginId ?? null);
       setModel(initialDraft.model ?? "");
+      setCustomModelOpen(false);
       setRepoPath(initialDraft.repoPath);
       setBaseBranch(initialDraft.baseBranch ?? "");
       setProjectId(initialDraft.projectId ?? "");
-      setTaskId("");
+      setTaskId(initialDraft.taskId ?? "");
+      setCommandOverride(initialDraft.commandOverride ?? "");
       setRequireApproval(initialDraft.requireApproval);
       setVisibility(initialDraft.visibility);
       setMaxTurns(
@@ -182,8 +240,19 @@ export function NewJobModal({
       );
       setRunnerTagsRaw((initialDraft.runnerTags ?? []).join(", "));
       setQueueName(initialDraft.queueName ?? "");
+      setError(null);
     }
-  }, [open, initialRepoPath, initialBaseBranch, initialProjectId, initialTask, initialDraft, projects]);
+  }, [
+    open,
+    defaultAgent,
+    defaultRepoPath,
+    initialTemplate,
+    initialRepoPath,
+    initialBaseBranch,
+    initialProjectId,
+    initialTask,
+    initialDraft,
+  ]);
 
   useEffect(() => {
     if (!open || !projectId) {
@@ -227,6 +296,25 @@ export function NewJobModal({
     };
   }, [open]);
 
+  // Reliably preselect the configured native default model ONLY on a truly fresh open
+  // (no draft, template, task, or explicit user choice including "Server default (auto)").
+  // Kept above the early `if (!open) return null` to satisfy React's Rules of Hooks.
+  useEffect(() => {
+    if (
+      !open ||
+      agent !== "native" ||
+      !nativeDefaultModel ||
+      modelTouchedRef.current ||
+      initialDraft ||
+      initialTemplate ||
+      initialTask
+    ) {
+      return;
+    }
+    setModel((cur) => (cur.trim() === "" ? nativeDefaultModel : cur));
+    setCustomModelOpen(false);
+  }, [open, agent, nativeDefaultModel, initialDraft, initialTemplate, initialTask]);
+
   if (!open) return null;
 
   const selectedPreset = agents.find((a) =>
@@ -251,6 +339,7 @@ export function NewJobModal({
         credential_id: cloneCredId || undefined,
       });
       setRepoPath(cloned.path);
+      repoPathTouchedRef.current = true;
       setCloneUrl("");
       setCloneName("");
       setCloneOpen(false);
@@ -313,6 +402,13 @@ export function NewJobModal({
       .map((t) => t.trim().toLowerCase())
       .filter((t, idx, arr) => t.length > 0 && arr.indexOf(t) === idx);
 
+    const omitDefaultRepoPath =
+      !projectId &&
+      !repoPathTouchedRef.current &&
+      !initialRepoPath &&
+      !initialDraft &&
+      repoPath.trim() === defaultRepoPath.trim();
+
     setSubmitting(true);
     try {
       await onSubmit({
@@ -320,7 +416,7 @@ export function NewJobModal({
         prompt: prompt.trim(),
         agent,
         runtime_plugin_id: agent === "plugin" ? runtimePluginId ?? undefined : undefined,
-        repo_path: projectId ? undefined : repoPath.trim() || undefined,
+        repo_path: projectId || omitDefaultRepoPath ? undefined : repoPath.trim() || undefined,
         base_branch: baseBranch.trim() || undefined,
         model: model.trim() || undefined,
         command_override: commandOverride.trim() || undefined,
@@ -388,18 +484,8 @@ export function NewJobModal({
       ? "__auto__"
       : model;
 
-  // Reliably preselect the configured native default model when the form is
-  // opened fresh (no explicit model from a template, task, draft, or the user).
-  useEffect(() => {
-    if (!open || agent !== "native" || !nativeDefaultModel) return;
-    setModel((cur) => {
-      if (cur.trim() === "") return nativeDefaultModel;
-      return cur;
-    });
-    setCustomModelOpen(false);
-  }, [open, agent, nativeDefaultModel]);
-
   const handleModelSelect = (value: string) => {
+    modelTouchedRef.current = true;
     if (value === "__auto__") {
       setModel("");
       setCustomModelOpen(false);
@@ -635,7 +721,10 @@ export function NewJobModal({
                 type="text"
                 list="burl-discovered-repos"
                 value={repoPath}
-                onChange={(e) => setRepoPath(e.target.value)}
+                onChange={(e) => {
+                  repoPathTouchedRef.current = true;
+                  setRepoPath(e.target.value);
+                }}
                 placeholder={defaultRepoPath}
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
@@ -653,7 +742,10 @@ export function NewJobModal({
                     <button
                       key={r.path}
                       type="button"
-                      onClick={() => setRepoPath(r.path)}
+                      onClick={() => {
+                        repoPathTouchedRef.current = true;
+                        setRepoPath(r.path);
+                      }}
                       className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
                         repoPath === r.path
                           ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
@@ -746,48 +838,72 @@ export function NewJobModal({
             </div>
             {selectedPreset?.supports_model && (
               <div>
-                <label className="mb-1 block text-xs font-medium text-zinc-400">
-                  Model{" "}
-                  <span className="text-zinc-600">
-                    ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"}
-                    {nativeDefaultModel ? " · default configured" : ""})
-                  </span>
-                </label>
-                <select
-                  value={selectValue}
-                  onChange={(e) => handleModelSelect(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                <label
+                  htmlFor="new-job-model"
+                  className="mb-1 block text-xs font-medium text-zinc-400"
                 >
-                  <option value="__auto__">
-                    Server default (auto)
-                  </option>
-                  {nativeDefaultModel && (
-                    <option value={nativeDefaultModel}>
-                      {"● "}Configured default · {nativeDefaultModel}
-                    </option>
+                  Model{" "}
+                  {agent === "native" ? (
+                    <span className="text-zinc-600">
+                      ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"}
+                      {nativeDefaultModel ? " · default configured" : ""})
+                    </span>
+                  ) : (
+                    <span className="text-zinc-600">(optional)</span>
                   )}
-                  {discoveredModels.map((m) => (
-                    <option key={`${m.provider_id}-${m.id}`} value={m.qualified_id}>
-                      {m.provider_name} · {m.id}
-                    </option>
-                  ))}
-                  <option value="__custom__">Custom model…</option>
-                </select>
-                {customModelActive ? (
-                  <input
-                    type="text"
-                    autoFocus
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    placeholder={modelPlaceholder}
-                    className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
-                  />
+                </label>
+                {agent === "native" ? (
+                  <>
+                    <select
+                      id="new-job-model"
+                      value={selectValue}
+                      onChange={(e) => handleModelSelect(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                    >
+                      <option value="__auto__">Server default (auto)</option>
+                      {nativeDefaultModel && (
+                        <option value={nativeDefaultModel}>
+                          {"● "}Configured default · {nativeDefaultModel}
+                        </option>
+                      )}
+                      {discoveredModels.map((m) => (
+                        <option key={`${m.provider_id}-${m.id}`} value={m.qualified_id}>
+                          {m.provider_name} · {m.id}
+                        </option>
+                      ))}
+                      <option value="__custom__">Custom model…</option>
+                    </select>
+                    {customModelActive ? (
+                      <input
+                        type="text"
+                        value={model}
+                        onChange={(e) => {
+                          modelTouchedRef.current = true;
+                          setModel(e.target.value);
+                        }}
+                        placeholder={modelPlaceholder}
+                        className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                      />
+                    ) : (
+                      <p className="mt-1 text-[11px] text-zinc-500">
+                        {model
+                          ? "Model is sent with the job. Changes in Settings apply to future jobs."
+                          : "Uses whatever the server resolves for this agent (Settings → Models)."}
+                      </p>
+                    )}
+                  </>
                 ) : (
-                  <p className="mt-1 text-[11px] text-zinc-500">
-                    {model
-                      ? "Model is sent with the job. Changes in Settings apply to future jobs."
-                      : "Uses whatever the server resolves for this agent (Settings → Models)."}
-                  </p>
+                  <input
+                    id="new-job-model"
+                    type="text"
+                    value={model}
+                    onChange={(e) => {
+                      modelTouchedRef.current = true;
+                      setModel(e.target.value);
+                    }}
+                    placeholder={modelPlaceholder}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                  />
                 )}
               </div>
             )}

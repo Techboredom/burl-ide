@@ -63,7 +63,7 @@ spec:
             - name: BURL_K8S_MEMORY_LIMIT
               value: {{ .Values.config.k8s.memoryLimit | quote }}
             - name: BURL_MAX_CONCURRENT_JOBS
-              value: {{ default 4 .Values.config.maxConcurrentJobs | quote }}
+              value: {{ if and (hasKey .Values.config "maxConcurrentJobs") (not (kindIs "invalid" .Values.config.maxConcurrentJobs)) }}{{ .Values.config.maxConcurrentJobs | quote }}{{ else }}"4"{{ end }}
             - name: BURL_GC_INTERVAL_SECS
               value: {{ default 300 .Values.config.gcIntervalSecs | quote }}
             - name: BURL_RATE_LIMIT_RPS

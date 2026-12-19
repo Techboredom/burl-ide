@@ -22,7 +22,7 @@
   - "Running" badge in the editor toolbar while the job is active.
 - [x] **Define workspace location** — allow configuring custom workspace directory locations for jobs/projects. *(Done — ready for v1.6.4)*
   - New `Workspace Location` section in Settings → General (admin-only): configure a runtime-overridable default workspace directory for new jobs.
-  - Backed by a persisted `workspace_location` setting via `GET/PUT /api/v1/settings/workspace` (admin-only, audited). Validation: path must exist and be a directory, must be within the configured allowed roots when those are set; persisted in canonical form.
+  - Backed by a persisted `workspace_location` setting via `GET/PUT /api/v1/settings/workspace` (readable by authenticated users; admin-only & audited on write). Validation: path must exist and be a directory, must be within the configured allowed roots when those are set; persisted in canonical form.
   - Job creation (single jobs and Arena comparisons) and workspace/repo/pipeline resolution now honor the configured workspace location; falling back to the startup-time CLI default otherwise.
   - The `default_repo_path` field reported in Server Info reflects the configured location.
 

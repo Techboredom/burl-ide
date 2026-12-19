@@ -231,6 +231,10 @@ impl JobManager {
             }
         };
 
+        if let Some(ref fleet) = self.node_fleet {
+            fleet.attach_scheduler(Arc::clone(&self.scheduler)).await;
+        }
+
         let mut keep_active_ids = Vec::new();
         for rec in recovered {
             let Ok(Some(job)) = self.store.get_job(rec.job_id).await else {
@@ -245,9 +249,14 @@ impl JobManager {
                     keep_active_ids.push(rec.job_id);
                     match self.runner.attach_running(rec.job_id).await {
                         Ok(Some(running)) => {
+                            let owner = self.resolve_job_owner(&job, None).await;
+                            let permit = self
+                                .scheduler
+                                .acquire_reattached_permit(job.queue.as_deref(), owner);
                             let mgr = Arc::clone(self);
                             let job_clone = job.clone();
                             tokio::spawn(async move {
+                                let _reattached_permit = permit;
                                 let allow_repo_local = mgr
                                     .allow_repo_local_for_user(job_clone.created_by)
                                     .await;
@@ -310,6 +319,58 @@ impl JobManager {
                 count = keep_active_ids.len(),
                 "reconciled cluster jobs on startup"
             );
+        }
+
+        // On single-node deployments, recover Queued jobs from the previous run into the
+        // fair-use scheduler in FIFO `created_at` order instead of discarding the backlog.
+        if !self.store.is_cluster_backed() {
+            if let Ok(all_jobs) = self.store.list_jobs().await {
+                let mut queued_jobs: Vec<Job> = all_jobs
+                    .into_iter()
+                    .filter(|j| j.status == JobStatus::Queued && !keep_active_ids.contains(&j.id))
+                    .collect();
+                queued_jobs.sort_by_key(|j| j.created_at);
+                if !queued_jobs.is_empty() {
+                    info!(
+                        count = queued_jobs.len(),
+                        "re-queuing persisted queued jobs from previous server run"
+                    );
+                    for job in queued_jobs {
+                        keep_active_ids.push(job.id);
+                        let owner = self.resolve_job_owner(&job, None).await;
+                        if let (Some(ref fleet), Some(ref uname)) =
+                            (&self.node_fleet, &owner.username)
+                        {
+                            fleet
+                                .register_job_owner_username(job.id, uname.clone())
+                                .await;
+                        }
+                        self.queued_cancels
+                            .write()
+                            .await
+                            .insert(job.id, CancellationToken::new());
+                        let outcome = self.scheduler.enqueue(
+                            job.id,
+                            job.queue.as_deref(),
+                            owner.clone(),
+                        );
+                        let allow_repo_local =
+                            self.allow_repo_local_for_user(job.created_by).await;
+                        let mgr = Arc::clone(self);
+                        tokio::spawn(async move {
+                            mgr.execute_job(
+                                job,
+                                outcome,
+                                None,
+                                None,
+                                HashMap::new(),
+                                allow_repo_local,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
         }
 
         let min_age_secs = if self.store.is_cluster_backed() || self.is_containerized_runner() {
@@ -455,6 +516,31 @@ impl JobManager {
                 if let Some(sender) = sender {
                     debug!(job_id = %job_id, approved, "applying cross-replica ResolveApproval command");
                     let _ = sender.send(ApprovalDecision { approved, note });
+                }
+            }
+            ControlCommand::JobLimitsUpdated => {
+                match self.settings.get_job_limits().await {
+                    Ok(limits) => {
+                        debug!("applying cross-replica JobLimitsUpdated command");
+                        self.apply_job_limits(limits);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed reloading job_limits on cross-replica update");
+                    }
+                }
+            }
+            ControlCommand::RunnerNodeUpdated { node_id } => {
+                if let Some(ref fleet) = self.node_fleet {
+                    if let Ok(Some(node)) = self.store.get_runner_node(node_id).await {
+                        debug!(node_id = %node_id, "applying cross-replica RunnerNodeUpdated command");
+                        fleet.sync_node_config(&node).await;
+                    }
+                }
+            }
+            ControlCommand::RunnerNodeDeleted { node_id } => {
+                if let Some(ref fleet) = self.node_fleet {
+                    debug!(node_id = %node_id, "applying cross-replica RunnerNodeDeleted command");
+                    fleet.disconnect_node(node_id).await;
                 }
             }
         }
@@ -708,18 +794,46 @@ impl JobManager {
         &self.notifier
     }
 
+    /// Startup-time CLI default repository/workspace path (before any runtime override).
+    pub fn startup_default_repo_path(&self) -> &Path {
+        &self.default_repo_path
+    }
+
     /// Effective default repository/workspace path for new jobs: the runtime-configured
-    /// workspace location takes precedence over the startup-time CLI default.
+    /// workspace location takes precedence over the startup-time CLI default, falling back
+    /// safely if the configured path no longer exists or violates allowed roots.
     pub async fn effective_default_repo_path(&self) -> PathBuf {
-        let configured = self
-            .settings
-            .get_workspace_location()
-            .await
-            .ok()
-            .and_then(|c| c.default_workspace)
-            .map(|p| PathBuf::from(p))
-            .filter(|p| !p.as_os_str().is_empty());
-        configured.unwrap_or_else(|| self.default_repo_path.clone())
+        let configured = match self.settings.get_workspace_location().await {
+            Ok(c) => c
+                .default_workspace
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty()),
+            Err(e) => {
+                warn!(error = %e, "failed reading workspace_location setting; falling back to startup default");
+                None
+            }
+        };
+        if let Some(path) = configured {
+            if !path.is_dir() {
+                warn!(
+                    path = %path.display(),
+                    fallback = %self.default_repo_path.display(),
+                    "configured workspace location does not exist or is not a directory; falling back to startup default"
+                );
+                return self.default_repo_path.clone();
+            }
+            if let Err(e) = self.verify_allowed_repo_path(&path) {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    fallback = %self.default_repo_path.display(),
+                    "configured workspace location is no longer within allowed roots; falling back to startup default"
+                );
+                return self.default_repo_path.clone();
+            }
+            return path;
+        }
+        self.default_repo_path.clone()
     }
 
     pub fn repos_dir(&self) -> &PathBuf {
@@ -1394,6 +1508,9 @@ impl JobManager {
         self.worker_sessions.write().await.remove(&job_id);
         self.cancelled_jobs.write().await.remove(&job_id);
         self.workspaces.write().await.remove(&job_id);
+        if let Some(ref fleet) = self.node_fleet {
+            fleet.clear_job_owner_username(job_id).await;
+        }
         let mut ch = self.job_channels.write().await;
         if let Some(tx) = ch.get(&job_id) {
             if tx.receiver_count() == 0 {
@@ -1408,18 +1525,44 @@ impl JobManager {
             .await
     }
 
-    /// Fails fast with `Forbidden` when a job explicitly targets a node (`node:<name>`) or
-    /// dedicated queue whose enrolled compute nodes are exclusively assigned to other users.
+    async fn resolve_job_owner(&self, job: &Job, fallback_actor: Option<&ActorContext>) -> JobOwner {
+        if let Some(uid) = job.created_by {
+            if let Ok(Some(user)) = self.store.get_user(uid).await {
+                return JobOwner::from_actor(Some(uid), &user.username, &user.display_name);
+            }
+            return JobOwner::from_actor(
+                Some(uid),
+                "",
+                job.created_by_name.as_deref().unwrap_or(""),
+            );
+        }
+        if let Some(actor) = fallback_actor {
+            return JobOwner::from_actor(actor.user_id, &actor.username, &actor.display_name);
+        }
+        let name = job.created_by_name.as_deref().unwrap_or("");
+        JobOwner::from_actor(None, name, name)
+    }
+
+    /// Fails fast when a job targets an unsupported/unknown named queue or explicitly targets a
+    /// node (`node:<name>`) or dedicated queue whose enrolled compute nodes are exclusively
+    /// assigned to other users.
     async fn validate_node_assignment_access(
         &self,
         required_tags: &[String],
         job_queue: Option<&str>,
         actor: &ActorContext,
     ) -> Result<()> {
-        let has_dedicated_queue = job_queue
+        let dedicated_queue = job_queue
             .and_then(burl_core::normalize_queue_name)
-            .is_some_and(|q| q != burl_core::DEFAULT_QUEUE_NAME);
-        if required_tags.is_empty() && !has_dedicated_queue {
+            .filter(|q| q != burl_core::DEFAULT_QUEUE_NAME);
+        if let Some(ref q) = dedicated_queue {
+            if self.runner_name == "k8s" {
+                return Err(BurlError::InvalidRequest(format!(
+                    "Queue '{q}' cannot be used with the Kubernetes runner; omit --queue or use 'default'."
+                )));
+            }
+        }
+        if required_tags.is_empty() && dedicated_queue.is_none() {
             return Ok(());
         }
         let nodes = self.store.list_runner_nodes().await?;
@@ -1431,6 +1574,35 @@ impl JobManager {
             })
             .collect();
         if matching_by_capability.is_empty() {
+            // Reject unknown named queues so users cannot invent arbitrary queue names to
+            // bypass per-user caps or tie up global slots waiting on non-existent nodes.
+            if let Some(ref q) = dedicated_queue {
+                let known_queue = nodes
+                    .iter()
+                    .any(|n| burl_core::node_matches_queue(&n.assigned_queues, Some(q)))
+                    || self.scheduler.has_configured_queue(q);
+                if !known_queue {
+                    if actor.role.can_manage_system() {
+                        return Err(BurlError::InvalidRequest(format!(
+                            "Unknown queue '{q}': no compute nodes or queue limits are configured for this queue."
+                        )));
+                    }
+                    return Err(BurlError::Forbidden(
+                        "No authorized compute nodes are available for the requested queue/tags."
+                            .to_string(),
+                    ));
+                }
+            }
+            // For non-admins pinning a specific node (`node:<name>`), avoid leaking whether a
+            // node name exists vs. is assigned to someone else.
+            if !actor.role.can_manage_system()
+                && required_tags.iter().any(|t| t.starts_with("node:"))
+            {
+                return Err(BurlError::Forbidden(
+                    "No authorized compute nodes are available for the requested queue/tags."
+                        .to_string(),
+                ));
+            }
             return Ok(());
         }
         let any_authorized = matching_by_capability.iter().any(|n| {
@@ -1438,7 +1610,7 @@ impl JobManager {
         });
         if !any_authorized {
             return Err(BurlError::Forbidden(
-                "You do not have access to any compute node matching the requested queue/tags (nodes are exclusively assigned to other users)."
+                "No authorized compute nodes are available for the requested queue/tags."
                     .to_string(),
             ));
         }
@@ -1472,10 +1644,17 @@ impl JobManager {
     ) -> Result<Job> {
         let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
-        let job_queue = req
-            .queue
-            .as_deref()
-            .and_then(burl_core::normalize_queue_name);
+        let job_queue = match req.queue.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => match burl_core::normalize_queue_name(raw) {
+                Some(norm) => Some(norm),
+                None => {
+                    return Err(BurlError::InvalidRequest(format!(
+                        "Invalid queue name '{raw}': use 1-64 ASCII letters, digits, '-', '_', or '.'"
+                    )));
+                }
+            },
+        };
         let normalized_tags = burl_core::normalize_runner_tags(&req.runner_tags);
         self.validate_node_assignment_access(&normalized_tags, job_queue.as_deref(), actor)
             .await?;
@@ -1734,7 +1913,24 @@ impl JobManager {
             assigned_node_name: None,
         };
 
-        self.store.create_job(&job).await?;
+        // Atomically reserve/enqueue in the scheduler while still holding `_spend_guard` so
+        // concurrent POST bursts cannot race past `max_queued_jobs_per_user`.
+        let acquire_outcome = self.scheduler.enqueue_checked(
+            job.id,
+            job.queue.as_deref(),
+            job_owner.clone(),
+        )?;
+
+        if let Err(e) = self.store.create_job(&job).await {
+            self.scheduler.cancel_queued(job.id);
+            drop(acquire_outcome);
+            return Err(e);
+        }
+        if let Some(ref fleet) = self.node_fleet {
+            fleet
+                .register_job_owner_username(job.id, actor.username.clone())
+                .await;
+        }
         if let Some(pid) = resolved_project_id {
             let _ = self.store.touch_project(pid).await;
         }
@@ -1781,7 +1977,7 @@ impl JobManager {
         tokio::spawn(async move {
             mgr.execute_job(
                 job_clone,
-                job_owner,
+                acquire_outcome,
                 None,
                 None,
                 extra_env,
@@ -2025,6 +2221,11 @@ impl JobManager {
             resolved_at: None,
             project_id: req.project_id,
         };
+
+        let comparison_owner =
+            JobOwner::from_actor(actor.user_id, &actor.username, &actor.display_name);
+        self.scheduler
+            .check_queue_capacity_n(None, &comparison_owner, normalized_variants.len())?;
 
         self.store.create_comparison(&comparison).await?;
 
@@ -2348,13 +2549,14 @@ impl JobManager {
     ) -> Result<Job> {
         let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
-        let job_owner = JobOwner::from_actor(actor.user_id, &actor.username, &actor.display_name);
 
         let existing = self
             .store
             .get_job(job_id)
             .await?
             .ok_or(BurlError::JobNotFound(job_id))?;
+
+        let job_owner = self.resolve_job_owner(&existing, Some(actor)).await;
 
         self.validate_node_assignment_access(&existing.runner_tags, existing.queue.as_deref(), actor)
             .await?;
@@ -2375,14 +2577,33 @@ impl JobManager {
             BurlError::InvalidState("no saved turn checkpoint found for this job".to_string())
         })?;
 
+        let acquire_outcome = self.scheduler.enqueue_checked(
+            job_id,
+            existing.queue.as_deref(),
+            job_owner.clone(),
+        )?;
+
         // Atomic CAS ensures concurrent resume requests cannot double-spawn the same job.
-        let updated = self
-            .store
-            .transition_terminal_job_to_queued(job_id)
-            .await?
-            .ok_or_else(|| {
-                BurlError::InvalidState("job is already active or no longer terminal".to_string())
-            })?;
+        let updated = match self.store.transition_terminal_job_to_queued(job_id).await {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                self.scheduler.cancel_queued(job_id);
+                drop(acquire_outcome);
+                return Err(BurlError::InvalidState(
+                    "job is already active or no longer terminal".to_string(),
+                ));
+            }
+            Err(e) => {
+                self.scheduler.cancel_queued(job_id);
+                drop(acquire_outcome);
+                return Err(e);
+            }
+        };
+        if let (Some(ref fleet), Some(ref uname)) = (&self.node_fleet, &job_owner.username) {
+            fleet
+                .register_job_owner_username(job_id, uname.clone())
+                .await;
+        }
 
         self.cancelled_jobs.write().await.remove(&job_id);
         self.queued_cancels
@@ -2411,7 +2632,7 @@ impl JobManager {
         tokio::spawn(async move {
             mgr.execute_job(
                 job_clone,
-                job_owner,
+                acquire_outcome,
                 Some(checkpoint),
                 req.prompt,
                 HashMap::new(),
@@ -2867,7 +3088,7 @@ impl JobManager {
     async fn execute_job(
         self: Arc<Self>,
         job: Job,
-        owner: JobOwner,
+        acquire_outcome: AcquireOutcome,
         resume_checkpoint: Option<String>,
         followup_prompt: Option<String>,
         extra_env: HashMap<String, String>,
@@ -2884,10 +3105,7 @@ impl JobManager {
         };
 
         // Enforce global + per-queue + per-user concurrency caps with fair-use queueing and cancellation-aware waiting
-        let _concurrency_permit = match self
-            .scheduler
-            .enqueue(job_id, job.queue.as_deref(), owner)
-        {
+        let _concurrency_permit = match acquire_outcome {
             AcquireOutcome::Immediate(permit) => permit,
             AcquireOutcome::Queued {
                 rx,
@@ -3821,6 +4039,8 @@ impl JobManager {
                                             error = %e,
                                             "failed to persist turn snapshot checkpoint"
                                         );
+                                    } else {
+                                        let _ = self.store.prune_turn_checkpoints(job_id, 50).await;
                                     }
                                 }
                             }

@@ -146,27 +146,37 @@ export function CodeExplorerPane({
   }, [isDirty, onDirtyChange]);
 
   const loadDir = useCallback(
-    async (dirPath: string) => {
+    async (dirPath: string, opts?: { silent?: boolean }) => {
       if (!target.id) return;
-      setLoadingTree(true);
-      setError(null);
+      const silent = Boolean(opts?.silent);
+      if (!silent) {
+        setLoadingTree(true);
+        setError(null);
+      }
       try {
         const entries = await api.listFiles(target, dirPath);
         setDirMap((prev) => ({ ...prev, [dirPath]: entries }));
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to list workspace files");
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to list workspace files");
+        }
       } finally {
-        setLoadingTree(false);
+        if (!silent) {
+          setLoadingTree(false);
+        }
       }
     },
     [target]
   );
 
-  const refreshExpandedDirs = useCallback(async () => {
-    const dirs = Array.from(expanded);
-    if (!dirs.includes(".")) dirs.unshift(".");
-    await Promise.all(dirs.map((d) => loadDir(d)));
-  }, [expanded, loadDir]);
+  const refreshExpandedDirs = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const dirs = Array.from(expanded);
+      if (!dirs.includes(".")) dirs.unshift(".");
+      await Promise.all(dirs.map((d) => loadDir(d, opts)));
+    },
+    [expanded, loadDir]
+  );
 
   useEffect(() => {
     setDirMap({});
@@ -174,6 +184,7 @@ export function CodeExplorerPane({
     setSelectedPath(null);
     setContent("");
     setSavedContent("");
+    setExternalChange(false);
     setIsBinary(false);
     setSearchMatches([]);
     setCreateKind(null);
@@ -256,6 +267,7 @@ export function CodeExplorerPane({
         return;
       }
       setSelectedPath(filePath);
+      setExternalChange(false);
       setLoadingFile(true);
       setError(null);
       setStatusMsg(null);
@@ -445,11 +457,20 @@ export function CodeExplorerPane({
 
   const handleSave = useCallback(async () => {
     if (readOnly || !selectedPath || isBinary || !isDirty) return;
+    if (
+      externalChange &&
+      !window.confirm(
+        "The running job has modified this file on disk. Save anyway and overwrite the job's changes?"
+      )
+    ) {
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
       await api.writeFile(target, selectedPath, content);
       setSavedContent(content);
+      setExternalChange(false);
       const langInfo = lspLanguageForPath(selectedPath);
       if (langInfo) {
         lspClientsRef.current.get(langInfo.language)?.didSave(selectedPath, content);
@@ -461,7 +482,7 @@ export function CodeExplorerPane({
     } finally {
       setSaving(false);
     }
-  }, [readOnly, target, selectedPath, isBinary, isDirty, content]);
+  }, [readOnly, target, selectedPath, isBinary, isDirty, externalChange, content]);
 
   const handleCreateSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -552,15 +573,22 @@ export function CodeExplorerPane({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isDirty, handleSave]);
 
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+  const prevActiveJobRef = useRef(activeJob);
+
   // Live-reload the open file while a background job is running. If the user
   // has unsaved changes, flag the external change instead of clobbering edits.
   useEffect(() => {
     if (!activeJob || readOnly || !selectedPath) return undefined;
     let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(async () => {
+      if (inFlight || savingRef.current || document.hidden) return;
+      inFlight = true;
       try {
         const res = await api.readFile(target, selectedPath);
-        if (cancelled) return;
+        if (cancelled || savingRef.current) return;
         if (res.is_binary) return;
         if (res.content === savedContent) {
           setExternalChange(false);
@@ -577,8 +605,12 @@ export function CodeExplorerPane({
         if (langInfo) {
           lspClientsRef.current.get(langInfo.language)?.didChange(selectedPath, res.content);
         }
-      } catch {
-        // ignore transient read errors while a job writes files
+      } catch (err) {
+        if (!cancelled && err instanceof Error && /not found|404/i.test(err.message)) {
+          setStatusMsg("File was removed or moved by the running job");
+        }
+      } finally {
+        inFlight = false;
       }
     }, 4000);
     return () => {
@@ -587,14 +619,27 @@ export function CodeExplorerPane({
     };
   }, [activeJob, readOnly, selectedPath, target, isDirty, savedContent]);
 
-  // Refresh the workspace tree while jobs run so files created by the job appear
+  // Refresh all expanded directories silently while jobs run so files created in
+  // root or subdirectories appear without clearing errors or spinning the toolbar icon.
   useEffect(() => {
-    if (!activeJob) return undefined;
+    const wasActive = prevActiveJobRef.current;
+    prevActiveJobRef.current = activeJob;
+    if (!activeJob) {
+      if (wasActive) {
+        void refreshExpandedDirs({ silent: true });
+      }
+      return undefined;
+    }
+    let inFlight = false;
     const timer = window.setInterval(() => {
-      void loadDir(".");
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      void refreshExpandedDirs({ silent: true }).finally(() => {
+        inFlight = false;
+      });
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [activeJob, loadDir]);
+  }, [activeJob, refreshExpandedDirs]);
 
   const triggerGotoDefinition = useCallback(
     async (view: EditorView, pos: number) => {

@@ -846,6 +846,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Result<Response, A
 struct ServerInfoResponse {
     version: &'static str,
     default_repo_path: String,
+    startup_default_repo_path: String,
     runner: &'static str,
     store: &'static str,
     notifications_enabled: bool,
@@ -904,6 +905,11 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
     Json(ServerInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
         default_repo_path: effective_default_path.display().to_string(),
+        startup_default_repo_path: state
+            .manager
+            .startup_default_repo_path()
+            .display()
+            .to_string(),
         runner: state.manager.runner_name(),
         store: state.manager.store().backend_name(),
         notifications_enabled: state.manager.notifier().is_enabled(),

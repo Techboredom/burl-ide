@@ -861,6 +861,12 @@ pub(super) async fn update_workspace_location(
     Json(req): Json<WorkspaceLocationConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_system_admin(&actor)?;
+    let previous = state
+        .settings
+        .get_workspace_location()
+        .await
+        .ok()
+        .and_then(|c| c.default_workspace);
     let saved = state.settings.set_workspace_location(req).await?;
     let ip = extract_client_ip(&state, &headers, Some(peer));
     record_control_audit(
@@ -870,7 +876,10 @@ pub(super) async fn update_workspace_location(
         Some("workspace_location"),
         Some("config"),
         "Updated default workspace location".to_string(),
-        serde_json::json!({ "default_workspace": saved.default_workspace }),
+        serde_json::json!({
+            "previous_default_workspace": previous,
+            "default_workspace": saved.default_workspace,
+        }),
         ip,
     )
     .await;
@@ -884,18 +893,54 @@ pub(super) async fn get_job_limits(
     Extension(actor): Extension<ActorContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut limits = state.settings.get_job_limits().await?;
-    // Non-admins only see their own per-user overrides, never other users' UUIDs or caps.
+    let mut status = state.manager.job_queue_status(Some(&actor));
+    // Non-admins only see their own per-user overrides and queues they are authorized to use,
+    // never other users' UUIDs/caps or private exclusive queue names.
     if !actor.role.can_manage_system() {
         let my_uid = actor.user_id.map(|u| u.to_string());
         let my_uname = actor.username.as_str();
-        limits.per_user_max_concurrent.retain(|k, _| {
-            my_uid.as_deref() == Some(k.as_str()) || k.as_str() == my_uname
-        });
-        limits.per_user_max_queued.retain(|k, _| {
-            my_uid.as_deref() == Some(k.as_str()) || k.as_str() == my_uname
-        });
+        let matches_me = |k: &str| {
+            my_uid
+                .as_deref()
+                .is_some_and(|u| k.eq_ignore_ascii_case(u))
+                || k.eq_ignore_ascii_case(my_uname)
+        };
+        limits.per_user_max_concurrent.retain(|k, _| matches_me(k));
+        limits.per_user_max_queued.retain(|k, _| matches_me(k));
+
+        let mut visible_queues: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        visible_queues.insert(burl_core::DEFAULT_QUEUE_NAME.to_string());
+        for u in &status.users {
+            if let Some(ref q) = u.queue {
+                visible_queues.insert(q.to_ascii_lowercase());
+            }
+        }
+        if let Ok(nodes) = state.manager.store().list_runner_nodes().await {
+            for n in nodes {
+                if burl_core::node_allows_user(
+                    &n.assigned_users,
+                    actor.user_id,
+                    Some(&actor.username),
+                ) {
+                    for q in n.assigned_queues {
+                        if let Some(norm) = burl_core::normalize_queue_name(&q) {
+                            visible_queues.insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+        limits
+            .per_queue_max_concurrent
+            .retain(|q, _| visible_queues.contains(&q.to_ascii_lowercase()));
+        limits
+            .per_queue_user_max_concurrent
+            .retain(|q, _| visible_queues.contains(&q.to_ascii_lowercase()));
+        status
+            .queues
+            .retain(|q| visible_queues.contains(&q.queue.to_ascii_lowercase()));
     }
-    let status = state.manager.job_queue_status(Some(&actor));
     Ok(Json(serde_json::json!({
         "limits": limits,
         "status": status,
@@ -912,6 +957,12 @@ pub(super) async fn update_job_limits(
     require_system_admin(&actor)?;
     let saved = state.settings.set_job_limits(req).await?;
     state.manager.apply_job_limits(saved.clone());
+    // Broadcast to peer replicas in HA PostgreSQL deployments so all pods apply live limits.
+    let _ = state
+        .manager
+        .store()
+        .publish_control_command(&burl_store::ControlCommand::JobLimitsUpdated)
+        .await;
     let status = state.manager.job_queue_status(Some(&actor));
     let ip = extract_client_ip(&state, &headers, Some(peer));
     record_control_audit(

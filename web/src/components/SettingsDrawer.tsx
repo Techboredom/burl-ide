@@ -935,6 +935,7 @@ export function SettingsDrawer({
               <WorkspaceLocationSection
                 canManageSystem={canManageSystem}
                 defaultRepoPath={serverInfo?.default_repo_path ?? null}
+                startupDefaultRepoPath={serverInfo?.startup_default_repo_path ?? null}
                 onSaved={onConfigChanged}
               />
 

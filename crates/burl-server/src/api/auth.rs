@@ -622,7 +622,7 @@ pub(super) async fn change_my_password(
     }
     if let Some(hash) = existing_hash.filter(|h| !h.trim().is_empty()) {
         if !verify_password_async(req.current_password, hash).await {
-            return Err(ApiError(BurlError::Unauthorized(
+            return Err(ApiError(BurlError::Forbidden(
                 "current password is incorrect".to_string(),
             )));
         }

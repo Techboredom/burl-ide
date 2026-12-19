@@ -88,43 +88,63 @@ impl JobQueueLimitsConfig {
         (raw > 0).then_some(raw)
     }
 
-    /// Resolves the effective concurrent running-job cap for a specific user (`None` = unlimited).
-    /// Explicit per-user overrides (by UUID, then username) take precedence over the default cap.
+    fn lookup_user_override(
+        map: &BTreeMap<String, usize>,
+        user_id: Option<Uuid>,
+        username: Option<&str>,
+    ) -> Option<usize> {
+        if let Some(uid) = user_id {
+            let uid_str = uid.to_string();
+            if let Some(&cap) = map.get(&uid_str) {
+                return Some(cap);
+            }
+            if let Some((_, &cap)) = map.iter().find(|(k, _)| k.eq_ignore_ascii_case(&uid_str)) {
+                return Some(cap);
+            }
+        }
+        if let Some(uname) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = uname.to_ascii_lowercase();
+            if let Some(&cap) = map.get(&lower) {
+                return Some(cap);
+            }
+            if let Some(&cap) = map.get(uname) {
+                return Some(cap);
+            }
+            if let Some((_, &cap)) = map.iter().find(|(k, _)| k.eq_ignore_ascii_case(uname)) {
+                return Some(cap);
+            }
+        }
+        None
+    }
+
+    /// Resolves the effective concurrent running-job cap for a specific user across ALL queues
+    /// (`None` = unlimited). Explicit per-user overrides (by UUID, then case-insensitive username;
+    /// `0` = explicit unlimited exemption) take precedence over the default cap.
     pub fn effective_user_max_concurrent(
         &self,
         user_id: Option<Uuid>,
         username: Option<&str>,
         server_default: Option<usize>,
     ) -> Option<usize> {
-        if let Some(uid) = user_id {
-            if let Some(&cap) = self.per_user_max_concurrent.get(&uid.to_string()) {
-                return (cap > 0).then_some(cap);
-            }
-        }
-        if let Some(uname) = username {
-            if let Some(&cap) = self.per_user_max_concurrent.get(uname) {
-                return (cap > 0).then_some(cap);
-            }
+        if let Some(cap) =
+            Self::lookup_user_override(&self.per_user_max_concurrent, user_id, username)
+        {
+            return (cap > 0).then_some(cap);
         }
         self.effective_default_user_max_concurrent(server_default)
     }
 
-    /// Resolves the effective queued-job depth cap for a specific user (`None` = unlimited).
+    /// Resolves the effective queued-job depth cap for a specific user across ALL queues
+    /// (`None` = unlimited). Explicit per-user overrides (`0` = unlimited exemption) take precedence.
     pub fn effective_user_max_queued(
         &self,
         user_id: Option<Uuid>,
         username: Option<&str>,
         server_default: Option<usize>,
     ) -> Option<usize> {
-        if let Some(uid) = user_id {
-            if let Some(&cap) = self.per_user_max_queued.get(&uid.to_string()) {
-                return (cap > 0).then_some(cap);
-            }
-        }
-        if let Some(uname) = username {
-            if let Some(&cap) = self.per_user_max_queued.get(uname) {
-                return (cap > 0).then_some(cap);
-            }
+        if let Some(cap) = Self::lookup_user_override(&self.per_user_max_queued, user_id, username)
+        {
+            return (cap > 0).then_some(cap);
         }
         self.effective_default_user_max_queued(server_default)
     }
@@ -138,8 +158,18 @@ impl JobQueueLimitsConfig {
             .filter(|&v| v > 0)
     }
 
-    /// Resolves the effective per-user concurrent running-job cap within `queue`.
-    /// Precedence: explicit per-user override > per-queue user cap > global default per-user cap.
+    /// Resolves an explicit scarce-queue per-user concurrency cap (`per_queue_user_max_concurrent[queue]`).
+    /// Enforced in addition to the user's cross-queue cap so scarce queues cannot be monopolized.
+    pub fn effective_queue_user_max_concurrent(&self, queue: &str) -> Option<usize> {
+        let q = queue.trim().to_ascii_lowercase();
+        self.per_queue_user_max_concurrent
+            .get(&q)
+            .copied()
+            .filter(|&v| v > 0)
+    }
+
+    /// Resolves the effective per-user concurrent running-job cap within `queue`:
+    /// the stricter of the user's overall cap and any explicit per-queue user cap.
     pub fn effective_user_max_concurrent_in_queue(
         &self,
         queue: &str,
@@ -147,23 +177,14 @@ impl JobQueueLimitsConfig {
         username: Option<&str>,
         server_default: Option<usize>,
     ) -> Option<usize> {
-        if let Some(uid) = user_id {
-            if let Some(&cap) = self.per_user_max_concurrent.get(&uid.to_string()) {
-                return (cap > 0).then_some(cap);
-            }
+        let user_cap = self.effective_user_max_concurrent(user_id, username, server_default);
+        let queue_user_cap = self.effective_queue_user_max_concurrent(queue);
+        match (user_cap, queue_user_cap) {
+            (Some(u), Some(q)) => Some(u.min(q)),
+            (Some(u), None) => Some(u),
+            (None, Some(q)) => Some(q),
+            (None, None) => None,
         }
-        if let Some(uname) = username {
-            if let Some(&cap) = self.per_user_max_concurrent.get(uname) {
-                return (cap > 0).then_some(cap);
-            }
-        }
-        let q = queue.trim().to_ascii_lowercase();
-        if let Some(&q_cap) = self.per_queue_user_max_concurrent.get(&q) {
-            if q_cap > 0 {
-                return Some(q_cap);
-            }
-        }
-        self.effective_default_user_max_concurrent(server_default)
     }
 }
 

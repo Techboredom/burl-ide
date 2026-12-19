@@ -46,6 +46,10 @@ export interface SuggestedJobDraft {
   runnerTags?: string[] | null;
   /** Carried over when re-running a failed/edited job (queue name). */
   queueName?: string | null;
+  /** Carried over when re-running a failed/edited job linked to a project task. */
+  taskId?: string | null;
+  /** Carried over when re-running a failed/edited custom-shell/ACP/binary-override job. */
+  commandOverride?: string | null;
 }
 
 interface Props {

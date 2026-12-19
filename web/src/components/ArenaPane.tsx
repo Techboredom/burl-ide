@@ -199,6 +199,7 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [repoPath, setRepoPath] = useState(serverInfo?.default_repo_path ?? "");
+  const [repoPathTouched, setRepoPathTouched] = useState(false);
   const [baseBranch, setBaseBranch] = useState("");
   const [projectId, setProjectId] = useState<string>("");
   const [maxTurns, setMaxTurns] = useState("");
@@ -217,10 +218,10 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
   const canCreate = me?.permissions.can_create_jobs ?? true;
 
   useEffect(() => {
-    if (!repoPath && serverInfo?.default_repo_path) {
+    if (!repoPathTouched && serverInfo?.default_repo_path) {
       setRepoPath(serverInfo.default_repo_path);
     }
-  }, [serverInfo, repoPath]);
+  }, [serverInfo?.default_repo_path, repoPathTouched]);
 
   const loadList = useCallback(async () => {
     try {
@@ -413,10 +414,15 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
         };
       });
 
+      const defaultPath = serverInfo?.default_repo_path?.trim() ?? "";
+      const explicitRepoPath =
+        projectId || (!repoPathTouched && repoPath.trim() === defaultPath)
+          ? undefined
+          : repoPath.trim() || undefined;
       const created = await api.createComparison({
         title: title.trim() || undefined,
         prompt: prompt.trim(),
-        repo_path: projectId ? undefined : repoPath.trim() || undefined,
+        repo_path: explicitRepoPath,
         base_branch: baseBranch.trim() || undefined,
         require_approval: requireApproval,
         max_turns: maxTurns.trim() ? Number(maxTurns) : undefined,
@@ -700,7 +706,10 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
                       type="text"
                       list="arena-repo-options"
                       value={repoPath}
-                      onChange={(e) => setRepoPath(e.target.value)}
+                      onChange={(e) => {
+                        setRepoPathTouched(true);
+                        setRepoPath(e.target.value);
+                      }}
                       placeholder={serverInfo?.default_repo_path ?? "/path/to/repo"}
                       className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
                     />

@@ -20,6 +20,11 @@ fn redact_rules() -> &'static [RedactRule] {
                 .unwrap(),
                 replacement: "[REDACTED:PRIVATE_KEY]",
             },
+            // Fallback for truncated PEM private-key blocks where the END footer was cut off.
+            RedactRule {
+                regex: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*").unwrap(),
+                replacement: "[REDACTED:PRIVATE_KEY]",
+            },
             RedactRule {
                 regex: Regex::new(r"sk-ant-[A-Za-z0-9_-]{16,}").unwrap(),
                 replacement: "[REDACTED:ANTHROPIC_KEY]",
@@ -404,5 +409,14 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn redacts_truncated_pem_private_key_without_end_footer() {
+        let r = SecretRedactor::new(Vec::<String>::new());
+        let truncated = "header\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenpartwithoutend";
+        let redacted = r.redact_str(truncated);
+        assert!(!redacted.contains("MIIEpAIBAAKCAQEAtokenpartwithoutend"));
+        assert!(redacted.contains("[REDACTED:PRIVATE_KEY]"));
     }
 }

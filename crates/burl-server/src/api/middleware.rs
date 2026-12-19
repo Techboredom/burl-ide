@@ -458,14 +458,28 @@ pub(super) async fn auth_middleware(
     // 1. Session cookie (`burl_session`, HttpOnly)
     if let Some(cookie_tok) = extract_cookie(req.headers(), SESSION_COOKIE_NAME) {
         let hash = hash_token(&cookie_tok);
-        if let Ok(Some((_session, user))) = store.resolve_session_by_hash(&hash).await {
-            if !user.disabled {
-                resolved = Some(ActorContext::from_user(&user, AuthMethod::SessionCookie));
-            } else {
+        match store.resolve_session_by_hash(&hash).await {
+            Ok(Some((_session, user))) => {
+                if !user.disabled {
+                    resolved = Some(ActorContext::from_user(&user, AuthMethod::SessionCookie));
+                } else {
+                    had_stale_session_cookie = true;
+                }
+            }
+            Ok(None) => {
                 had_stale_session_cookie = true;
             }
-        } else {
-            had_stale_session_cookie = true;
+            Err(err) => {
+                // Transient DB error: return 503 without clearing the user's valid cookie.
+                tracing::warn!(error = %err, "database error while resolving session cookie");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "authentication store temporarily unavailable"
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -566,7 +580,15 @@ pub(super) async fn auth_middleware(
             Json(serde_json::json!({ "error": "unauthorized" })),
         )
             .into_response();
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-burl-auth-required"),
+            HeaderValue::from_static("1"),
+        );
         if had_stale_session_cookie {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-burl-session"),
+                HeaderValue::from_static("expired"),
+            );
             let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
             let secure = is_request_https(&state, req.headers(), peer);
             if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {

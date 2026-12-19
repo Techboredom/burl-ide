@@ -239,6 +239,7 @@ export interface HealthInfo {
 export interface ServerInfo {
   version: string;
   default_repo_path: string;
+  startup_default_repo_path?: string;
   runner: string;
   store: string;
   notifications_enabled: boolean;

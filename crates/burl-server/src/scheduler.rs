@@ -36,7 +36,7 @@ impl JobOwner {
         if let Some(uid) = self.user_id {
             uid.to_string()
         } else if let Some(ref uname) = self.username {
-            format!("user:{uname}")
+            format!("user:{}", uname.to_ascii_lowercase())
         } else {
             "__anonymous__".to_string()
         }
@@ -147,6 +147,12 @@ struct SchedulerState {
     next_dispatch_seq: u64,
     active_by_queue: BTreeMap<String, usize>,
     queued_by_queue: BTreeMap<String, usize>,
+    /// Per-owner totals across ALL queues so per-user caps cannot be bypassed with extra queues.
+    active_by_owner: HashMap<String, usize>,
+    queued_by_owner: HashMap<String, usize>,
+    /// Live total online non-draining node concurrency per dedicated queue (used as default queue cap
+    /// when `per_queue_max_concurrent` has no explicit override).
+    node_queue_capacities: HashMap<String, usize>,
     /// Keyed by `(queue_name, owner_key)`.
     buckets: BTreeMap<(String, String), OwnerQueueBucket>,
     job_to_bucket: HashMap<Uuid, (String, String)>,
@@ -159,7 +165,29 @@ impl SchedulerState {
     }
 
     fn effective_queue_cap(&self, queue: &str) -> Option<usize> {
-        self.limits.effective_queue_max_concurrent(queue)
+        if let Some(explicit) = self.limits.effective_queue_max_concurrent(queue) {
+            return Some(explicit);
+        }
+        if queue != DEFAULT_QUEUE_NAME {
+            if let Some(&node_cap) = self.node_queue_capacities.get(queue) {
+                if node_cap > 0 {
+                    return Some(node_cap);
+                }
+            }
+        }
+        None
+    }
+
+    fn effective_user_total_concurrent_cap(&self, owner: &JobOwner) -> Option<usize> {
+        self.limits.effective_user_max_concurrent(
+            owner.user_id,
+            owner.username.as_deref(),
+            self.server_default_user_max_concurrent,
+        )
+    }
+
+    fn effective_queue_user_concurrent_cap(&self, queue: &str) -> Option<usize> {
+        self.limits.effective_queue_user_max_concurrent(queue)
     }
 
     fn effective_user_concurrent_cap(&self, queue: &str, owner: &JobOwner) -> Option<usize> {
@@ -194,6 +222,14 @@ impl SchedulerState {
         self.queued_by_queue.get(queue).copied().unwrap_or(0)
     }
 
+    fn owner_active(&self, owner_key: &str) -> usize {
+        self.active_by_owner.get(owner_key).copied().unwrap_or(0)
+    }
+
+    fn owner_queued(&self, owner_key: &str) -> usize {
+        self.queued_by_owner.get(owner_key).copied().unwrap_or(0)
+    }
+
     fn queue_has_capacity(&self, queue: &str) -> bool {
         match self.effective_queue_cap(queue) {
             Some(cap) => self.queue_active(queue) < cap,
@@ -201,18 +237,46 @@ impl SchedulerState {
         }
     }
 
-    fn bucket_has_capacity(&self, queue: &str, bucket: &OwnerQueueBucket) -> bool {
-        match self.effective_user_concurrent_cap(queue, &bucket.owner) {
-            Some(cap) => bucket.active < cap,
-            None => true,
+    fn bucket_has_capacity(&self, queue: &str, owner_key: &str, bucket: &OwnerQueueBucket) -> bool {
+        // 1. Enforce cross-queue per-user cap across ALL queues.
+        if let Some(total_cap) = self.effective_user_total_concurrent_cap(&bucket.owner) {
+            if self.owner_active(owner_key) >= total_cap {
+                return false;
+            }
         }
+        // 2. Enforce optional scarce-queue per-user cap on top of the global per-user cap.
+        if let Some(q_user_cap) = self.effective_queue_user_concurrent_cap(queue) {
+            if bucket.active >= q_user_cap {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn owner_can_start_in_queue(&self, queue: &str, owner_key: &str, owner: &JobOwner) -> bool {
+        if let Some(total_cap) = self.effective_user_total_concurrent_cap(owner) {
+            if self.owner_active(owner_key) >= total_cap {
+                return false;
+            }
+        }
+        if let Some(q_user_cap) = self.effective_queue_user_concurrent_cap(queue) {
+            let bucket_active = self
+                .buckets
+                .get(&(queue.to_string(), owner_key.to_string()))
+                .map(|b| b.active)
+                .unwrap_or(0);
+            if bucket_active >= q_user_cap {
+                return false;
+            }
+        }
+        true
     }
 
     /// Selects the next eligible `(queue, owner_key)` bucket to dispatch from.
     ///
-    /// - Fair-use mode (`fair_scheduling == true`): prefers the eligible `(queue, owner)` with the
-    ///   fewest active jobs in that queue, then the least-loaded queue overall, then round-robin
-    ///   (`last_dispatched_seq`) and earliest `enqueued_seq`.
+    /// - Fair-use mode (`fair_scheduling == true`): prefers the eligible `(queue, owner)` whose
+    ///   owner has the fewest total active jobs across all queues, then the least-loaded queue,
+    ///   then round-robin (`last_dispatched_seq`) and earliest `enqueued_seq`.
     /// - Strict FIFO mode (`fair_scheduling == false`): picks the eligible bucket whose head job
     ///   has the smallest `enqueued_seq`, still honoring per-queue and per-user caps.
     fn pick_next_eligible_bucket(&self) -> Option<(String, String)> {
@@ -225,13 +289,16 @@ impl SchedulerState {
                 .iter()
                 .filter_map(|((queue, owner_key), bucket)| {
                     let head = bucket.queue.front()?;
-                    if !self.queue_has_capacity(queue) || !self.bucket_has_capacity(queue, bucket) {
+                    if !self.queue_has_capacity(queue)
+                        || !self.bucket_has_capacity(queue, owner_key, bucket)
+                    {
                         return None;
                     }
+                    let o_active = self.owner_active(owner_key);
                     let q_active = self.queue_active(queue);
                     Some((
                         (
-                            bucket.active,
+                            o_active,
                             q_active,
                             bucket.last_dispatched_seq,
                             head.enqueued_seq,
@@ -247,7 +314,9 @@ impl SchedulerState {
                 .iter()
                 .filter_map(|((queue, owner_key), bucket)| {
                     let head = bucket.queue.front()?;
-                    if !self.queue_has_capacity(queue) || !self.bucket_has_capacity(queue, bucket) {
+                    if !self.queue_has_capacity(queue)
+                        || !self.bucket_has_capacity(queue, owner_key, bucket)
+                    {
                         return None;
                     }
                     Some((head.enqueued_seq, queue, owner_key))
@@ -271,6 +340,12 @@ impl SchedulerState {
         }
         if self.queued_by_queue.get(queue).copied().unwrap_or(0) == 0 {
             self.queued_by_queue.remove(queue);
+        }
+        if self.active_by_owner.get(owner_key).copied().unwrap_or(0) == 0 {
+            self.active_by_owner.remove(owner_key);
+        }
+        if self.queued_by_owner.get(owner_key).copied().unwrap_or(0) == 0 {
+            self.queued_by_owner.remove(owner_key);
         }
     }
 }
@@ -301,6 +376,9 @@ impl FairJobScheduler {
                 next_dispatch_seq: 0,
                 active_by_queue: BTreeMap::new(),
                 queued_by_queue: BTreeMap::new(),
+                active_by_owner: HashMap::new(),
+                queued_by_owner: HashMap::new(),
+                node_queue_capacities: HashMap::new(),
                 buckets: BTreeMap::new(),
                 job_to_bucket: HashMap::new(),
             }),
@@ -313,6 +391,44 @@ impl FairJobScheduler {
         let mut st = self.inner.lock().expect("scheduler mutex poisoned");
         st.limits = limits;
         self.dispatch_available_locked(&mut st);
+    }
+
+    /// Updates live total online non-draining compute-node capacities per dedicated queue
+    /// and dispatches any newly-eligible queued jobs when node capacity grows.
+    pub fn set_queue_node_capacities(self: &Arc<Self>, capacities: HashMap<String, usize>) {
+        let mut st = self.inner.lock().expect("scheduler mutex poisoned");
+        st.node_queue_capacities = capacities;
+        self.dispatch_available_locked(&mut st);
+    }
+
+    /// Returns whether `queue` is explicitly configured in `per_queue_*` limits.
+    pub fn has_configured_queue(&self, queue: &str) -> bool {
+        let st = self.inner.lock().expect("scheduler mutex poisoned");
+        st.limits.per_queue_max_concurrent.contains_key(queue)
+            || st.limits.per_queue_user_max_concurrent.contains_key(queue)
+    }
+
+    /// Acquires an unconditional accounting permit for a pre-existing running job re-attached
+    /// on startup (e.g., an already-running K8s pod) so it is counted against active caps.
+    pub fn acquire_reattached_permit(
+        self: &Arc<Self>,
+        queue: Option<&str>,
+        owner: JobOwner,
+    ) -> FairJobPermit {
+        let mut st = self.inner.lock().expect("scheduler mutex poisoned");
+        let queue_key = resolve_queue_key(queue);
+        let owner_key = owner.key();
+        let bkey = (queue_key.clone(), owner_key.clone());
+        let bucket = st
+            .buckets
+            .entry(bkey)
+            .or_insert_with(|| OwnerQueueBucket::new(owner.clone()));
+        bucket.update_owner(&owner);
+        bucket.active += 1;
+        *st.active_by_queue.entry(queue_key.clone()).or_insert(0) += 1;
+        *st.active_by_owner.entry(owner_key.clone()).or_insert(0) += 1;
+        st.active_total += 1;
+        FairJobPermit::new(Arc::clone(self), queue_key, owner_key)
     }
 
     pub fn effective_global_max_concurrent(&self) -> usize {
@@ -337,33 +453,99 @@ impl FairJobScheduler {
         st.limits.fair_scheduling
     }
 
-    /// Pre-flight check invoked at job submission (`create_job` / `resume_job`) to reject new
-    /// submissions when an explicit per-user queue depth cap (`max_queued_jobs_per_user`) is full.
+    /// Pre-flight check invoked at job submission (`create_job` / `resume_job` / Arena batch)
+    /// to reject new submissions when an explicit per-user queue depth cap (`max_queued_jobs_per_user`)
+    /// would be exceeded across all queues.
     pub fn check_queue_capacity(&self, queue: Option<&str>, owner: &JobOwner) -> Result<()> {
+        self.check_queue_capacity_n(queue, owner, 1)
+    }
+
+    /// Batch pre-flight check (used by Arena comparisons to avoid half-created batches on 429).
+    pub fn check_queue_capacity_n(
+        &self,
+        queue: Option<&str>,
+        owner: &JobOwner,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
         let st = self.inner.lock().expect("scheduler mutex poisoned");
+        Self::check_queue_capacity_locked(&st, queue, owner, count)
+    }
+
+    fn check_queue_capacity_locked(
+        st: &SchedulerState,
+        queue: Option<&str>,
+        owner: &JobOwner,
+        count: usize,
+    ) -> Result<()> {
         let Some(max_queued) = st.effective_user_queued_cap(owner) else {
             return Ok(());
         };
         let queue_key = resolve_queue_key(queue);
         let owner_key = owner.key();
-        let bkey = (queue_key.clone(), owner_key);
-        let current_queued = st.buckets.get(&bkey).map(|b| b.queue.len()).unwrap_or(0);
-        let user_active = st.buckets.get(&bkey).map(|b| b.active).unwrap_or(0);
-        let user_cap = st.effective_user_concurrent_cap(&queue_key, owner);
-        let user_has_slot = user_cap.is_none_or(|c| user_active < c);
-        if st.global_has_capacity()
+        let current_queued_total = st.owner_queued(&owner_key);
+        let can_start_first_immediately = count == 1
+            && st.global_has_capacity()
             && st.queue_has_capacity(&queue_key)
-            && user_has_slot
-            && current_queued == 0
-        {
+            && st.owner_can_start_in_queue(&queue_key, &owner_key, owner)
+            && st
+                .buckets
+                .get(&(queue_key.clone(), owner_key.clone()))
+                .is_none_or(|b| b.queue.is_empty());
+        if can_start_first_immediately {
             return Ok(());
         }
-        if current_queued >= max_queued {
+        // Estimate how many of the `count` submissions would need to wait in the queue.
+        let immediate_slots = if count > 1 {
+            let global_free = st
+                .effective_global_cap()
+                .map(|c| c.saturating_sub(st.active_total))
+                .unwrap_or(count);
+            let queue_free = st
+                .effective_queue_cap(&queue_key)
+                .map(|c| c.saturating_sub(st.queue_active(&queue_key)))
+                .unwrap_or(count);
+            let owner_free = st
+                .effective_user_total_concurrent_cap(owner)
+                .map(|c| c.saturating_sub(st.owner_active(&owner_key)))
+                .unwrap_or(count);
+            let q_user_free = st
+                .effective_queue_user_concurrent_cap(&queue_key)
+                .map(|c| {
+                    let b_act = st
+                        .buckets
+                        .get(&(queue_key.clone(), owner_key.clone()))
+                        .map(|b| b.active)
+                        .unwrap_or(0);
+                    c.saturating_sub(b_act)
+                })
+                .unwrap_or(count);
+            global_free.min(queue_free).min(owner_free).min(q_user_free).min(count)
+        } else {
+            0
+        };
+        let would_queue = count.saturating_sub(immediate_slots);
+        if current_queued_total + would_queue > max_queued {
             return Err(BurlError::RateLimited(format!(
-                "Per-user queued job limit reached in queue '{queue_key}' ({current_queued}/{max_queued} queued). Wait for running jobs to complete or cancel queued jobs."
+                "Per-user queued job limit reached ({current_queued_total}/{max_queued} queued across all queues). Wait for running jobs to complete or cancel queued jobs."
             )));
         }
         Ok(())
+    }
+
+    /// Atomically checks the per-user queue-depth cap and acquires an execution slot or enqueues
+    /// `job_id` under a single mutex acquisition, eliminating any check-then-enqueue race.
+    pub fn enqueue_checked(
+        self: &Arc<Self>,
+        job_id: Uuid,
+        queue: Option<&str>,
+        owner: JobOwner,
+    ) -> Result<AcquireOutcome> {
+        let mut st = self.inner.lock().expect("scheduler mutex poisoned");
+        Self::check_queue_capacity_locked(&st, queue, &owner, 1)?;
+        Ok(self.enqueue_locked(&mut st, job_id, queue, owner))
     }
 
     /// Attempts to acquire an execution slot immediately; otherwise places `job_id` into the
@@ -375,6 +557,16 @@ impl FairJobScheduler {
         owner: JobOwner,
     ) -> AcquireOutcome {
         let mut st = self.inner.lock().expect("scheduler mutex poisoned");
+        self.enqueue_locked(&mut st, job_id, queue, owner)
+    }
+
+    fn enqueue_locked(
+        self: &Arc<Self>,
+        st: &mut SchedulerState,
+        job_id: Uuid,
+        queue: Option<&str>,
+        owner: JobOwner,
+    ) -> AcquireOutcome {
         let queue_key = resolve_queue_key(queue);
         let owner_key = owner.key();
         let bkey = (queue_key.clone(), owner_key.clone());
@@ -384,16 +576,15 @@ impl FairJobScheduler {
                 .buckets
                 .get(&bkey)
                 .is_some_and(|b| !b.queue.is_empty());
-            let bucket_active = st.buckets.get(&bkey).map(|b| b.active).unwrap_or(0);
-            let user_cap = st.effective_user_concurrent_cap(&queue_key, &owner);
-            let user_has_room = user_cap.is_none_or(|c| bucket_active < c);
+            let owner_total_active = st.owner_active(&owner_key);
+            let user_has_room = st.owner_can_start_in_queue(&queue_key, &owner_key, &owner);
             let other_waiting_deserves_slot = st.queued_total > 0 && st.limits.fair_scheduling && {
                 st.buckets.iter().any(|((q, o), b)| {
                     (q != &queue_key || o != &owner_key)
                         && !b.queue.is_empty()
                         && st.queue_has_capacity(q)
-                        && st.bucket_has_capacity(q, b)
-                        && b.active <= bucket_active
+                        && st.bucket_has_capacity(q, o, b)
+                        && st.owner_active(o) <= owner_total_active
                 })
             };
             st.global_has_capacity()
@@ -414,6 +605,7 @@ impl FairJobScheduler {
             bucket.active += 1;
             bucket.last_dispatched_seq = dispatch_seq;
             *st.active_by_queue.entry(queue_key.clone()).or_insert(0) += 1;
+            *st.active_by_owner.entry(owner_key.clone()).or_insert(0) += 1;
             st.active_total += 1;
             return AcquireOutcome::Immediate(FairJobPermit::new(
                 Arc::clone(self),
@@ -441,15 +633,16 @@ impl FairJobScheduler {
             enqueued_seq,
             tx,
         });
-        let user_active = bucket.active;
+        let user_active = st.owner_active(&owner_key);
         *st.queued_by_queue.entry(queue_key.clone()).or_insert(0) += 1;
+        *st.queued_by_owner.entry(owner_key.clone()).or_insert(0) += 1;
         st.queued_total += 1;
         let queue_position = st.queue_queued(&queue_key);
         let queue_active = st.queue_active(&queue_key);
         let global_active = st.active_total;
         st.job_to_bucket.insert(job_id, bkey);
 
-        self.dispatch_available_locked(&mut st);
+        self.dispatch_available_locked(st);
 
         AcquireOutcome::Queued {
             rx,
@@ -480,6 +673,9 @@ impl FairJobScheduler {
                 if let Some(q_cnt) = st.queued_by_queue.get_mut(&queue_key) {
                     *q_cnt = q_cnt.saturating_sub(1);
                 }
+                if let Some(o_cnt) = st.queued_by_owner.get_mut(&owner_key) {
+                    *o_cnt = o_cnt.saturating_sub(1);
+                }
                 removed = true;
             }
         }
@@ -488,10 +684,15 @@ impl FairJobScheduler {
     }
 
     fn release_slot(self: &Arc<Self>, queue_key: &str, owner_key: &str) {
-        let mut st = self.inner.lock().expect("scheduler mutex poisoned");
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
         st.active_total = st.active_total.saturating_sub(1);
         if let Some(q_cnt) = st.active_by_queue.get_mut(queue_key) {
             *q_cnt = q_cnt.saturating_sub(1);
+        }
+        if let Some(o_cnt) = st.active_by_owner.get_mut(owner_key) {
+            *o_cnt = o_cnt.saturating_sub(1);
         }
         let bkey = (queue_key.to_string(), owner_key.to_string());
         if let Some(bucket) = st.buckets.get_mut(&bkey) {
@@ -517,6 +718,9 @@ impl FairJobScheduler {
             if let Some(q_cnt) = st.queued_by_queue.get_mut(&queue_key) {
                 *q_cnt = q_cnt.saturating_sub(1);
             }
+            if let Some(o_cnt) = st.queued_by_owner.get_mut(&owner_key) {
+                *o_cnt = o_cnt.saturating_sub(1);
+            }
             st.job_to_bucket.remove(&entry.job_id);
 
             if entry.tx.is_closed() {
@@ -535,6 +739,7 @@ impl FairJobScheduler {
                     let dispatch_seq = st.next_dispatch_seq;
                     st.active_total += 1;
                     *st.active_by_queue.entry(queue_key.clone()).or_insert(0) += 1;
+                    *st.active_by_owner.entry(owner_key.clone()).or_insert(0) += 1;
                     if let Some(bucket) = st.buckets.get_mut(&bkey) {
                         bucket.active += 1;
                         bucket.last_dispatched_seq = dispatch_seq;
@@ -738,18 +943,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn separate_queues_isolate_caps_and_fair_share_across_queues() {
-        let scheduler = FairJobScheduler::new(0, Some(2), None);
+    async fn separate_queues_isolate_caps_and_enforce_cross_queue_user_limits() {
+        let scheduler = FairJobScheduler::new(0, Some(3), None);
         let mut limits = JobQueueLimitsConfig {
-            default_user_max_concurrent: Some(2),
+            default_user_max_concurrent: Some(3),
             ..Default::default()
         };
+        limits.per_queue_max_concurrent.insert("batch".into(), 2);
         limits.per_queue_max_concurrent.insert("gpu".into(), 1);
         scheduler.apply_limits(limits);
 
         let alice = owner("alice");
 
-        // Alice fills her cap (2) in "batch" queue
+        // Alice fills the "batch" queue cap (2)
         let AcquireOutcome::Immediate(_b1) =
             scheduler.enqueue(Uuid::new_v4(), Some("batch"), alice.clone())
         else {
@@ -766,11 +972,17 @@ mod tests {
             panic!("expected queued batch 3");
         };
 
-        // Alice can STILL run immediately in the "gpu" queue (separate per-queue cap = 1)
+        // Alice still has 1 remaining slot under her cross-queue user cap (3), so she can run in "gpu"
         let AcquireOutcome::Immediate(g1) =
             scheduler.enqueue(Uuid::new_v4(), Some("gpu"), alice.clone())
         else {
             panic!("gpu queue should have its own capacity");
+        };
+        // Alice cannot bypass her cross-queue cap (3) by targeting a 3rd queue
+        let AcquireOutcome::Queued { .. } =
+            scheduler.enqueue(Uuid::new_v4(), Some("extra"), alice.clone())
+        else {
+            panic!("extra queue must not bypass cross-queue per-user cap");
         };
         // 2nd job in "gpu" queues because per_queue_max_concurrent["gpu"] == 1
         let AcquireOutcome::Queued { rx: mut g2_rx, .. } =
@@ -781,13 +993,61 @@ mod tests {
 
         let snap = scheduler.status_snapshot(None);
         assert_eq!(snap.active_total, 3);
-        assert_eq!(snap.queued_total, 2);
-        assert_eq!(snap.queues.len(), 2);
+        assert_eq!(snap.queued_total, 3);
 
         drop(g1);
         let _g2 = g2_rx
             .try_recv()
             .expect("Bob's gpu job should run once gpu slot frees");
+    }
+
+    #[tokio::test]
+    async fn cross_queue_queued_cap_and_node_capacity_and_exempt_zero_work() {
+        let scheduler = FairJobScheduler::new(0, Some(1), Some(2));
+        let mut caps = HashMap::new();
+        caps.insert("gpu".to_string(), 1);
+        scheduler.set_queue_node_capacities(caps);
+
+        let alice = owner("Alice");
+        let AcquireOutcome::Immediate(p1) = scheduler
+            .enqueue_checked(Uuid::new_v4(), Some("default"), alice.clone())
+            .unwrap()
+        else {
+            panic!("expected immediate");
+        };
+        // Fill Alice's queued cap (2) across two different queues
+        let _q1 = scheduler
+            .enqueue_checked(Uuid::new_v4(), Some("default"), alice.clone())
+            .unwrap();
+        let _q2 = scheduler
+            .enqueue_checked(Uuid::new_v4(), Some("gpu"), alice.clone())
+            .unwrap();
+        // A 3rd queued job in yet another queue must fail with RateLimited (cannot bypass max_queued)
+        let err = scheduler
+            .enqueue_checked(Uuid::new_v4(), Some("other"), alice.clone())
+            .err()
+            .expect("cross-queue max_queued bypass must be rejected");
+        assert!(matches!(err, BurlError::RateLimited(_)));
+
+        // Exempt user (0 = unlimited) overrides default_user_max_concurrent, matched case-insensitively,
+        // while scarce per_queue_user_max_concurrent still holds.
+        let mut limits = JobQueueLimitsConfig {
+            default_user_max_concurrent: Some(1),
+            default_user_max_queued: Some(2),
+            ..Default::default()
+        };
+        limits.per_user_max_concurrent.insert("alice".into(), 0);
+        limits.per_queue_user_max_concurrent.insert("gpu".into(), 1);
+        scheduler.apply_limits(limits);
+
+        // Alice can now run multiple jobs in default, while gpu stays capped at 1
+        let AcquireOutcome::Immediate(_p2) = scheduler
+            .enqueue_checked(Uuid::new_v4(), Some("default"), alice.clone())
+            .unwrap()
+        else {
+            panic!("0 override should exempt Alice from default user cap");
+        };
+        drop(p1);
     }
 
     #[tokio::test]

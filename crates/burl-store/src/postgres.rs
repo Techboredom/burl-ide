@@ -62,6 +62,16 @@ pub enum ControlCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor_name: Option<String>,
     },
+    /// Broadcasts that `job_limits` was updated so all replicas reload and apply live caps.
+    JobLimitsUpdated,
+    /// Broadcasts that a compute node's configuration (tags/queues/users/draining) changed.
+    RunnerNodeUpdated {
+        node_id: Uuid,
+    },
+    /// Broadcasts that a compute node was deleted/revoked so whichever replica holds its WS disconnects it.
+    RunnerNodeDeleted {
+        node_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -809,6 +819,28 @@ impl PostgresStore {
         .map_err(|e| {
             BurlError::Store(format!("postgres truncate_turn_checkpoints_after failed: {e}"))
         })?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn prune_turn_checkpoints(&self, job_id: Uuid, keep_latest: u32) -> Result<u64> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM job_turn_checkpoints
+            WHERE job_id = $1
+              AND turn > 1
+              AND turn NOT IN (
+                  SELECT turn FROM job_turn_checkpoints
+                  WHERE job_id = $1
+                  ORDER BY turn DESC
+                  LIMIT $2
+              )
+            "#,
+        )
+        .bind(job_id.to_string())
+        .bind(keep_latest as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres prune_turn_checkpoints failed: {e}")))?;
         Ok(res.rows_affected())
     }
 

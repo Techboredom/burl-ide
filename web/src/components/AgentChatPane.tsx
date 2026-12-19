@@ -36,12 +36,22 @@ interface Props {
   isActive: boolean;
   onSteer: (message: string) => Promise<void>;
   onResume: (followup: string | undefined) => Promise<void>;
-  onResolveApproval: (requestId: string, approved: boolean) => void;
+  onResolveApproval: (requestId: string, approved: boolean) => Promise<void> | void;
   canCreateJobs: boolean;
   onCreateJobFromText: (text: string) => void;
 }
 
-function ChatBubbleAgent({ text, time, seq }: { text: string; time: string; seq: number }) {
+function ChatBubbleAgent({
+  text,
+  time,
+  seq,
+  isStreaming,
+}: {
+  text: string;
+  time: string;
+  seq: number;
+  isStreaming?: boolean;
+}) {
   return (
     <div className="flex items-start gap-2.5">
       <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-amber-500/30 bg-amber-500/10">
@@ -49,8 +59,14 @@ function ChatBubbleAgent({ text, time, seq }: { text: string; time: string; seq:
       </div>
       <div className="min-w-0 flex-1">
         <div className="mb-0.5 flex items-baseline justify-between gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-300">
             Agent
+            {isStreaming && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-medium normal-case text-amber-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                streaming
+              </span>
+            )}
           </span>
           <span className="font-mono text-[10px] text-zinc-600">
             {time} · #{seq}
@@ -103,40 +119,121 @@ export function AgentChatPane({
 }: Props) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const [showToolActivity, setShowToolActivity] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
 
   const status = job.status;
 
   const items = useMemo(() => {
-    const out: Array<
-      | { kind: "message"; role: "user" | "assistant"; text: string; ts: string; seq: number }
-      | { kind: "steering"; text: string; ts: string; seq: number }
+    type ChatItem =
+      | {
+          kind: "message";
+          role: "user" | "assistant";
+          text: string;
+          ts: string;
+          seq: number;
+          messageId: string | null;
+          isStreaming: boolean;
+        }
+      | { kind: "steering"; text: string; actorName?: string; ts: string; seq: number }
       | { kind: "approval"; requestId: string; tool: string; title: string; ts: string; seq: number }
       | { kind: "tool"; label: string; ok: boolean; ts: string; seq: number }
       | { kind: "status"; text: string; level: "info" | "warn" | "error" }
-      | { kind: "notice"; text: string; level: "info" | "warn" | "error" }
-    > = [];
+      | { kind: "notice"; text: string; level: "info" | "warn" | "error" };
+
+    const out: ChatItem[] = [];
+    let activeDeltaIdx: number | null = null;
+
+    const closeActiveDelta = () => {
+      if (activeDeltaIdx !== null) {
+        const prev = out[activeDeltaIdx];
+        if (prev && prev.kind === "message") {
+          prev.isStreaming = false;
+        }
+        activeDeltaIdx = null;
+      }
+    };
+
     for (const ev of events) {
       const payload = ev.payload;
       switch (payload.kind) {
+        case "agent_message_delta": {
+          const msgId = payload.message_id ?? null;
+          const role: "user" | "assistant" = payload.role === "user" ? "user" : "assistant";
+          const active = activeDeltaIdx !== null ? out[activeDeltaIdx] : null;
+          if (
+            active &&
+            active.kind === "message" &&
+            active.role === role &&
+            active.messageId === msgId
+          ) {
+            active.text += payload.delta;
+            active.ts = ev.ts;
+            active.seq = ev.seq;
+          } else {
+            closeActiveDelta();
+            out.push({
+              kind: "message",
+              role,
+              text: payload.delta,
+              ts: ev.ts,
+              seq: ev.seq,
+              messageId: msgId,
+              isStreaming: true,
+            });
+            activeDeltaIdx = out.length - 1;
+          }
+          break;
+        }
         case "agent_message": {
           if (!payload.text.trim()) continue;
+          const role: "user" | "assistant" = payload.role === "user" ? "user" : "assistant";
+          const active = activeDeltaIdx !== null ? out[activeDeltaIdx] : null;
+          if (active && active.kind === "message" && role === "assistant" && active.role === "assistant") {
+            const normDelta = active.text.trim();
+            const normFinal = payload.text.trim();
+            if (
+              normDelta.length > 0 &&
+              (normFinal === normDelta ||
+                normFinal.startsWith(normDelta) ||
+                normDelta.startsWith(normFinal))
+            ) {
+              active.text = payload.text;
+              active.ts = ev.ts;
+              active.seq = ev.seq;
+              active.isStreaming = false;
+              activeDeltaIdx = null;
+              continue;
+            }
+          }
+          closeActiveDelta();
           out.push({
             kind: "message",
-            role: payload.role === "user" ? "user" : "assistant",
+            role,
             text: payload.text,
+            ts: ev.ts,
+            seq: ev.seq,
+            messageId: null,
+            isStreaming: false,
+          });
+          break;
+        }
+        case "steering_injected": {
+          closeActiveDelta();
+          out.push({
+            kind: "steering",
+            text: payload.message,
+            actorName: payload.actor_name ?? undefined,
             ts: ev.ts,
             seq: ev.seq,
           });
           break;
         }
-        case "steering_injected": {
-          out.push({ kind: "steering", text: payload.message, ts: ev.ts, seq: ev.seq });
-          break;
-        }
         case "approval_requested": {
+          closeActiveDelta();
           out.push({
             kind: "approval",
             requestId: payload.request_id,
@@ -148,6 +245,7 @@ export function AgentChatPane({
           break;
         }
         case "tool_call_finished": {
+          closeActiveDelta();
           const tool = payload.tool ?? "tool";
           out.push({
             kind: "tool",
@@ -159,6 +257,7 @@ export function AgentChatPane({
           break;
         }
         case "status_changed": {
+          closeActiveDelta();
           out.push({
             kind: "status",
             text: payload.message?.trim() || `Status → ${payload.to}`,
@@ -167,6 +266,7 @@ export function AgentChatPane({
           break;
         }
         case "system_notice": {
+          closeActiveDelta();
           out.push({ kind: "notice", text: payload.message, level: payload.level });
           break;
         }
@@ -174,13 +274,23 @@ export function AgentChatPane({
           break;
       }
     }
-    return out;
-  }, [events]);
+    if (!isActive) {
+      closeActiveDelta();
+    }
+    return out.filter((it) => it.kind !== "message" || it.text.trim().length > 0);
+  }, [events, isActive]);
+
+  const lastMessageLen =
+    items.length > 0 && items[items.length - 1].kind === "message"
+      ? (items[items.length - 1] as { text: string }).text.length
+      : 0;
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [items.length, isActive]);
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [items.length, lastMessageLen, isActive]);
 
   const latestAgentText = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
@@ -190,14 +300,17 @@ export function AgentChatPane({
     return "";
   }, [items]);
 
+  const isResumeMode = canResumeCheckpoint && !canControlActive;
+
   const handleSend = async () => {
     const text = input.trim();
-    if (!text || sending) return;
+    if (sending) return;
+    if (!isResumeMode && !text) return;
     setSending(true);
     setError(null);
     try {
-      if (canResumeCheckpoint && !canControlActive) {
-        await onResume(text);
+      if (isResumeMode) {
+        await onResume(text || undefined);
       } else {
         await onSteer(text);
       }
@@ -209,10 +322,27 @@ export function AgentChatPane({
     }
   };
 
+  const handleApprovalClick = async (requestId: string, approved: boolean) => {
+    if (resolvingIds.has(requestId)) return;
+    setError(null);
+    setResolvingIds((prev) => new Set(prev).add(requestId));
+    try {
+      await onResolveApproval(requestId, approved);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resolve approval");
+    } finally {
+      setResolvingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(requestId);
+        return next;
+      });
+    }
+  };
+
   const canSend =
     canWrite &&
-    (canControlActive || (canResumeCheckpoint && !canControlActive)) &&
-    input.trim().length > 0 &&
+    (canControlActive || isResumeMode) &&
+    (isResumeMode || input.trim().length > 0) &&
     !sending;
 
   const sendLabel = canControlActive ? "Steer" : "Resume";
@@ -262,7 +392,16 @@ export function AgentChatPane({
       </div>
 
       {/* Transcript */}
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      <div
+        ref={scrollRef}
+        aria-live="polite"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
+      >
         {items.length === 0 ? (
           <div className="flex h-full min-h-[16rem] flex-col items-center justify-center text-center">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900">
@@ -303,15 +442,19 @@ export function AgentChatPane({
                       text={item.text}
                       time={formatTimeShort(item.ts)}
                       seq={item.seq}
+                      isStreaming={item.isStreaming}
                     />
                   );
                 case "steering":
                   return (
                     <div key={`s-${item.seq}-${idx}`} className="flex items-center justify-center">
-                      <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-amber-500/30 bg-amber-950/50 px-3 py-1 text-[11px] text-amber-200">
+                      <div
+                        title={item.text}
+                        className="inline-flex max-w-full items-center gap-2 rounded-full border border-amber-500/30 bg-amber-950/50 px-3 py-1 text-[11px] text-amber-200"
+                      >
                         <Sparkles className="h-3 w-3 shrink-0 text-amber-400" />
-                        <span className="truncate">
-                          You steered: {item.text}
+                        <span className="break-words">
+                          {item.actorName ? `${item.actorName} steered:` : "Steered:"} {item.text}
                         </span>
                         <span className="shrink-0 font-mono text-[10px] text-amber-400/70">
                           #{item.seq}
@@ -323,6 +466,7 @@ export function AgentChatPane({
                   const stillPending = pendingApprovals.some(
                     (p) => p.requestId === item.requestId
                   );
+                  const resolving = resolvingIds.has(item.requestId);
                   return (
                     <div
                       key={`a-${item.seq}-${idx}`}
@@ -341,16 +485,18 @@ export function AgentChatPane({
                         <div className="flex shrink-0 items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onResolveApproval(item.requestId, true)}
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400"
+                            disabled={resolving}
+                            onClick={() => void handleApprovalClick(item.requestId, true)}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
                           >
                             <Check className="h-3 w-3" />
                             Approve
                           </button>
                           <button
                             type="button"
-                            onClick={() => onResolveApproval(item.requestId, false)}
-                            className="inline-flex items-center gap-1 rounded-md border border-rose-700/70 bg-rose-950/60 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/60"
+                            disabled={resolving}
+                            onClick={() => void handleApprovalClick(item.requestId, false)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-700/70 bg-rose-950/60 px-2 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/60 disabled:opacity-50"
                           >
                             <X className="h-3 w-3" />
                             Deny
@@ -436,6 +582,11 @@ export function AgentChatPane({
           >
             <input
               type="text"
+              aria-label={
+                canControlActive
+                  ? "Steer running agent"
+                  : "Optional follow-up instruction to resume from checkpoint"
+              }
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={
@@ -460,9 +611,13 @@ export function AgentChatPane({
           </form>
         ) : (
           <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-center text-xs text-zinc-500">
-            {isActive
-              ? "Waiting for the job to be active to send a message…"
-              : "This job is finished. Spin off a new job from the latest agent message above."}
+            {!canWrite
+              ? "Read-only access — you cannot steer or resume this job."
+              : isActive
+                ? status === "queued" || status === "provisioning"
+                  ? "Waiting for the job to start running…"
+                  : `Live steering is not supported for '${job.agent}' jobs.`
+                : "This job is finished. Spin off a new job from the latest agent message above."}
           </div>
         )}
         {error && <p className="mt-1.5 text-xs text-rose-400">{error}</p>}

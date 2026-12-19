@@ -101,6 +101,10 @@ pub struct NodeFleet {
     active_streams: RwLock<HashMap<Uuid, ActiveRemoteJobStream>>,
     active_ptys: RwLock<HashMap<Uuid, ActiveRemotePty>>,
     wait_notify: Arc<Notify>,
+    scheduler: RwLock<Option<Arc<crate::scheduler::FairJobScheduler>>>,
+    /// Exact submit-time `actor.username` keyed by `job_id` so dispatch-time node allowlist checks
+    /// use the exact same identity as submit-time validation (including synthetic/forge actors).
+    job_owner_usernames: RwLock<HashMap<Uuid, String>>,
 }
 
 impl NodeFleet {
@@ -127,7 +131,54 @@ impl NodeFleet {
             active_streams: RwLock::new(HashMap::new()),
             active_ptys: RwLock::new(HashMap::new()),
             wait_notify: Arc::new(Notify::new()),
+            scheduler: RwLock::new(None),
+            job_owner_usernames: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Attaches the job scheduler so live compute-node queue capacities automatically inform
+    /// dedicated-queue concurrency caps.
+    pub async fn attach_scheduler(&self, scheduler: Arc<crate::scheduler::FairJobScheduler>) {
+        *self.scheduler.write().await = Some(scheduler);
+        self.refresh_scheduler_queue_capacities().await;
+    }
+
+    pub async fn register_job_owner_username(&self, job_id: Uuid, username: String) {
+        let trimmed = username.trim();
+        if !trimmed.is_empty() {
+            self.job_owner_usernames
+                .write()
+                .await
+                .insert(job_id, trimmed.to_string());
+        }
+    }
+
+    pub async fn clear_job_owner_username(&self, job_id: Uuid) {
+        self.job_owner_usernames.write().await.remove(&job_id);
+    }
+
+    async fn refresh_scheduler_queue_capacities(&self) {
+        let maybe_sched = self.scheduler.read().await.clone();
+        let Some(sched) = maybe_sched else {
+            return;
+        };
+        let connected = self.connected.read().await;
+        let mut caps: HashMap<String, usize> = HashMap::new();
+        for node in connected.values() {
+            if node.draining {
+                continue;
+            }
+            let conc = node.max_concurrency.max(1) as usize;
+            for q in &node.assigned_queues {
+                if let Some(norm) = normalize_queue_name(q) {
+                    if norm != DEFAULT_QUEUE_NAME {
+                        *caps.entry(norm).or_insert(0) += conc;
+                    }
+                }
+            }
+        }
+        drop(connected);
+        sched.set_queue_node_capacities(caps);
     }
 
     pub fn settings(&self) -> &Arc<SettingsService> {
@@ -184,6 +235,7 @@ impl NodeFleet {
                 live.draining = updated.draining;
             }
         }
+        self.refresh_scheduler_queue_capacities().await;
         self.wait_notify.notify_waiters();
     }
 
@@ -836,6 +888,7 @@ impl NodeFleet {
                 prev.shutdown.cancel();
             }
         }
+        self.refresh_scheduler_queue_capacities().await;
         self.wait_notify.notify_waiters();
         info!(node_id = %node_id, node = %node_name, "compute node connected");
 
@@ -932,6 +985,7 @@ impl NodeFleet {
             ptys.retain(|_, p| p.node_id != node_id);
         }
 
+        self.refresh_scheduler_queue_capacities().await;
         info!(node_id = %node_id, node = %node_name, "compute node disconnected");
     }
 
@@ -1207,7 +1261,10 @@ impl HybridFleetRunner {
             Some(j) => (j.runner_tags, j.queue, j.created_by, j.created_by_name),
             None => (Vec::new(), None, None, None),
         };
+        let recorded_username = self.fleet.job_owner_usernames.read().await.get(&job_id).cloned();
         let username = if let Some(uid) = user_id {
+            // Fail closed on DB lookup error or missing user rather than falling back to
+            // a mutable display name.
             self.fleet
                 .store
                 .get_user(uid)
@@ -1215,9 +1272,8 @@ impl HybridFleetRunner {
                 .ok()
                 .flatten()
                 .map(|u| u.username)
-                .or(fallback_name)
         } else {
-            fallback_name
+            recorded_username.or(fallback_name)
         };
         let has_dedicated_queue = queue
             .as_deref()
