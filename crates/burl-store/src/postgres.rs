@@ -320,6 +320,8 @@ impl PostgresStore {
     }
 
     pub async fn create_job(&self, job: &Job) -> Result<()> {
+        let runner_tags_json =
+            serde_json::to_string(&job.runner_tags).unwrap_or_else(|_| "[]".into());
         sqlx::query(
             r#"
             INSERT INTO jobs (
@@ -329,7 +331,7 @@ impl PostgresStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
@@ -337,7 +339,7 @@ impl PostgresStore {
                 $16, $17, $18, $19, $20,
                 $21, $22, $23, $24,
                 $25, $26, $27, $28, $29,
-                $30, $31
+                $30, $31, $32, $33, $34
             )
             "#,
         )
@@ -372,6 +374,9 @@ impl PostgresStore {
         .bind(job.comparison_id.map(|u| u.to_string()))
         .bind(job.project_id.map(|u| u.to_string()))
         .bind(job.task_id.map(|u| u.to_string()))
+        .bind(&runner_tags_json)
+        .bind(job.assigned_node_id.map(|u| u.to_string()))
+        .bind(&job.assigned_node_name)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("postgres create_job failed: {e}")))?;
@@ -392,7 +397,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE id = $1
             "#,
@@ -416,7 +421,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -439,7 +444,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE comparison_id = $1
             ORDER BY created_at ASC
@@ -464,7 +469,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE project_id = $1
             ORDER BY created_at DESC
@@ -489,7 +494,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE task_id = $1
             ORDER BY created_at DESC
@@ -1069,6 +1074,20 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
             .ok()
             .flatten()
             .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        runner_tags: row
+            .try_get::<String, _>("runner_tags_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default(),
+        assigned_node_id: row
+            .try_get::<Option<String>, _>("assigned_node_id")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        assigned_node_name: row
+            .try_get::<Option<String>, _>("assigned_node_name")
+            .ok()
+            .flatten(),
     })
 }
 

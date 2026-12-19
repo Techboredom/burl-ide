@@ -1,3 +1,4 @@
+use crate::ldap::{test_ldap_connection, LdapConfig, LdapConfigPublic, LdapTestResult};
 use crate::redact::SecretRedactor;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -37,6 +38,7 @@ const NS_MCP_SERVERS: &str = "mcp_servers";
 const NS_KNOWLEDGE_SOURCES: &str = "knowledge_sources";
 const NS_RUNTIME_PLUGINS: &str = "runtime_plugins";
 const NS_SPEND_LIMITS: &str = "spend_limits";
+const NS_LDAP_CONFIG: &str = "ldap_config";
 
 /// AES-256-GCM authenticated encryption box for secrets stored in SQLite / PostgreSQL.
 pub struct SecretBox {
@@ -513,6 +515,7 @@ pub struct SettingsService {
     http: reqwest::Client,
     plugins_dir: Option<PathBuf>,
     allowed_roots: Vec<PathBuf>,
+    env_ldap: Option<LdapConfig>,
 }
 
 impl SettingsService {
@@ -537,6 +540,7 @@ impl SettingsService {
             http,
             plugins_dir: None,
             allowed_roots: Vec::new(),
+            env_ldap: None,
         };
         svc.register_all_secrets_into_redactor().await;
         Ok(svc)
@@ -549,6 +553,18 @@ impl SettingsService {
 
     pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.allowed_roots = roots;
+        self
+    }
+
+    pub fn with_env_ldap(mut self, cfg: Option<LdapConfig>) -> Self {
+        if let Some(ref c) = cfg {
+            if let Some(ref pw) = c.bind_password {
+                if !pw.is_empty() {
+                    self.redactor.register_secret(pw);
+                }
+            }
+        }
+        self.env_ldap = cfg;
         self
     }
 
@@ -585,6 +601,23 @@ impl SettingsService {
     /// Constant-time verification of a job-scoped ephemeral container-exec token.
     pub fn verify_job_exec_token(&self, job_id: Uuid, provided: &str) -> bool {
         let expected = self.derive_job_exec_token(job_id);
+        burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
+    }
+
+    /// Derives a job-scoped git bundle transfer token for remote compute nodes (`burl node`).
+    pub fn derive_job_bundle_token(&self, job_id: Uuid) -> String {
+        let tok = format!(
+            "burl_bndl_{}",
+            self.secret_box
+                .hmac_hex("burl-job-bundle-v1", &job_id.to_string())
+        );
+        self.redactor.register_secret(&tok);
+        tok
+    }
+
+    /// Constant-time verification of a job-scoped git bundle transfer token.
+    pub fn verify_job_bundle_token(&self, job_id: Uuid, provided: &str) -> bool {
+        let expected = self.derive_job_bundle_token(job_id);
         burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
     }
 
@@ -3011,6 +3044,281 @@ impl SettingsService {
         }
         Ok(env)
     }
+
+    // -----------------------------------------------------------------------
+    // LDAP Directory Authentication Settings
+    // -----------------------------------------------------------------------
+
+    /// Resolves the effective LDAP configuration (database setting overrides CLI/env fallback).
+    pub async fn resolve_ldap_config(&self) -> Result<(LdapConfig, &'static str)> {
+        if let Some(raw) = self.store.get_setting(NS_LDAP_CONFIG, "default").await? {
+            if let Ok(stored) = serde_json::from_str::<LdapConfigStored>(&raw) {
+                let bind_password = match stored.bind_password_enc.as_deref() {
+                    Some(enc) => Some(self.decrypt_secret_with_aad(enc, NS_LDAP_CONFIG, "default")?),
+                    None => None,
+                };
+                return Ok((
+                    LdapConfig {
+                        enabled: stored.enabled,
+                        url: stored.url,
+                        start_tls: stored.start_tls,
+                        insecure_skip_verify: stored.insecure_skip_verify,
+                        ca_cert_pem: stored.ca_cert_pem,
+                        bind_dn: stored.bind_dn,
+                        bind_password,
+                        user_base_dn: stored.user_base_dn,
+                        user_filter: stored.user_filter,
+                        user_dn_template: stored.user_dn_template,
+                        username_attr: stored.username_attr,
+                        display_name_attr: stored.display_name_attr,
+                        email_attr: stored.email_attr,
+                        group_attr: stored.group_attr,
+                        group_base_dn: stored.group_base_dn,
+                        group_filter: stored.group_filter,
+                        admin_groups: stored.admin_groups,
+                        operator_groups: stored.operator_groups,
+                        developer_groups: stored.developer_groups,
+                        approver_groups: stored.approver_groups,
+                        viewer_groups: stored.viewer_groups,
+                        default_role: stored.default_role,
+                    },
+                    "settings",
+                ));
+            }
+        }
+        if let Some(ref env_cfg) = self.env_ldap {
+            return Ok((env_cfg.clone(), "env"));
+        }
+        Ok((LdapConfig::default(), "none"))
+    }
+
+    pub async fn ldap_enabled(&self) -> bool {
+        self.resolve_ldap_config()
+            .await
+            .map(|(cfg, _)| cfg.is_usable())
+            .unwrap_or(false)
+    }
+
+    pub async fn get_ldap_config_public(&self) -> Result<LdapConfigPublic> {
+        let (cfg, source) = self.resolve_ldap_config().await?;
+        Ok(cfg.to_public(source))
+    }
+
+    pub async fn upsert_ldap_config(&self, req: UpsertLdapConfigRequest) -> Result<LdapConfigPublic> {
+        let (existing, _) = self.resolve_ldap_config().await?;
+        let merged = merge_ldap_request(&existing, req);
+        if merged.enabled {
+            let url = merged.url.trim();
+            if !(url.starts_with("ldap://") || url.starts_with("ldaps://")) {
+                return Err(BurlError::InvalidRequest(
+                    "LDAP URL must start with ldap:// or ldaps://".to_string(),
+                ));
+            }
+            if merged.user_base_dn.trim().is_empty()
+                && merged
+                    .user_dn_template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(BurlError::InvalidRequest(
+                    "LDAP requires either user_base_dn or user_dn_template".to_string(),
+                ));
+            }
+        }
+
+        let bind_password_enc = match merged.bind_password.as_deref().filter(|s| !s.is_empty()) {
+            Some(plain) => Some(self.encrypt_secret_with_aad(plain, NS_LDAP_CONFIG, "default")?),
+            None => None,
+        };
+        let stored = LdapConfigStored {
+            enabled: merged.enabled,
+            url: merged.url.clone(),
+            start_tls: merged.start_tls,
+            insecure_skip_verify: merged.insecure_skip_verify,
+            ca_cert_pem: merged.ca_cert_pem.clone(),
+            bind_dn: merged.bind_dn.clone(),
+            bind_password_enc,
+            user_base_dn: merged.user_base_dn.clone(),
+            user_filter: merged.user_filter.clone(),
+            user_dn_template: merged.user_dn_template.clone(),
+            username_attr: merged.username_attr.clone(),
+            display_name_attr: merged.display_name_attr.clone(),
+            email_attr: merged.email_attr.clone(),
+            group_attr: merged.group_attr.clone(),
+            group_base_dn: merged.group_base_dn.clone(),
+            group_filter: merged.group_filter.clone(),
+            admin_groups: merged.admin_groups.clone(),
+            operator_groups: merged.operator_groups.clone(),
+            developer_groups: merged.developer_groups.clone(),
+            approver_groups: merged.approver_groups.clone(),
+            viewer_groups: merged.viewer_groups.clone(),
+            default_role: merged.default_role,
+        };
+        let raw = serde_json::to_string(&stored)
+            .map_err(|e| BurlError::Store(format!("serialize ldap config failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_LDAP_CONFIG, "default", &raw)
+            .await?;
+        Ok(merged.to_public("settings"))
+    }
+
+    pub async fn test_ldap(
+        &self,
+        override_req: Option<UpsertLdapConfigRequest>,
+        test_username: Option<&str>,
+    ) -> Result<LdapTestResult> {
+        let (existing, _) = self.resolve_ldap_config().await?;
+        let mut cfg = match override_req {
+            Some(req) => merge_ldap_request(&existing, req),
+            None => existing,
+        };
+        cfg.enabled = true;
+        Ok(test_ldap_connection(&cfg, test_username).await)
+    }
+}
+
+fn clean_opt_str(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn clean_group_list(groups: Vec<String>) -> Vec<String> {
+    groups
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn merge_ldap_request(existing: &LdapConfig, req: UpsertLdapConfigRequest) -> LdapConfig {
+    let defaults = LdapConfig::default();
+    let bind_password = if req.clear_bind_password {
+        None
+    } else if let Some(pw) = req.bind_password.filter(|s| !s.is_empty()) {
+        Some(pw)
+    } else {
+        existing.bind_password.clone()
+    };
+    let ca_cert_pem = if req.clear_ca_cert {
+        None
+    } else if let Some(pem) = clean_opt_str(req.ca_cert_pem) {
+        Some(pem)
+    } else {
+        existing.ca_cert_pem.clone()
+    };
+
+    let non_empty_or = |val: String, fallback: String| -> String {
+        let t = val.trim();
+        if t.is_empty() {
+            fallback
+        } else {
+            t.to_string()
+        }
+    };
+
+    LdapConfig {
+        enabled: req.enabled,
+        url: req.url.trim().to_string(),
+        start_tls: req.start_tls,
+        insecure_skip_verify: req.insecure_skip_verify,
+        ca_cert_pem,
+        bind_dn: clean_opt_str(req.bind_dn),
+        bind_password,
+        user_base_dn: req.user_base_dn.trim().to_string(),
+        user_filter: non_empty_or(req.user_filter, defaults.user_filter),
+        user_dn_template: clean_opt_str(req.user_dn_template),
+        username_attr: non_empty_or(req.username_attr, defaults.username_attr),
+        display_name_attr: non_empty_or(req.display_name_attr, defaults.display_name_attr),
+        email_attr: non_empty_or(req.email_attr, defaults.email_attr),
+        group_attr: non_empty_or(req.group_attr, defaults.group_attr),
+        group_base_dn: clean_opt_str(req.group_base_dn),
+        group_filter: non_empty_or(req.group_filter, defaults.group_filter),
+        admin_groups: clean_group_list(req.admin_groups),
+        operator_groups: clean_group_list(req.operator_groups),
+        developer_groups: clean_group_list(req.developer_groups),
+        approver_groups: clean_group_list(req.approver_groups),
+        viewer_groups: clean_group_list(req.viewer_groups),
+        default_role: req.default_role.unwrap_or(existing.default_role),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LdapConfigStored {
+    enabled: bool,
+    url: String,
+    start_tls: bool,
+    insecure_skip_verify: bool,
+    ca_cert_pem: Option<String>,
+    bind_dn: Option<String>,
+    bind_password_enc: Option<String>,
+    user_base_dn: String,
+    user_filter: String,
+    user_dn_template: Option<String>,
+    username_attr: String,
+    display_name_attr: String,
+    email_attr: String,
+    group_attr: String,
+    group_base_dn: Option<String>,
+    group_filter: String,
+    admin_groups: Vec<String>,
+    operator_groups: Vec<String>,
+    developer_groups: Vec<String>,
+    approver_groups: Vec<String>,
+    viewer_groups: Vec<String>,
+    default_role: burl_core::Role,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertLdapConfigRequest {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub start_tls: bool,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    pub clear_ca_cert: bool,
+    #[serde(default)]
+    pub bind_dn: Option<String>,
+    #[serde(default)]
+    pub bind_password: Option<String>,
+    #[serde(default)]
+    pub clear_bind_password: bool,
+    #[serde(default)]
+    pub user_base_dn: String,
+    #[serde(default)]
+    pub user_filter: String,
+    #[serde(default)]
+    pub user_dn_template: Option<String>,
+    #[serde(default)]
+    pub username_attr: String,
+    #[serde(default)]
+    pub display_name_attr: String,
+    #[serde(default)]
+    pub email_attr: String,
+    #[serde(default)]
+    pub group_attr: String,
+    #[serde(default)]
+    pub group_base_dn: Option<String>,
+    #[serde(default)]
+    pub group_filter: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default)]
+    pub developer_groups: Vec<String>,
+    #[serde(default)]
+    pub approver_groups: Vec<String>,
+    #[serde(default)]
+    pub viewer_groups: Vec<String>,
+    #[serde(default)]
+    pub default_role: Option<burl_core::Role>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

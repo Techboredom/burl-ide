@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 14;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -845,6 +845,122 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         info!(version = 12, name = "0012_projects_and_tasks", "applied SQLite schema migration");
     }
 
+    if !applied.contains(&13) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 13 failed: {e}")))?;
+
+        let user_cols = sqlite_table_columns(&mut tx, "users").await?;
+        if !user_cols.contains("password_hash") {
+            sqlx::query("ALTER TABLE users ADD COLUMN password_hash TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 13 (users.password_hash) failed: {e}"))
+                })?;
+        }
+        if !user_cols.contains("auth_source") {
+            sqlx::query("ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 13 (users.auth_source) failed: {e}"))
+                })?;
+        }
+        if !user_cols.contains("ldap_dn") {
+            sqlx::query("ALTER TABLE users ADD COLUMN ldap_dn TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 13 (users.ldap_dn) failed: {e}"))
+                })?;
+        }
+
+        for stmt in [
+            "UPDATE users SET auth_source = 'oidc' WHERE oidc_subject IS NOT NULL AND auth_source = 'local';",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ldap_dn ON users(ldap_dn) WHERE ldap_dn IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(lower(email)) WHERE email IS NOT NULL;",
+        ] {
+            sqlx::query(stmt).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 13 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 13, "0013_local_passwords_and_ldap").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 13 failed: {e}")))?;
+        info!(version = 13, name = "0013_local_passwords_and_ldap", "applied SQLite schema migration");
+    }
+
+    if !applied.contains(&14) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 14 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("runner_tags_json") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN runner_tags_json TEXT NOT NULL DEFAULT '[]'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 14 (jobs.runner_tags_json) failed: {e}"))
+                })?;
+        }
+        if !job_cols.contains("assigned_node_id") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN assigned_node_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 14 (jobs.assigned_node_id) failed: {e}"))
+                })?;
+        }
+        if !job_cols.contains("assigned_node_name") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN assigned_node_name TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 14 (jobs.assigned_node_name) failed: {e}"))
+                })?;
+        }
+
+        for ddl in [
+            r#"
+            CREATE TABLE IF NOT EXISTS runner_nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL UNIQUE,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                executor TEXT NOT NULL DEFAULT 'local',
+                max_concurrency INTEGER NOT NULL DEFAULT 4,
+                draining INTEGER NOT NULL DEFAULT 0,
+                os TEXT,
+                arch TEXT,
+                hostname TEXT,
+                version TEXT,
+                container_cli TEXT,
+                available_agents_json TEXT NOT NULL DEFAULT '[]',
+                last_heartbeat_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_jobs_assigned_node ON jobs(assigned_node_id);",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("sqlite migration 14 failed: {e}"))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 14, "0014_remote_runner_nodes").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 14 failed: {e}")))?;
+        info!(version = 14, name = "0014_remote_runner_nodes", "applied SQLite schema migration");
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1437,6 +1553,58 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         }
         record_pg_migration(&mut tx, 12, "0012_projects_and_tasks").await?;
         info!(version = 12, name = "0012_projects_and_tasks", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&13) {
+        for ddl in [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_source TEXT NOT NULL DEFAULT 'local'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_dn TEXT",
+            "UPDATE users SET auth_source = 'oidc' WHERE oidc_subject IS NOT NULL AND auth_source = 'local'",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ldap_dn ON users(ldap_dn) WHERE ldap_dn IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(lower(email)) WHERE email IS NOT NULL",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 13 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 13, "0013_local_passwords_and_ldap").await?;
+        info!(version = 13, name = "0013_local_passwords_and_ldap", "applied PostgreSQL schema migration");
+    }
+
+    if !applied.contains(&14) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS runner_tags_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS assigned_node_id TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS assigned_node_name TEXT",
+            r#"
+            CREATE TABLE IF NOT EXISTS runner_nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL UNIQUE,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                executor TEXT NOT NULL DEFAULT 'local',
+                max_concurrency INTEGER NOT NULL DEFAULT 4,
+                draining BOOLEAN NOT NULL DEFAULT FALSE,
+                os TEXT,
+                arch TEXT,
+                hostname TEXT,
+                version TEXT,
+                container_cli TEXT,
+                available_agents_json TEXT NOT NULL DEFAULT '[]',
+                last_heartbeat_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            "#,
+            "CREATE INDEX IF NOT EXISTS idx_jobs_assigned_node ON jobs(assigned_node_id)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 14 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 14, "0014_remote_runner_nodes").await?;
+        info!(version = 14, name = "0014_remote_runner_nodes", "applied PostgreSQL schema migration");
     }
 
     tx.commit()

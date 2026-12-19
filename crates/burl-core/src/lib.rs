@@ -4,6 +4,7 @@ pub mod error;
 pub mod event;
 pub mod identity;
 pub mod job;
+pub mod node;
 pub mod pipeline;
 pub mod plugin;
 pub mod project;
@@ -35,6 +36,10 @@ pub use job::{
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
     Job, JobComparison, JobStatus, JobVisibility, PromoteWinnerRequest, ResumeJobRequest,
     RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
+};
+pub use node::{
+    node_matches_required_tags, normalize_runner_tags, CreateRunnerNodeRequest, NodeToServer,
+    RunnerNode, RunnerNodeRuntimeUpdate, RunnerNodeStatus, ServerToNode, UpdateRunnerNodeRequest,
 };
 pub use pipeline::{
     render_step_prompt, render_step_prompt_for_agent, starter_pipeline_templates,

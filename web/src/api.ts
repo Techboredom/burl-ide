@@ -16,6 +16,8 @@ import type {
   CreateProjectRequest,
   CreateProjectTaskRequest,
   CreatePushSubscriptionRequest,
+  CreateRunnerNodeRequest,
+  CreateRunnerNodeResponse,
   CreateUserRequest,
   CreateUserResponse,
   DiscoveredModel,
@@ -49,6 +51,7 @@ import type {
   PushSubscriptionsResponse,
   RepoSummary,
   Role,
+  RunnerNode,
   RuntimeConfigPublic,
   RuntimePluginDef,
   RuntimePluginPublic,
@@ -87,11 +90,15 @@ import type {
   ProviderAuthKind,
   StartProviderOAuthResponse,
   LaunchTaskJobRequest,
+  LdapConfigPublic,
+  LdapTestResult,
   UpdateProjectRequest,
   UpdateProjectTaskRequest,
+  UpdateRunnerNodeRequest,
   UploadProjectFilesRequest,
   UploadProjectFilesResponse,
   UpsertKnowledgeSourceRequest,
+  UpsertLdapConfigRequest,
   UpsertMcpServerRequest,
   UpsertPipelineRequest,
   UpsertPipelineResponse,
@@ -689,6 +696,18 @@ export const api = {
     });
     return res.user;
   },
+  passwordLogin: async (username: string, password: string): Promise<ActorContext> => {
+    const res = await apiFetch<{ user: ActorContext }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    return res.user;
+  },
+  changeMyPassword: (current_password: string, new_password: string) =>
+    apiFetch<{ ok: boolean }>("/api/v1/me/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
   logout: () =>
     apiFetch<{ ok: boolean }>("/api/v1/auth/logout", {
       method: "POST",
@@ -753,6 +772,44 @@ export const api = {
       }
     );
     return res.user;
+  },
+  adminSetUserPassword: async (
+    id: string,
+    payload: { password?: string; clear?: boolean }
+  ): Promise<UserRecord> => {
+    const res = await apiFetch<{ user: UserRecord }>(
+      `/api/v1/users/${encodeURIComponent(id)}/password`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }
+    );
+    return res.user;
+  },
+  deleteUser: (id: string) =>
+    apiFetch<void>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  getLdapSettings: async (): Promise<LdapConfigPublic> => {
+    const res = await apiFetch<{ ldap: LdapConfigPublic }>("/api/v1/settings/ldap");
+    return res.ldap;
+  },
+  upsertLdapSettings: async (req: UpsertLdapConfigRequest): Promise<LdapConfigPublic> => {
+    const res = await apiFetch<{ ldap: LdapConfigPublic }>("/api/v1/settings/ldap", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    });
+    return res.ldap;
+  },
+  testLdapSettings: async (req: {
+    config?: UpsertLdapConfigRequest;
+    test_username?: string;
+  }): Promise<LdapTestResult> => {
+    const res = await apiFetch<{ result: LdapTestResult }>("/api/v1/settings/ldap/test", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return res.result;
   },
   listControlPlaneAuditEvents: async (params?: {
     action?: string;
@@ -1182,4 +1239,26 @@ export const api = {
         body: JSON.stringify(req),
       }
     ),
+
+  // --- Remote Compute Nodes (`burl node`) ---
+  listRunnerNodes: async (): Promise<RunnerNode[]> => {
+    const res = await apiFetch<{ nodes: RunnerNode[] }>("/api/v1/nodes");
+    return res.nodes;
+  },
+  createRunnerNode: (req: CreateRunnerNodeRequest): Promise<CreateRunnerNodeResponse> =>
+    apiFetch<CreateRunnerNodeResponse>("/api/v1/nodes", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  updateRunnerNode: async (id: string, req: UpdateRunnerNodeRequest): Promise<RunnerNode> => {
+    const res = await apiFetch<{ node: RunnerNode }>(`/api/v1/nodes/${enc(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    });
+    return res.node;
+  },
+  deleteRunnerNode: (id: string): Promise<{ deleted: boolean; id: string }> =>
+    apiFetch<{ deleted: boolean; id: string }>(`/api/v1/nodes/${enc(id)}`, {
+      method: "DELETE",
+    }),
 };

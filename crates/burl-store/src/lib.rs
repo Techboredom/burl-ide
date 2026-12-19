@@ -3,6 +3,7 @@ mod audit;
 mod comparisons;
 mod identity;
 mod migrations;
+mod nodes;
 mod pipelines;
 mod postgres;
 mod projects;
@@ -17,8 +18,9 @@ use burl_core::{
     JobEvent,
     JobFileChange, JobStatus, JobVisibility, NewCommandRun, NewControlPlaneAuditEvent,
     NewFileChange, NoticeLevel, Pipeline, PipelineArtifact, PipelineRun, PipelineRunStatus,
-    PipelineStepRun, Project, ProjectTask, Result, Role, SessionRecord, TurnCheckpointInfo,
-    UsageAnalyticsBuckets, User, UserJobTemplate,
+    PipelineStepRun, Project, ProjectTask, Result, Role, RunnerNode, RunnerNodeRuntimeUpdate,
+    SessionRecord, TurnCheckpointInfo, UpdateRunnerNodeRequest, UsageAnalyticsBuckets, User,
+    UserJobTemplate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -674,10 +676,196 @@ impl JobStore {
         }
     }
 
+    pub async fn create_runner_node(&self, node: &RunnerNode, token_hash: &str) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_create_runner_node(&s.pool, node, token_hash).await,
+            Self::Postgres(p) => nodes::pg_create_runner_node(p.pool(), node, token_hash).await,
+        }
+    }
+
+    pub async fn list_runner_nodes(&self) -> Result<Vec<RunnerNode>> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_list_runner_nodes(&s.pool).await,
+            Self::Postgres(p) => nodes::pg_list_runner_nodes(p.pool()).await,
+        }
+    }
+
+    pub async fn get_runner_node(&self, id: Uuid) -> Result<Option<RunnerNode>> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_get_runner_node(&s.pool, id).await,
+            Self::Postgres(p) => nodes::pg_get_runner_node(p.pool(), id).await,
+        }
+    }
+
+    pub async fn resolve_runner_node_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<RunnerNode>> {
+        match self {
+            Self::Sqlite(s) => {
+                nodes::sqlite_resolve_runner_node_by_token_hash(&s.pool, token_hash).await
+            }
+            Self::Postgres(p) => {
+                nodes::pg_resolve_runner_node_by_token_hash(p.pool(), token_hash).await
+            }
+        }
+    }
+
+    pub async fn update_runner_node(
+        &self,
+        id: Uuid,
+        req: &UpdateRunnerNodeRequest,
+    ) -> Result<RunnerNode> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_update_runner_node(&s.pool, id, req).await,
+            Self::Postgres(p) => nodes::pg_update_runner_node(p.pool(), id, req).await,
+        }
+    }
+
+    pub async fn update_runner_node_runtime(
+        &self,
+        id: Uuid,
+        rt: &RunnerNodeRuntimeUpdate,
+    ) -> Result<RunnerNode> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_update_runner_node_runtime(&s.pool, id, rt).await,
+            Self::Postgres(p) => nodes::pg_update_runner_node_runtime(p.pool(), id, rt).await,
+        }
+    }
+
+    pub async fn touch_runner_node_heartbeat(&self, id: Uuid) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_touch_runner_node_heartbeat(&s.pool, id).await,
+            Self::Postgres(p) => nodes::pg_touch_runner_node_heartbeat(p.pool(), id).await,
+        }
+    }
+
+    pub async fn delete_runner_node(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => nodes::sqlite_delete_runner_node(&s.pool, id).await,
+            Self::Postgres(p) => nodes::pg_delete_runner_node(p.pool(), id).await,
+        }
+    }
+
+    pub async fn set_job_assigned_node(
+        &self,
+        job_id: Uuid,
+        node_id: Option<Uuid>,
+        node_name: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => {
+                nodes::sqlite_set_job_assigned_node(&s.pool, job_id, node_id, node_name).await
+            }
+            Self::Postgres(p) => {
+                nodes::pg_set_job_assigned_node(p.pool(), job_id, node_id, node_name).await
+            }
+        }
+    }
+
     pub async fn create_user(&self, user: &User) -> Result<()> {
         match self {
             Self::Sqlite(s) => identity::sqlite_create_user(&s.pool, user).await,
             Self::Postgres(p) => identity::pg_create_user(p.pool(), user).await,
+        }
+    }
+
+    pub async fn create_user_with_password(
+        &self,
+        user: &User,
+        password_hash: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => {
+                identity::sqlite_create_user_with_password(&s.pool, user, password_hash).await
+            }
+            Self::Postgres(p) => {
+                identity::pg_create_user_with_password(p.pool(), user, password_hash).await
+            }
+        }
+    }
+
+    pub async fn get_user_credentials(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<(User, Option<String>)>> {
+        match self {
+            Self::Sqlite(s) => identity::sqlite_get_user_credentials(&s.pool, identifier).await,
+            Self::Postgres(p) => identity::pg_get_user_credentials(p.pool(), identifier).await,
+        }
+    }
+
+    pub async fn set_user_password_hash(
+        &self,
+        id: Uuid,
+        password_hash: Option<&str>,
+    ) -> Result<User> {
+        match self {
+            Self::Sqlite(s) => {
+                identity::sqlite_set_user_password_hash(&s.pool, id, password_hash).await
+            }
+            Self::Postgres(p) => {
+                identity::pg_set_user_password_hash(p.pool(), id, password_hash).await
+            }
+        }
+    }
+
+    pub async fn touch_user_last_login(&self, id: Uuid) -> Result<()> {
+        match self {
+            Self::Sqlite(s) => identity::sqlite_touch_user_last_login(&s.pool, id).await,
+            Self::Postgres(p) => identity::pg_touch_user_last_login(p.pool(), id).await,
+        }
+    }
+
+    pub async fn delete_user(&self, id: Uuid) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => identity::sqlite_delete_user(&s.pool, id).await,
+            Self::Postgres(p) => identity::pg_delete_user(p.pool(), id).await,
+        }
+    }
+
+    pub async fn has_password_users(&self) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => identity::sqlite_has_password_users(&s.pool).await,
+            Self::Postgres(p) => identity::pg_has_password_users(p.pool()).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_ldap_user(
+        &self,
+        ldap_dn: &str,
+        preferred_username: &str,
+        display_name: &str,
+        email: Option<&str>,
+        mapped_role: Option<Role>,
+        default_role: Role,
+    ) -> Result<User> {
+        match self {
+            Self::Sqlite(s) => {
+                identity::sqlite_upsert_ldap_user(
+                    &s.pool,
+                    ldap_dn,
+                    preferred_username,
+                    display_name,
+                    email,
+                    mapped_role,
+                    default_role,
+                )
+                .await
+            }
+            Self::Postgres(p) => {
+                identity::pg_upsert_ldap_user(
+                    p.pool(),
+                    ldap_dn,
+                    preferred_username,
+                    display_name,
+                    email,
+                    mapped_role,
+                    default_role,
+                )
+                .await
+            }
         }
     }
 
@@ -1202,6 +1390,8 @@ impl SqliteStore {
     }
 
     pub async fn create_job(&self, job: &Job) -> Result<()> {
+        let runner_tags_json =
+            serde_json::to_string(&job.runner_tags).unwrap_or_else(|_| "[]".into());
         sqlx::query(
             r#"
             INSERT INTO jobs (
@@ -1211,7 +1401,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -1219,7 +1409,7 @@ impl SqliteStore {
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24,
                 ?25, ?26, ?27, ?28, ?29,
-                ?30, ?31
+                ?30, ?31, ?32, ?33, ?34
             )
             "#,
         )
@@ -1254,6 +1444,9 @@ impl SqliteStore {
         .bind(job.comparison_id.map(|u| u.to_string()))
         .bind(job.project_id.map(|u| u.to_string()))
         .bind(job.task_id.map(|u| u.to_string()))
+        .bind(&runner_tags_json)
+        .bind(job.assigned_node_id.map(|u| u.to_string()))
+        .bind(&job.assigned_node_name)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -1272,7 +1465,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1296,7 +1489,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1319,7 +1512,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE comparison_id = ?1
             ORDER BY created_at ASC
@@ -1344,7 +1537,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE project_id = ?1
             ORDER BY created_at DESC
@@ -1369,7 +1562,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id
+                project_id, task_id, runner_tags_json, assigned_node_id, assigned_node_name
             FROM jobs
             WHERE task_id = ?1
             ORDER BY created_at DESC
@@ -1934,6 +2127,20 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .ok()
             .flatten()
             .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        runner_tags: row
+            .try_get::<String, _>("runner_tags_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default(),
+        assigned_node_id: row
+            .try_get::<Option<String>, _>("assigned_node_id")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        assigned_node_name: row
+            .try_get::<Option<String>, _>("assigned_node_name")
+            .ok()
+            .flatten(),
     })
 }
 
@@ -2017,6 +2224,9 @@ mod tests {
             comparison_id: None,
             project_id: None,
             task_id: None,
+            runner_tags: Vec::new(),
+            assigned_node_id: None,
+            assigned_node_name: None,
         }
     }
 
@@ -2816,6 +3026,187 @@ steps:
         let reloaded_job = store.get_job(job.id).await.unwrap().unwrap();
         assert_eq!(reloaded_job.project_id, None);
         assert_eq!(reloaded_job.task_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_local_password_and_ldap_users_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("burl-ldap-local-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("burl.db");
+        let store = JobStore::connect_sqlite(&path).await.unwrap();
+
+        assert!(!store.has_password_users().await.unwrap());
+
+        let local_user = User {
+            id: Uuid::new_v4(),
+            username: "alice".to_string(),
+            display_name: "Alice Local".to_string(),
+            email: Some("alice@example.com".to_string()),
+            avatar_url: None,
+            role: Role::Admin,
+            auth_source: "local".to_string(),
+            oidc_subject: None,
+            oidc_issuer: None,
+            ldap_dn: None,
+            has_password: true,
+            disabled: false,
+            created_at: Utc::now(),
+            last_login_at: None,
+        };
+        store
+            .create_user_with_password(&local_user, Some("$pbkdf2-sha256$i=600000$salt$hash"))
+            .await
+            .unwrap();
+        assert!(store.has_password_users().await.unwrap());
+
+        let (by_email, hash) = store
+            .get_user_credentials("ALICE@EXAMPLE.COM")
+            .await
+            .unwrap()
+            .expect("lookup by email");
+        assert_eq!(by_email.id, local_user.id);
+        assert!(by_email.has_password);
+        assert_eq!(by_email.auth_source, "local");
+        assert_eq!(hash.as_deref(), Some("$pbkdf2-sha256$i=600000$salt$hash"));
+
+        let cleared = store.set_user_password_hash(local_user.id, None).await.unwrap();
+        assert!(!cleared.has_password);
+        assert!(!store.has_password_users().await.unwrap());
+
+        let ldap_user = store
+            .upsert_ldap_user(
+                "uid=bob,ou=people,dc=example,dc=com",
+                "bob",
+                "Bob LDAP",
+                Some("bob@example.com"),
+                Some(Role::Operator),
+                Role::Developer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ldap_user.auth_source, "ldap");
+        assert_eq!(ldap_user.role, Role::Operator);
+        assert_eq!(
+            ldap_user.ldap_dn.as_deref(),
+            Some("uid=bob,ou=people,dc=example,dc=com")
+        );
+
+        // Subsequent LDAP login updates role/display_name in place without duplicating user
+        let ldap_updated = store
+            .upsert_ldap_user(
+                "UID=bob,OU=people,DC=example,DC=com",
+                "bob",
+                "Bob Updated",
+                Some("bob2@example.com"),
+                Some(Role::Admin),
+                Role::Developer,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ldap_updated.id, ldap_user.id);
+        assert_eq!(ldap_updated.role, Role::Admin);
+        assert_eq!(ldap_updated.display_name, "Bob Updated");
+
+        assert!(store.delete_user(ldap_user.id).await.unwrap());
+        assert!(store.get_user(ldap_user.id).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_runner_nodes_crud_and_job_assignment_persist() {
+        let dir = std::env::temp_dir().join(format!("burl-store-nodes-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = JobStore::connect_sqlite(&dir.join("burl.db")).await.unwrap();
+
+        let node_id = Uuid::new_v4();
+        let node = burl_core::RunnerNode {
+            id: node_id,
+            name: "gpu-box-01".into(),
+            token_prefix: "burl_node_ab".into(),
+            tags: vec!["gpu".into(), "linux".into()],
+            executor: "local".into(),
+            max_concurrency: 6,
+            draining: false,
+            status: burl_core::RunnerNodeStatus::Offline,
+            active_jobs: 0,
+            os: None,
+            arch: None,
+            hostname: None,
+            version: None,
+            container_cli: None,
+            available_agents: Vec::new(),
+            last_heartbeat_at: None,
+            created_at: Utc::now(),
+        };
+        store
+            .create_runner_node(&node, "hash-abc123")
+            .await
+            .unwrap();
+        assert_eq!(node.name, "gpu-box-01");
+        assert_eq!(node.tags, vec!["gpu", "linux"]);
+        assert_eq!(node.max_concurrency, 6);
+        assert!(!node.draining);
+
+        let resolved = store
+            .resolve_runner_node_by_token_hash("hash-abc123")
+            .await
+            .unwrap()
+            .expect("node resolved by token hash");
+        assert_eq!(resolved.id, node_id);
+
+        let updated = store
+            .update_runner_node_runtime(
+                node_id,
+                &burl_core::RunnerNodeRuntimeUpdate {
+                    executor: "docker".into(),
+                    os: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    hostname: Some("gpu-host".into()),
+                    version: Some("1.6.0".into()),
+                    container_cli: Some("docker".into()),
+                    available_agents: vec!["native".into(), "claude".into()],
+                    tags: Some(vec!["gpu".into(), "linux".into(), "docker".into()]),
+                    max_concurrency: Some(8),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.executor, "docker");
+        assert_eq!(updated.container_cli.as_deref(), Some("docker"));
+        assert_eq!(updated.max_concurrency, 8);
+        assert!(updated.tags.contains(&"docker".to_string()));
+
+        let drained = store
+            .update_runner_node(
+                node_id,
+                &burl_core::UpdateRunnerNodeRequest {
+                    name: None,
+                    tags: None,
+                    max_concurrency: None,
+                    draining: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(drained.draining);
+
+        let mut job = make_job(JobStatus::Queued, Utc::now(), None);
+        job.runner_tags = vec!["gpu".into(), "linux".into()];
+        store.create_job(&job).await.unwrap();
+        store
+            .set_job_assigned_node(job.id, Some(node_id), Some("gpu-box-01"))
+            .await
+            .unwrap();
+        let loaded = store.get_job(job.id).await.unwrap().unwrap();
+        assert_eq!(loaded.runner_tags, vec!["gpu", "linux"]);
+        assert_eq!(loaded.assigned_node_id, Some(node_id));
+        assert_eq!(loaded.assigned_node_name.as_deref(), Some("gpu-box-01"));
+
+        assert!(store.delete_runner_node(node_id).await.unwrap());
+        assert!(store.get_runner_node(node_id).await.unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

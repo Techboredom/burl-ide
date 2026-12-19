@@ -39,6 +39,127 @@ pub fn hash_token(raw: &str) -> String {
     sha256_hex(raw.as_bytes())
 }
 
+const PASSWORD_MIN_LEN: usize = 8;
+const PASSWORD_MAX_LEN: usize = 256;
+const PBKDF2_ITERATIONS: u32 = 600_000;
+const PBKDF2_SALT_LEN: usize = 16;
+const PBKDF2_HASH_LEN: usize = 32;
+
+/// Validates basic password policy bounds (length 8..=256, non-whitespace-only, no NUL bytes).
+pub fn validate_password_strength(password: &str) -> Result<()> {
+    if password.len() < PASSWORD_MIN_LEN {
+        return Err(BurlError::InvalidRequest(format!(
+            "password must be at least {PASSWORD_MIN_LEN} characters long"
+        )));
+    }
+    if password.len() > PASSWORD_MAX_LEN {
+        return Err(BurlError::InvalidRequest(format!(
+            "password must be at most {PASSWORD_MAX_LEN} characters long"
+        )));
+    }
+    if password.trim().is_empty() || password.contains('\0') {
+        return Err(BurlError::InvalidRequest(
+            "password contains invalid characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hashes a password with PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte CSPRNG salt).
+/// Encoded as `$pbkdf2-sha256$i=<iters>$<salt_b64>$<hash_b64>`.
+pub fn hash_password(password: &str) -> Result<String> {
+    validate_password_strength(password)?;
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; PBKDF2_SALT_LEN];
+    rng.fill(&mut salt)
+        .map_err(|_| BurlError::Store("RNG failure generating password salt".into()))?;
+    let mut out = [0u8; PBKDF2_HASH_LEN];
+    let iters = std::num::NonZeroU32::new(PBKDF2_ITERATIONS)
+        .expect("PBKDF2_ITERATIONS is non-zero");
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        password.as_bytes(),
+        &mut out,
+    );
+    Ok(format!(
+        "$pbkdf2-sha256$i={PBKDF2_ITERATIONS}${}${}",
+        URL_SAFE_NO_PAD.encode(salt),
+        URL_SAFE_NO_PAD.encode(out)
+    ))
+}
+
+/// Verifies a plaintext password against a stored PBKDF2-HMAC-SHA256 hash in constant time.
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    if password.is_empty() || password.len() > PASSWORD_MAX_LEN {
+        return false;
+    }
+    let parts: Vec<&str> = encoded.split('$').collect();
+    // Expect ["", "pbkdf2-sha256", "i=<N>", "<salt>", "<hash>"]
+    if parts.len() != 5 || !parts[0].is_empty() || parts[1] != "pbkdf2-sha256" {
+        return false;
+    }
+    let Some(iters_str) = parts[2].strip_prefix("i=") else {
+        return false;
+    };
+    let Ok(iters_raw) = iters_str.parse::<u32>() else {
+        return false;
+    };
+    let Some(iters) = std::num::NonZeroU32::new(iters_raw).filter(|v| v.get() >= 10_000) else {
+        return false;
+    };
+    let Ok(salt) = URL_SAFE_NO_PAD.decode(parts[3]) else {
+        return false;
+    };
+    let Ok(expected) = URL_SAFE_NO_PAD.decode(parts[4]) else {
+        return false;
+    };
+    if salt.len() < 8 || expected.len() != PBKDF2_HASH_LEN {
+        return false;
+    }
+    ring::pbkdf2::verify(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        password.as_bytes(),
+        &expected,
+    )
+    .is_ok()
+}
+
+/// Runs a dummy PBKDF2 derivation to equalize login latency when a username does not exist.
+pub fn verify_password_dummy(password: &str) {
+    let salt = [0x42u8; PBKDF2_SALT_LEN];
+    let mut out = [0u8; PBKDF2_HASH_LEN];
+    let iters = std::num::NonZeroU32::new(PBKDF2_ITERATIONS)
+        .expect("PBKDF2_ITERATIONS is non-zero");
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        password.as_bytes(),
+        &mut out,
+    );
+    std::hint::black_box(out);
+}
+
+pub async fn hash_password_async(password: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| BurlError::Store(format!("password hash task failed: {e}")))?
+}
+
+pub async fn verify_password_async(password: String, encoded: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
+        .await
+        .unwrap_or(false)
+}
+
+pub async fn verify_password_dummy_async(password: String) {
+    let _ = tokio::task::spawn_blocking(move || verify_password_dummy(&password)).await;
+}
+
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else { continue };
@@ -235,4 +356,24 @@ fn snapshot_room(room: &JobPresenceRoom) -> Vec<PresenceParticipant> {
     let mut list: Vec<PresenceParticipant> = room.participants.values().cloned().collect();
     list.sort_by_key(|p| p.connected_at);
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_and_verifies_passwords_with_pbkdf2() {
+        assert!(hash_password("short").is_err());
+        let h1 = hash_password("correct-horse-battery-staple").expect("hash 1");
+        let h2 = hash_password("correct-horse-battery-staple").expect("hash 2");
+        // Unique random salts produce distinct hashes
+        assert_ne!(h1, h2);
+        assert!(h1.starts_with("$pbkdf2-sha256$i=600000$"));
+        assert!(verify_password("correct-horse-battery-staple", &h1));
+        assert!(verify_password("correct-horse-battery-staple", &h2));
+        assert!(!verify_password("wrong-password-123", &h1));
+        assert!(!verify_password("", &h1));
+        assert!(!verify_password("correct-horse-battery-staple", "not-a-valid-hash"));
+    }
 }

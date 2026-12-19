@@ -2608,6 +2608,9 @@ mod tests {
             comparison_id: None,
             project_id: None,
             task_id: None,
+            runner_tags: Vec::new(),
+            assigned_node_id: None,
+            assigned_node_name: None,
         }
     }
 

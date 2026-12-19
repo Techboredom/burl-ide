@@ -1,6 +1,7 @@
 mod auth;
 mod jobs;
 mod middleware;
+mod nodes;
 mod pipelines;
 mod preview;
 mod projects;
@@ -61,6 +62,8 @@ pub struct AppState {
     pub allowed_origins: Arc<Vec<String>>,
     pub is_loopback_bind: bool,
     pub oidc: Option<Arc<OidcService>>,
+    pub local_auth_enabled: bool,
+    pub password_auth_active: Arc<AtomicBool>,
     pub presence: PresenceTracker,
     pub public_url: Option<String>,
     pub session_ttl_secs: i64,
@@ -72,11 +75,16 @@ pub struct AppState {
     pub preview_tickets: Arc<PreviewTicketStore>,
     pub lsp_semaphore: Arc<tokio::sync::Semaphore>,
     pub webpush: Arc<WebPushService>,
+    pub node_fleet: Arc<crate::nodes::NodeFleet>,
 }
 
 impl AppState {
     pub fn auth_required(&self) -> bool {
-        self.auth_token.is_some() || self.trusted_auth_header.is_some() || self.oidc.is_some()
+        self.auth_token.is_some()
+            || self.trusted_auth_header.is_some()
+            || self.oidc.is_some()
+            || self.local_auth_enabled
+            || self.password_auth_active.load(Ordering::Relaxed)
     }
 }
 
@@ -167,6 +175,7 @@ pub fn router(state: AppState) -> Router {
     let auth_public = Router::new()
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/auth/login", post(auth::password_login))
         .route("/auth/token-login", post(auth::token_login))
         .route("/auth/logout", post(auth::logout))
         .route(
@@ -182,6 +191,13 @@ pub fn router(state: AppState) -> Router {
             "/worker/jobs/{id}/container-exec",
             post(ws::worker_container_exec),
         )
+        .route("/nodes/connect", get(nodes::node_connect_ws))
+        .route(
+            "/nodes/jobs/{id}/bundle",
+            get(nodes::download_job_bundle)
+                .post(nodes::upload_job_bundle)
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .route_layer(axum_middleware::from_fn_with_state(
             state.clone(),
             auth_rate_limit_middleware,
@@ -190,6 +206,7 @@ pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/info", get(server_info))
         .route("/me", get(auth::get_me))
+        .route("/me/password", post(auth::change_my_password))
         .route(
             "/me/tokens",
             get(auth::list_my_tokens).post(auth::create_my_token),
@@ -213,8 +230,20 @@ pub fn router(state: AppState) -> Router {
             delete(auth::delete_my_push_subscription),
         )
         .route("/users", get(auth::list_users).post(auth::create_user))
+        .route("/users/{id}", delete(auth::delete_user))
         .route("/users/{id}/role", patch(auth::update_user_role))
+        .route("/users/{id}/password", put(auth::admin_set_user_password))
+        .route(
+            "/settings/ldap",
+            get(auth::get_ldap_settings).put(auth::upsert_ldap_settings),
+        )
+        .route("/settings/ldap/test", post(auth::test_ldap_settings))
         .route("/audit/events", get(auth::list_control_plane_audit_events))
+        .route("/nodes", get(nodes::list_nodes).post(nodes::create_node))
+        .route(
+            "/nodes/{id}",
+            patch(nodes::update_node).delete(nodes::delete_node),
+        )
         .route("/notifications/test", post(test_notifications))
         .route("/agents", get(list_agents))
         .route("/jobs", get(jobs::list_jobs).post(jobs::create_job))
@@ -679,6 +708,9 @@ struct HealthResponse {
     oidc_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc_provider_name: Option<String>,
+    local_auth_enabled: bool,
+    ldap_enabled: bool,
+    password_login_enabled: bool,
     db_ok: bool,
     shutting_down: bool,
 }
@@ -699,6 +731,21 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    let ldap_enabled = if db_ok {
+        state.settings.ldap_enabled().await
+    } else {
+        false
+    };
+    let has_pw_users = if db_ok {
+        state.manager.store().has_password_users().await.unwrap_or(false)
+    } else {
+        false
+    };
+    let local_auth_enabled = state.local_auth_enabled || has_pw_users;
+    let password_login_enabled = local_auth_enabled || ldap_enabled;
+    if password_login_enabled {
+        state.password_auth_active.store(true, Ordering::Relaxed);
+    }
     (
         code,
         Json(HealthResponse {
@@ -710,6 +757,9 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthRespon
                 .oidc
                 .as_ref()
                 .map(|o| o.config().provider_name.clone()),
+            local_auth_enabled,
+            ldap_enabled,
+            password_login_enabled,
             db_ok,
             shutting_down,
         }),
@@ -805,6 +855,9 @@ struct ServerInfoResponse {
     oidc_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc_provider_name: Option<String>,
+    local_auth_enabled: bool,
+    ldap_enabled: bool,
+    password_login_enabled: bool,
     artifact_storage_kind: &'static str,
     preview_enabled: bool,
     preview_isolation_mode: &'static str,
@@ -812,6 +865,7 @@ struct ServerInfoResponse {
     preview_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview_port: Option<u16>,
+    connected_nodes: usize,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -823,6 +877,10 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         .ok()
         .and_then(|v| v.last().map(|m| m.version))
         .unwrap_or(LATEST_SCHEMA_VERSION);
+
+    let ldap_enabled = state.settings.ldap_enabled().await;
+    let has_pw_users = state.manager.store().has_password_users().await.unwrap_or(false);
+    let local_auth_enabled = state.local_auth_enabled || has_pw_users;
 
     Json(ServerInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
@@ -847,11 +905,15 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
             .oidc
             .as_ref()
             .map(|o| o.config().provider_name.clone()),
+        local_auth_enabled,
+        ldap_enabled,
+        password_login_enabled: local_auth_enabled || ldap_enabled,
         artifact_storage_kind: state.pipelines.artifacts().storage_kind().as_str(),
         preview_enabled: state.preview_policy.enabled,
         preview_isolation_mode: state.preview_policy.isolation_mode(),
         preview_domain: state.preview_policy.preview_domain.clone(),
         preview_port: state.preview_policy.preview_port,
+        connected_nodes: state.node_fleet.connected_node_count().await,
     })
 }
 
@@ -1036,8 +1098,11 @@ mod tests {
             email: None,
             avatar_url: None,
             role: Role::Admin,
+            auth_source: "local".to_string(),
             oidc_subject: None,
             oidc_issuer: None,
+            ldap_dn: None,
+            has_password: false,
             disabled: false,
             created_at: Utc::now(),
             last_login_at: None,

@@ -85,6 +85,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_cost_usd: Option<f64>,
 
+    /// Optional runner node tag requirements (repeatable or comma-separated, e.g. `--tag gpu --tag linux` or `--tag node:gpu-01`)
+    #[arg(long = "tag", value_delimiter = ',')]
+    pub tags: Vec<String>,
+
     /// Stream live logs until the job reaches a terminal state
     #[arg(short, long, default_value_t = false)]
     pub follow: bool,
@@ -641,6 +645,7 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         visibility: burl_core::JobVisibility::Shared,
         project_id: args.project,
         task_id: args.task,
+        runner_tags: args.tags,
     };
 
     let job = client.create_job(&req).await?;
@@ -1409,6 +1414,9 @@ mod tests {
             comparison_id: None,
             project_id: None,
             task_id: None,
+            runner_tags: Vec::new(),
+            assigned_node_id: None,
+            assigned_node_name: None,
         }
     }
 

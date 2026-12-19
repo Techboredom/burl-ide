@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -48,6 +49,7 @@ import { formatKeyValueLines, parseExtraArgs, parseKeyValueLines } from "../util
 import { DEFAULT_TEMPLATES, type JobTemplate } from "../utils/templates";
 import { ApiTokensTab } from "./ApiTokensTab";
 import { BurlLockup } from "./BurlBrand";
+import { ComputeNodesTab } from "./ComputeNodesTab";
 import { ForgeIntegrationsTab } from "./ForgeIntegrationsTab";
 import { KnowledgeAndMcpTab } from "./KnowledgeAndMcpTab";
 import { ProviderAccountsTab } from "./ProviderAccountsTab";
@@ -55,7 +57,7 @@ import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 import { WebPushAndPwaSection } from "./WebPushAndPwaSection";
 
-export type SettingsTab = "general" | "tokens" | "team" | "providers" | "accounts" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
+export type SettingsTab = "general" | "tokens" | "team" | "nodes" | "providers" | "accounts" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
 
 interface Props {
   open: boolean;
@@ -745,6 +747,7 @@ export function SettingsDrawer({
               ["general", "General", Settings, true],
               ["tokens", "API Tokens", KeyRound, true],
               ["team", "Team & Audit", Users, canManageSystem],
+              ["nodes", "Compute Nodes", Server, true],
               ["providers", "Providers", Cpu, true],
               ["accounts", "Accounts", LogIn, true],
               ["runtimes", "Runtimes", Terminal, true],
@@ -789,6 +792,18 @@ export function SettingsDrawer({
                       <span className="text-zinc-500">Runner</span>
                       <span className="text-zinc-200">{serverInfo.runner}</span>
                     </div>
+                    {typeof serverInfo.connected_nodes === "number" && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Connected Compute Nodes</span>
+                        <span
+                          className={
+                            serverInfo.connected_nodes > 0 ? "text-emerald-400" : "text-zinc-400"
+                          }
+                        >
+                          {serverInfo.connected_nodes}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="text-zinc-500">Store</span>
                       <span className="text-zinc-200">
@@ -2242,6 +2257,12 @@ export function SettingsDrawer({
           )}
           {activeTab === "forge" && (
             <ForgeIntegrationsTab canManageSystem={canManageSystem} />
+          )}
+          {activeTab === "nodes" && (
+            <ComputeNodesTab
+              canManageSystem={canManageSystem}
+              onConfigChanged={onConfigChanged}
+            />
           )}
         </div>
 

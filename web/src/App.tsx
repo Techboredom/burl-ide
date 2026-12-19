@@ -29,11 +29,13 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Server,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Square,
   Swords,
+  Tag,
   Terminal,
   Trash2,
   User as UserIcon,
@@ -208,6 +210,9 @@ export function App() {
   const [authReady, setAuthReady] = useState(false);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginTab, setLoginTab] = useState<"password" | "token">("password");
   const [authError, setAuthError] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     const err = params.get("auth_error");
@@ -718,6 +723,23 @@ export function App() {
     }
   };
 
+  const handlePasswordAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const uname = loginUsername.trim();
+    if (!uname || !loginPassword) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      await api.passwordLogin(uname, loginPassword);
+      setLoginPassword("");
+      await bootstrap();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Invalid username or password");
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
   const handleLogout = async () => {
     setProfileMenuOpen(false);
     try {
@@ -1108,6 +1130,24 @@ export function App() {
   if (needsAuth) {
     const oidcEnabled = Boolean(healthInfo?.oidc_enabled);
     const oidcProvider = healthInfo?.oidc_provider_name || "SSO";
+    const passwordEnabled = Boolean(
+      healthInfo?.password_login_enabled ||
+        healthInfo?.local_auth_enabled ||
+        healthInfo?.ldap_enabled
+    );
+    const ldapEnabled = Boolean(healthInfo?.ldap_enabled);
+    const localEnabled = Boolean(healthInfo?.local_auth_enabled);
+    const activeLoginTab = passwordEnabled ? loginTab : "token";
+    const subtitle = passwordEnabled
+      ? ldapEnabled && localEnabled
+        ? "Sign in with your account (Local or LDAP), SSO, or a Personal Access Token."
+        : ldapEnabled
+          ? "Sign in with your LDAP directory credentials or a token."
+          : "Sign in with your username and password or a token."
+      : oidcEnabled
+        ? `Sign in with ${oidcProvider} or a Personal Access Token.`
+        : "Sign in with your server token or Personal Access Token.";
+
     return (
       <div className="flex h-full items-center justify-center bg-zinc-950 p-4">
         <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
@@ -1118,11 +1158,7 @@ export function App() {
             />
             <div className="flex flex-col items-center space-y-1">
               <BurlWordmark height={24} />
-              <p className="text-xs text-zinc-400">
-                {oidcEnabled
-                  ? `Sign in with ${oidcProvider} or a Personal Access Token.`
-                  : "Sign in with your server token or Personal Access Token."}
-              </p>
+              <p className="text-xs text-zinc-400">{subtitle}</p>
             </div>
           </div>
 
@@ -1138,44 +1174,119 @@ export function App() {
               <div className="relative flex items-center py-0.5">
                 <div className="flex-grow border-t border-zinc-800" />
                 <span className="mx-3 shrink text-[11px] uppercase tracking-wider text-zinc-500">
-                  or token
+                  {passwordEnabled ? "or account / token" : "or token"}
                 </span>
                 <div className="flex-grow border-t border-zinc-800" />
               </div>
             </>
           )}
 
-          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
-            <div className="relative">
-              <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="password"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="burl_pat_… or BURL_TOKEN"
-                autoFocus={!oidcEnabled}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 font-mono text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
-              />
+          {passwordEnabled && (
+            <div className="grid grid-cols-2 rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginTab("password");
+                  setAuthError(null);
+                }}
+                className={`rounded-md py-1.5 font-medium transition ${
+                  activeLoginTab === "password"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {ldapEnabled && !localEnabled ? "LDAP Login" : "Username & Password"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginTab("token");
+                  setAuthError(null);
+                }}
+                className={`rounded-md py-1.5 font-medium transition ${
+                  activeLoginTab === "token"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Access Token
+              </button>
             </div>
+          )}
 
-            {authError && <p className="text-xs text-rose-400">{authError}</p>}
+          {activeLoginTab === "password" ? (
+            <form onSubmit={handlePasswordAuthSubmit} className="space-y-3">
+              <div className="space-y-2.5">
+                <input
+                  type="text"
+                  value={loginUsername}
+                  onChange={(e) => setLoginUsername(e.target.value)}
+                  placeholder="Username or email"
+                  autoComplete="username"
+                  autoFocus={!oidcEnabled}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Password"
+                  autoComplete="current-password"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                />
+              </div>
 
-            <button
-              type="submit"
-              disabled={authSubmitting || !tokenInput.trim()}
-              className={`w-full rounded-lg py-2 text-sm font-semibold transition disabled:opacity-50 ${
-                oidcEnabled
-                  ? "border border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
-                  : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
-              }`}
-            >
-              {authSubmitting ? "Signing in…" : "Sign in with Token"}
-            </button>
-            <p className="text-center text-[11px] text-zinc-500">
-              Establishes an <code className="font-mono">HttpOnly</code> session cookie for REST &
-              WebSockets.
-            </p>
-          </form>
+              {authError && <p className="text-xs text-rose-400">{authError}</p>}
+
+              <button
+                type="submit"
+                disabled={authSubmitting || !loginUsername.trim() || !loginPassword}
+                className={`w-full rounded-lg py-2 text-sm font-semibold transition disabled:opacity-50 ${
+                  oidcEnabled
+                    ? "border border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
+                    : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                }`}
+              >
+                {authSubmitting ? "Signing in…" : "Sign in"}
+              </button>
+              <p className="text-center text-[11px] text-zinc-500">
+                Establishes an <code className="font-mono">HttpOnly</code> session cookie for REST &
+                WebSockets.
+              </p>
+            </form>
+          ) : (
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                <input
+                  type="password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="burl_pat_… or BURL_TOKEN"
+                  autoFocus={!oidcEnabled}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pl-9 pr-3 font-mono text-sm text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                />
+              </div>
+
+              {authError && <p className="text-xs text-rose-400">{authError}</p>}
+
+              <button
+                type="submit"
+                disabled={authSubmitting || !tokenInput.trim()}
+                className={`w-full rounded-lg py-2 text-sm font-semibold transition disabled:opacity-50 ${
+                  oidcEnabled
+                    ? "border border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
+                    : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                }`}
+              >
+                {authSubmitting ? "Signing in…" : "Sign in with Token"}
+              </button>
+              <p className="text-center text-[11px] text-zinc-500">
+                Establishes an <code className="font-mono">HttpOnly</code> session cookie for REST &
+                WebSockets.
+              </p>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -1478,6 +1589,9 @@ export function App() {
                 title={`Max concurrent jobs: ${serverInfo.max_concurrent_jobs === 0 ? "unlimited" : serverInfo.max_concurrent_jobs}`}
               >
                 {serverInfo.runner} · {serverInfo.store} · v{serverInfo.version}
+                {typeof serverInfo.connected_nodes === "number" && serverInfo.connected_nodes > 0
+                  ? ` · ${serverInfo.connected_nodes} node${serverInfo.connected_nodes === 1 ? "" : "s"}`
+                  : ""}
                 {serverInfo.notifications_enabled ? " · alerts on" : ""}
               </span>
             )}
@@ -2087,6 +2201,21 @@ export function App() {
                         <span className="inline-flex items-center gap-1 font-mono text-[11px] text-sky-300">
                           <GitBranch className="h-3.5 w-3.5" />
                           {selectedJob.worktree_branch}
+                        </span>
+                      )}
+                      {selectedJob.assigned_node_name && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-sky-800/70 bg-sky-950/40 px-2 py-0.5 font-mono text-[11px] text-sky-300"
+                          title="Remote compute node executing this job"
+                        >
+                          <Server className="h-3 w-3" />
+                          {selectedJob.assigned_node_name}
+                        </span>
+                      )}
+                      {selectedJob.runner_tags && selectedJob.runner_tags.length > 0 && (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-zinc-400">
+                          <Tag className="h-3 w-3 text-zinc-500" />
+                          {selectedJob.runner_tags.join(", ")}
                         </span>
                       )}
                       <span className="inline-flex items-center gap-1 font-mono text-[11px]">

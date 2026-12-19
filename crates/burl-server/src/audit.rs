@@ -814,6 +814,9 @@ mod tests {
             comparison_id: None,
             project_id: None,
             task_id: None,
+            runner_tags: Vec::new(),
+            assigned_node_id: None,
+            assigned_node_name: None,
         };
         let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
         let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);

@@ -9,8 +9,10 @@ import {
   Loader2,
   Lock,
   Play,
+  Server,
   ShieldAlert,
   Sparkles,
+  Tag,
   X,
   XCircle,
 } from "lucide-react";
@@ -25,6 +27,7 @@ import type {
   ProjectSummary,
   ProjectTask,
   RepoSummary,
+  RunnerNode,
 } from "../types";
 import type { JobTemplate } from "../utils/templates";
 import { BurlMark } from "./BurlBrand";
@@ -85,6 +88,8 @@ export function NewJobModal({
   const [maxCostUsd, setMaxCostUsd] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>("shared");
+  const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
+  const [runnerNodes, setRunnerNodes] = useState<RunnerNode[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -191,11 +196,13 @@ export function NewJobModal({
       api.listRepos().catch(() => []),
       api.discoverModels().catch(() => []),
       api.listGitCredentials().catch(() => []),
-    ]).then(([repoList, modelList, credList]) => {
+      api.listRunnerNodes().catch(() => []),
+    ]).then(([repoList, modelList, credList, nodeList]) => {
       if (cancelled) return;
       setRepos(repoList);
       setDiscoveredModels(modelList);
       setGitCreds(credList);
+      setRunnerNodes(nodeList);
     });
     return () => {
       cancelled = true;
@@ -283,6 +290,11 @@ export function NewJobModal({
       return;
     }
 
+    const parsedRunnerTags = runnerTagsRaw
+      .split(/[,\s]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter((t, idx, arr) => t.length > 0 && arr.indexOf(t) === idx);
+
     setSubmitting(true);
     try {
       await onSubmit({
@@ -300,12 +312,14 @@ export function NewJobModal({
         visibility,
         project_id: projectId || undefined,
         task_id: projectId && taskId ? taskId : undefined,
+        runner_tags: parsedRunnerTags.length > 0 ? parsedRunnerTags : undefined,
       });
       setTitle("");
       setPrompt("");
       setCommandOverride("");
       setMaxTurns("");
       setMaxCostUsd("");
+      setRunnerTagsRaw("");
       setRequireApproval(false);
       setVisibility("shared");
       onClose();
@@ -754,6 +768,71 @@ export function NewJobModal({
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
             </div>
+          </div>
+
+          {/* Compute Node Target Tags (when remote compute nodes are enrolled or manually entered) */}
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                <Server className="h-3.5 w-3.5 text-sky-400" />
+                Compute Node Tags (Optional)
+              </label>
+              <span className="font-mono text-[10px] text-zinc-500">
+                {runnerNodes.filter((n) => n.status === "online").length} online /{" "}
+                {runnerNodes.length} enrolled
+              </span>
+            </div>
+            <input
+              type="text"
+              value={runnerTagsRaw}
+              onChange={(e) => setRunnerTagsRaw(e.target.value)}
+              placeholder="Leave blank for default, or e.g. gpu, rust, node:gpu-box-01"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+            />
+            {runnerNodes.length > 0 && (() => {
+              const selectedSet = new Set(
+                runnerTagsRaw
+                  .split(/[,\s]+/)
+                  .map((t) => t.trim().toLowerCase())
+                  .filter(Boolean)
+              );
+              const toggleTag = (tag: string) => {
+                const next = new Set(selectedSet);
+                if (next.has(tag)) next.delete(tag);
+                else next.add(tag);
+                setRunnerTagsRaw(Array.from(next).join(", "));
+              };
+              const availableTags = Array.from(
+                new Set(
+                  runnerNodes.flatMap((n) => [...n.tags, `node:${n.name.toLowerCase()}`])
+                )
+              ).slice(0, 16);
+              return (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <Tag className="h-3 w-3 text-zinc-500" />
+                  {availableTags.map((tag) => {
+                    const active = selectedSet.has(tag);
+                    const isPin = tag.startsWith("node:");
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => toggleTag(tag)}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${
+                          active
+                            ? "border-amber-500/70 bg-amber-500/20 text-amber-200"
+                            : isPin
+                              ? "border-sky-900/70 bg-sky-950/30 text-sky-300 hover:border-sky-700"
+                              : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Job Visibility (Shared Team vs Private) */}

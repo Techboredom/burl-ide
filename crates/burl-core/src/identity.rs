@@ -103,6 +103,10 @@ pub enum AuthMethod {
     ApiToken,
 }
 
+fn default_auth_source() -> String {
+    "local".to_string()
+}
+
 /// Persisted user account in `burl-store`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -114,10 +118,18 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
     pub role: Role,
+    /// Identity source: `"local"`, `"ldap"`, or `"oidc"`.
+    #[serde(default = "default_auth_source")]
+    pub auth_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_dn: Option<String>,
+    /// Indicates whether a local password hash is set (hash itself is never exposed on `User`).
+    #[serde(default)]
+    pub has_password: bool,
     pub disabled: bool,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,8 +391,11 @@ mod tests {
             email: None,
             avatar_url: None,
             role: Role::Developer,
+            auth_source: "local".into(),
             oidc_subject: None,
             oidc_issuer: None,
+            ldap_dn: None,
+            has_password: false,
             disabled: false,
             created_at: Utc::now(),
             last_login_at: None,

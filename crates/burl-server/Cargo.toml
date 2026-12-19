@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 burl-agent = { path = "../burl-agent" }
@@ -23,15 +24,20 @@ clap.workspace = true
 futures-util.workspace = true
 libc.workspace = true
 mime_guess.workspace = true
+pem.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rust-embed.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
@@ -39,3 +45,4 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true

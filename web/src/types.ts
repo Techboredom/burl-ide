@@ -64,6 +64,9 @@ export interface Job {
   comparison_id?: string | null;
   project_id?: string | null;
   task_id?: string | null;
+  runner_tags?: string[];
+  assigned_node_id?: string | null;
+  assigned_node_name?: string | null;
 }
 
 export interface TurnCheckpointInfo {
@@ -108,6 +111,7 @@ export interface CreateJobRequest {
   visibility?: JobVisibility;
   project_id?: string;
   task_id?: string;
+  runner_tags?: string[];
 }
 
 export interface PlanEntry {
@@ -219,6 +223,9 @@ export interface HealthInfo {
   auth_required: boolean;
   oidc_enabled?: boolean;
   oidc_provider_name?: string | null;
+  local_auth_enabled?: boolean;
+  ldap_enabled?: boolean;
+  password_login_enabled?: boolean;
   db_ok?: boolean;
   shutting_down?: boolean;
 }
@@ -243,11 +250,15 @@ export interface ServerInfo {
   multi_user?: boolean;
   oidc_enabled?: boolean;
   oidc_provider_name?: string | null;
+  local_auth_enabled?: boolean;
+  ldap_enabled?: boolean;
+  password_login_enabled?: boolean;
   artifact_storage_kind?: string;
   preview_enabled?: boolean;
   preview_isolation_mode?: PreviewIsolationMode;
   preview_domain?: string | null;
   preview_port?: number | null;
+  connected_nodes?: number;
 }
 
 export type PreviewIsolationMode = "domain" | "port" | "sandboxed";
@@ -633,10 +644,15 @@ export interface MePermissions {
 
 export interface MeResponse {
   user: ActorContext;
+  auth_source?: "local" | "ldap" | "oidc" | string;
+  has_password?: boolean;
   permissions: MePermissions;
   auth_required: boolean;
   oidc_enabled: boolean;
   oidc_provider_name?: string | null;
+  local_auth_enabled?: boolean;
+  ldap_enabled?: boolean;
+  password_login_enabled?: boolean;
 }
 
 export interface UserRecord {
@@ -646,8 +662,11 @@ export interface UserRecord {
   email?: string | null;
   avatar_url?: string | null;
   role: Role;
+  auth_source?: "local" | "ldap" | "oidc" | string;
   oidc_subject?: string | null;
   oidc_issuer?: string | null;
+  ldap_dn?: string | null;
+  has_password?: boolean;
   disabled: boolean;
   created_at: string;
   last_login_at?: string | null;
@@ -681,8 +700,74 @@ export interface CreateUserRequest {
   display_name?: string;
   email?: string;
   role: Role;
+  password?: string;
   create_pat?: boolean;
   pat_name?: string;
+}
+
+export interface LdapConfigPublic {
+  enabled: boolean;
+  source: "settings" | "env" | "none" | string;
+  url: string;
+  start_tls: boolean;
+  insecure_skip_verify: boolean;
+  has_ca_cert: boolean;
+  bind_dn?: string | null;
+  has_bind_password: boolean;
+  user_base_dn: string;
+  user_filter: string;
+  user_dn_template?: string | null;
+  username_attr: string;
+  display_name_attr: string;
+  email_attr: string;
+  group_attr: string;
+  group_base_dn?: string | null;
+  group_filter: string;
+  admin_groups: string[];
+  operator_groups: string[];
+  developer_groups: string[];
+  approver_groups: string[];
+  viewer_groups: string[];
+  default_role: Role;
+}
+
+export interface UpsertLdapConfigRequest {
+  enabled: boolean;
+  url: string;
+  start_tls: boolean;
+  insecure_skip_verify: boolean;
+  ca_cert_pem?: string | null;
+  clear_ca_cert?: boolean;
+  bind_dn?: string | null;
+  bind_password?: string | null;
+  clear_bind_password?: boolean;
+  user_base_dn: string;
+  user_filter: string;
+  user_dn_template?: string | null;
+  username_attr: string;
+  display_name_attr: string;
+  email_attr: string;
+  group_attr: string;
+  group_base_dn?: string | null;
+  group_filter: string;
+  admin_groups: string[];
+  operator_groups: string[];
+  developer_groups: string[];
+  approver_groups: string[];
+  viewer_groups: string[];
+  default_role?: Role;
+}
+
+export interface LdapTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  user_dn?: string | null;
+  username?: string | null;
+  display_name?: string | null;
+  email?: string | null;
+  groups: string[];
+  mapped_role?: Role | null;
 }
 
 export interface CreateUserResponse {
@@ -1533,4 +1618,44 @@ export interface ApplyJobToProjectResponse {
   commit_sha?: string | null;
   summary: string;
   task_marked_done: boolean;
+}
+
+export type RunnerNodeStatus = "online" | "draining" | "offline";
+
+export interface RunnerNode {
+  id: string;
+  name: string;
+  token_prefix: string;
+  tags: string[];
+  executor: string;
+  max_concurrency: number;
+  draining: boolean;
+  status: RunnerNodeStatus;
+  active_jobs: number;
+  os?: string | null;
+  arch?: string | null;
+  hostname?: string | null;
+  version?: string | null;
+  container_cli?: string | null;
+  available_agents: string[];
+  last_heartbeat_at?: string | null;
+  created_at: string;
+}
+
+export interface CreateRunnerNodeRequest {
+  name: string;
+  tags?: string[];
+  max_concurrency?: number;
+}
+
+export interface CreateRunnerNodeResponse {
+  node: RunnerNode;
+  token: string;
+}
+
+export interface UpdateRunnerNodeRequest {
+  name?: string;
+  tags?: string[];
+  max_concurrency?: number;
+  draining?: boolean;
 }

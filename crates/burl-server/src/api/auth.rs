@@ -5,9 +5,13 @@ use super::middleware::{
 use super::{ApiError, AppState};
 use crate::auth::{
     build_clear_oidc_state_cookie, build_clear_session_cookie, build_oidc_state_cookie,
-    build_session_cookie, extract_cookie, generate_pat, generate_random_token, hash_token,
-    record_control_audit, OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME,
+    build_session_cookie, extract_cookie, generate_pat, generate_random_token, hash_password_async,
+    hash_token, record_control_audit, verify_password_async, verify_password_dummy_async,
+    OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME,
 };
+use crate::ldap::authenticate_ldap;
+use crate::settings::UpsertLdapConfigRequest;
+use std::sync::atomic::Ordering;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -339,6 +343,183 @@ pub(super) async fn token_login(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+pub(super) struct PasswordLoginRequest {
+    username: String,
+    password: String,
+}
+
+/// Authenticates a user using either a local database password or LDAP directory credentials
+/// and establishes an `HttpOnly` browser session cookie.
+pub(super) async fn password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<PasswordLoginRequest>,
+) -> Result<Response, ApiError> {
+    let identifier = req.username.trim();
+    if identifier.is_empty() || req.password.is_empty() {
+        return Err(ApiError(BurlError::Unauthorized(
+            "username and password are required".to_string(),
+        )));
+    }
+
+    let store = state.manager.store();
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+
+    let (ldap_cfg, _) = state.settings.resolve_ldap_config().await?;
+    let ldap_usable = ldap_cfg.is_usable();
+
+    // 1. Check local database credentials first when the account has a local password hash.
+    if let Some((user, Some(hash))) = store.get_user_credentials(identifier).await? {
+        if !hash.trim().is_empty() {
+            let ok = verify_password_async(req.password.clone(), hash).await;
+            if !ok {
+                record_control_audit(
+                    store,
+                    None,
+                    "auth.login_failed",
+                    Some("user"),
+                    Some(&user.id.to_string()),
+                    format!("Failed local password login for '{}'", user.username),
+                    serde_json::json!({ "method": "local" }),
+                    ip,
+                )
+                .await;
+                return Err(ApiError(BurlError::Unauthorized(
+                    "invalid username or password".to_string(),
+                )));
+            }
+            if user.disabled {
+                return Err(ApiError(BurlError::Forbidden(
+                    "your account has been disabled by an administrator".to_string(),
+                )));
+            }
+
+            let _ = store.touch_user_last_login(user.id).await;
+            let session_tok = create_browser_session(&state, user.id, &headers, ip.clone()).await?;
+            let session_actor = ActorContext::from_user(&user, AuthMethod::SessionCookie);
+            record_control_audit(
+                store,
+                Some(&session_actor),
+                "auth.local_login",
+                Some("user"),
+                Some(&user.id.to_string()),
+                format!(
+                    "Local password login for '{}' (role={})",
+                    user.username, user.role
+                ),
+                serde_json::json!({ "role": user.role }),
+                ip,
+            )
+            .await;
+
+            let secure = is_request_https(&state, &headers, Some(peer));
+            let cookie = build_session_cookie(&session_tok, state.session_ttl_secs, secure);
+            let mut resp = (
+                StatusCode::OK,
+                Json(serde_json::json!({ "user": session_actor, "auth_source": "local" })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+            return Ok(resp);
+        }
+    }
+
+    // 2. Fall back to LDAP directory authentication when enabled.
+    if ldap_usable {
+        match authenticate_ldap(&ldap_cfg, identifier, &req.password).await {
+            Ok(ldap_user) => {
+                let user = store
+                    .upsert_ldap_user(
+                        &ldap_user.dn,
+                        &ldap_user.username,
+                        &ldap_user.display_name,
+                        ldap_user.email.as_deref(),
+                        ldap_user.mapped_role,
+                        ldap_cfg.default_role,
+                    )
+                    .await?;
+                if user.disabled {
+                    return Err(ApiError(BurlError::Forbidden(
+                        "your account has been disabled by an administrator".to_string(),
+                    )));
+                }
+
+                let session_tok =
+                    create_browser_session(&state, user.id, &headers, ip.clone()).await?;
+                let session_actor = ActorContext::from_user(&user, AuthMethod::SessionCookie);
+                record_control_audit(
+                    store,
+                    Some(&session_actor),
+                    "auth.ldap_login",
+                    Some("user"),
+                    Some(&user.id.to_string()),
+                    format!(
+                        "LDAP login for '{}' (role={})",
+                        user.username, user.role
+                    ),
+                    serde_json::json!({
+                        "ldap_dn": ldap_user.dn,
+                        "groups": ldap_user.groups,
+                        "role": user.role,
+                    }),
+                    ip,
+                )
+                .await;
+
+                let secure = is_request_https(&state, &headers, Some(peer));
+                let cookie = build_session_cookie(&session_tok, state.session_ttl_secs, secure);
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "user": session_actor, "auth_source": "ldap" })),
+                )
+                    .into_response();
+                if let Ok(val) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().append(header::SET_COOKIE, val);
+                }
+                return Ok(resp);
+            }
+            Err(e) => {
+                warn!(username = %identifier, error = %e, "LDAP authentication failed");
+                record_control_audit(
+                    store,
+                    None,
+                    "auth.login_failed",
+                    None,
+                    None,
+                    format!("Failed LDAP login attempt for '{identifier}'"),
+                    serde_json::json!({ "method": "ldap" }),
+                    ip,
+                )
+                .await;
+                return Err(ApiError(BurlError::Unauthorized(
+                    "invalid username or password".to_string(),
+                )));
+            }
+        }
+    }
+
+    // Equalize response timing when local username does not exist.
+    verify_password_dummy_async(req.password).await;
+    record_control_audit(
+        store,
+        None,
+        "auth.login_failed",
+        None,
+        None,
+        format!("Failed password login attempt for '{identifier}'"),
+        serde_json::json!({ "method": "local" }),
+        ip,
+    )
+    .await;
+    Err(ApiError(BurlError::Unauthorized(
+        "invalid username or password".to_string(),
+    )))
+}
+
 pub(super) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -382,8 +563,18 @@ pub(super) async fn get_me(
     State(state): State<AppState>,
     Extension(actor): Extension<ActorContext>,
 ) -> Json<serde_json::Value> {
+    let store = state.manager.store();
+    let ldap_enabled = state.settings.ldap_enabled().await;
+    let has_pw_users = store.has_password_users().await.unwrap_or(false);
+    let local_auth_enabled = state.local_auth_enabled || has_pw_users;
+    let persisted = match actor.user_id {
+        Some(uid) => store.get_user(uid).await.ok().flatten(),
+        None => None,
+    };
     Json(serde_json::json!({
         "user": actor,
+        "auth_source": persisted.as_ref().map(|u| u.auth_source.as_str()).unwrap_or("local"),
+        "has_password": persisted.as_ref().map(|u| u.has_password).unwrap_or(false),
         "permissions": {
             "can_create_jobs": actor.role.can_create_jobs(),
             "can_manage_system": actor.role.can_manage_system(),
@@ -392,7 +583,69 @@ pub(super) async fn get_me(
         "auth_required": state.auth_required(),
         "oidc_enabled": state.oidc.is_some(),
         "oidc_provider_name": state.oidc.as_ref().map(|o| o.config().provider_name.as_str()),
+        "local_auth_enabled": local_auth_enabled,
+        "ldap_enabled": ldap_enabled,
+        "password_login_enabled": local_auth_enabled || ldap_enabled,
     }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ChangeMyPasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+pub(super) async fn change_my_password(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<ChangeMyPasswordRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(user_id) = actor.user_id else {
+        return Err(ApiError(BurlError::InvalidState(
+            "current identity is not backed by a persisted user account".to_string(),
+        )));
+    };
+    let store = state.manager.store();
+    let Some((user, existing_hash)) = store.get_user_credentials(&actor.username).await? else {
+        return Err(ApiError(BurlError::NotFound("user not found".to_string())));
+    };
+    if user.id != user_id {
+        return Err(ApiError(BurlError::Forbidden("account mismatch".to_string())));
+    }
+    if user.auth_source != "local" && existing_hash.is_none() {
+        return Err(ApiError(BurlError::InvalidState(format!(
+            "passwords for '{}' accounts are managed by your identity provider",
+            user.auth_source
+        ))));
+    }
+    if let Some(hash) = existing_hash.filter(|h| !h.trim().is_empty()) {
+        if !verify_password_async(req.current_password, hash).await {
+            return Err(ApiError(BurlError::Unauthorized(
+                "current password is incorrect".to_string(),
+            )));
+        }
+    }
+    let next_hash = hash_password_async(req.new_password).await?;
+    store
+        .set_user_password_hash(user_id, Some(&next_hash))
+        .await?;
+    state.password_auth_active.store(true, Ordering::SeqCst);
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        store,
+        Some(&actor),
+        "user.password_changed",
+        Some("user"),
+        Some(&user_id.to_string()),
+        format!("User '{}' updated their password", user.username),
+        serde_json::json!({}),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub(super) async fn list_my_tokens(
@@ -658,6 +911,8 @@ pub(super) struct CreateUserRequest {
     email: Option<String>,
     #[serde(default = "default_developer_role")]
     role: Role,
+    /// Optional password for local database login (min 8 chars).
+    password: Option<String>,
     /// When true, immediately mint a one-time Personal Access Token for the new user.
     #[serde(default)]
     create_pat: bool,
@@ -688,6 +943,10 @@ pub(super) async fn create_user(
             "user '{username}' already exists"
         ))));
     }
+    let password_hash = match req.password.filter(|p| !p.is_empty()) {
+        Some(raw_pw) => Some(hash_password_async(raw_pw).await?),
+        None => None,
+    };
     let display_name = req
         .display_name
         .as_deref()
@@ -707,13 +966,21 @@ pub(super) async fn create_user(
             .map(ToString::to_string),
         avatar_url: None,
         role: req.role,
+        auth_source: "local".to_string(),
         oidc_subject: None,
         oidc_issuer: None,
+        ldap_dn: None,
+        has_password: password_hash.is_some(),
         disabled: false,
         created_at: Utc::now(),
         last_login_at: None,
     };
-    store.create_user(&user).await?;
+    store
+        .create_user_with_password(&user, password_hash.as_deref())
+        .await?;
+    if password_hash.is_some() {
+        state.password_auth_active.store(true, Ordering::SeqCst);
+    }
 
     let mut pat_payload = serde_json::Value::Null;
     if req.create_pat {
@@ -833,6 +1100,201 @@ pub(super) async fn update_user_role(
     .await;
 
     Ok(Json(serde_json::json!({ "user": updated })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct AdminSetPasswordRequest {
+    password: Option<String>,
+    #[serde(default)]
+    clear: bool,
+}
+
+pub(super) async fn admin_set_user_password(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AdminSetPasswordRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_user_admin(&actor)?;
+    let store = state.manager.store();
+    let existing = store
+        .get_user(id)
+        .await?
+        .ok_or_else(|| BurlError::NotFound(format!("user {id} not found")))?;
+
+    if existing.auth_source != "local" && !req.clear {
+        return Err(ApiError(BurlError::InvalidState(format!(
+            "cannot set a local password on '{}' user '{}'",
+            existing.auth_source, existing.username
+        ))));
+    }
+
+    let next_hash = if req.clear {
+        None
+    } else {
+        let raw = req.password.unwrap_or_default();
+        Some(hash_password_async(raw).await?)
+    };
+
+    let updated = store
+        .set_user_password_hash(id, next_hash.as_deref())
+        .await?;
+    if next_hash.is_some() {
+        state.password_auth_active.store(true, Ordering::SeqCst);
+    }
+    // Revoke existing sessions on password change/clear so stolen cookies cannot persist.
+    let _ = store.delete_user_sessions(id).await;
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        store,
+        Some(&actor),
+        if req.clear {
+            "user.password_cleared"
+        } else {
+            "user.password_reset"
+        },
+        Some("user"),
+        Some(&id.to_string()),
+        if req.clear {
+            format!("Cleared local password for '{}'", updated.username)
+        } else {
+            format!("Reset local password for '{}'", updated.username)
+        },
+        serde_json::json!({ "username": updated.username, "cleared": req.clear }),
+        ip,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "user": updated })))
+}
+
+pub(super) async fn delete_user(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_user_admin(&actor)?;
+    if actor.user_id == Some(id) {
+        return Err(ApiError(BurlError::InvalidState(
+            "cannot delete your own account".to_string(),
+        )));
+    }
+    let store = state.manager.store();
+    let existing = store
+        .get_user(id)
+        .await?
+        .ok_or_else(|| BurlError::NotFound(format!("user {id} not found")))?;
+
+    if existing.role == Role::Admin && !existing.disabled {
+        let active_admins = store
+            .list_users()
+            .await?
+            .into_iter()
+            .filter(|u| u.role == Role::Admin && !u.disabled)
+            .count();
+        if active_admins <= 1 {
+            return Err(ApiError(BurlError::InvalidState(
+                "cannot delete the last active Admin user".to_string(),
+            )));
+        }
+    }
+
+    let _ = store.delete_user_sessions(id).await;
+    store.delete_user(id).await?;
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        store,
+        Some(&actor),
+        "user.deleted",
+        Some("user"),
+        Some(&id.to_string()),
+        format!("Deleted user '{}' (source={})", existing.username, existing.auth_source),
+        serde_json::json!({
+            "username": existing.username,
+            "role": existing.role,
+            "auth_source": existing.auth_source,
+        }),
+        ip,
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// LDAP Directory Settings & Connection Test (Admin)
+// ---------------------------------------------------------------------------
+
+pub(super) async fn get_ldap_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_user_admin(&actor)?;
+    let cfg = state.settings.get_ldap_config_public().await?;
+    Ok(Json(serde_json::json!({ "ldap": cfg })))
+}
+
+pub(super) async fn upsert_ldap_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<UpsertLdapConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_user_admin(&actor)?;
+    let saved = state.settings.upsert_ldap_config(req).await?;
+    if saved.enabled {
+        state.password_auth_active.store(true, Ordering::SeqCst);
+    }
+
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.ldap_updated",
+        Some("ldap"),
+        Some("default"),
+        format!(
+            "Updated LDAP directory settings (enabled={}, url={})",
+            saved.enabled, saved.url
+        ),
+        serde_json::json!({
+            "enabled": saved.enabled,
+            "url": saved.url,
+            "start_tls": saved.start_tls,
+        }),
+        ip,
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "ldap": saved })))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct TestLdapSettingsRequest {
+    #[serde(default)]
+    config: Option<UpsertLdapConfigRequest>,
+    #[serde(default)]
+    test_username: Option<String>,
+}
+
+pub(super) async fn test_ldap_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    Json(req): Json<TestLdapSettingsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_user_admin(&actor)?;
+    let result = state
+        .settings
+        .test_ldap(req.config, req.test_username.as_deref())
+        .await?;
+    Ok(Json(serde_json::json!({ "result": result })))
 }
 
 #[derive(Deserialize, Default)]

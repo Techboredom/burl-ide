@@ -5,9 +5,12 @@ mod audit;
 mod auth;
 mod cli;
 mod forge;
+mod ldap;
 mod lsp;
 mod manager;
 mod metrics;
+mod node_agent;
+mod nodes;
 mod notify;
 mod oidc;
 mod pipelines;
@@ -28,9 +31,11 @@ use crate::forge::ForgeService;
 use crate::artifacts::{ArtifactStore, S3ArtifactConfig};
 use crate::pipelines::PipelineManager;
 use crate::audit::{AuditService, AuditWebhookConfig};
-use crate::auth::PresenceTracker;
+use crate::auth::{hash_password_async, PresenceTracker};
+use crate::ldap::LdapConfig;
 use crate::manager::{JobManager, JobManagerConfig};
 use crate::metrics::Metrics;
+use crate::nodes::{HybridFleetRunner, NodeFleet};
 use crate::notify::{NotificationConfig, Notifier};
 use crate::oidc::{OidcConfig, OidcService};
 use crate::preview::{build_preview_http_client, PreviewPolicy, PreviewTicketStore};
@@ -94,6 +99,8 @@ enum Commands {
     ContainerRun(cli::ContainerRunArgs),
     /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods and Docker/Podman containers)
     Worker(worker::WorkerArgs),
+    /// Run a remote Burl compute node daemon that connects outbound to a Burl control plane and executes jobs
+    Node(Box<node_agent::NodeArgs>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -101,6 +108,7 @@ enum RunnerMode {
     Local,
     Docker,
     Podman,
+    Nodes,
     K8s,
 }
 
@@ -123,7 +131,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Execution runner backend: `local` (git worktrees), `docker` (Docker containers), `podman` (Podman containers), or `k8s` (Kubernetes Pods)
+    /// Execution runner backend: `local` (git worktrees), `docker` (Docker containers), `podman` (Podman containers), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods)
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
 
@@ -433,6 +441,116 @@ struct ServeArgs {
     #[arg(long, env = "BURL_SESSION_TTL", default_value = "7d")]
     session_ttl: String,
 
+    // --- Local Database Users & Bootstrap Admin ---
+    /// Enable local database username/password authentication on the login screen
+    #[arg(long, env = "BURL_LOCAL_AUTH", default_value_t = false)]
+    local_auth: bool,
+
+    /// Bootstrap initial local Admin username (paired with `--bootstrap-admin-password`)
+    #[arg(long, env = "BURL_BOOTSTRAP_ADMIN_USERNAME", default_value = "admin")]
+    bootstrap_admin_username: String,
+
+    /// Bootstrap initial local Admin password (idempotent: sets password only if user does not exist or has no password yet; auto-redacted)
+    #[arg(long, env = "BURL_BOOTSTRAP_ADMIN_PASSWORD")]
+    bootstrap_admin_password: Option<String>,
+
+    /// Optional email for the bootstrapped local Admin account
+    #[arg(long, env = "BURL_BOOTSTRAP_ADMIN_EMAIL")]
+    bootstrap_admin_email: Option<String>,
+
+    // --- LDAP Directory Authentication ---
+    /// LDAP server URL (e.g. `ldaps://ldap.example.com:636` or `ldap://ldap.example.com:389`)
+    #[arg(long, env = "BURL_LDAP_URL")]
+    ldap_url: Option<String>,
+
+    /// Upgrade a plain `ldap://` connection via StartTLS
+    #[arg(long, env = "BURL_LDAP_START_TLS", default_value_t = false)]
+    ldap_start_tls: bool,
+
+    /// Skip TLS certificate verification for LDAPS/StartTLS (lab/self-signed only)
+    #[arg(long, env = "BURL_LDAP_INSECURE_SKIP_VERIFY", default_value_t = false)]
+    ldap_insecure_skip_verify: bool,
+
+    /// Optional PEM CA certificate (file path or inline PEM) trusted for LDAPS/StartTLS
+    #[arg(long, env = "BURL_LDAP_CA_CERT")]
+    ldap_ca_cert: Option<String>,
+
+    /// Optional service account bind DN for LDAP user searches
+    #[arg(long, env = "BURL_LDAP_BIND_DN")]
+    ldap_bind_dn: Option<String>,
+
+    /// Optional service account bind password (auto-redacted & stripped from child processes)
+    #[arg(long, env = "BURL_LDAP_BIND_PASSWORD")]
+    ldap_bind_password: Option<String>,
+
+    /// Base DN for LDAP user searches (e.g. `ou=people,dc=example,dc=com`)
+    #[arg(long, env = "BURL_LDAP_USER_BASE_DN", default_value = "")]
+    ldap_user_base_dn: String,
+
+    /// RFC 4515 LDAP user search filter (`{username}` is escaped before substitution)
+    #[arg(
+        long,
+        env = "BURL_LDAP_USER_FILTER",
+        default_value = "(&(objectClass=person)(|(uid={username})(sAMAccountName={username})(mail={username})))"
+    )]
+    ldap_user_filter: String,
+
+    /// Optional direct-bind DN template (e.g. `uid={username},ou=people,dc=example,dc=com` or `{username}@corp.local`)
+    #[arg(long, env = "BURL_LDAP_USER_DN_TEMPLATE")]
+    ldap_user_dn_template: Option<String>,
+
+    /// LDAP attribute for username
+    #[arg(long, env = "BURL_LDAP_USERNAME_ATTR", default_value = "uid")]
+    ldap_username_attr: String,
+
+    /// LDAP attribute for display name
+    #[arg(long, env = "BURL_LDAP_DISPLAY_NAME_ATTR", default_value = "cn")]
+    ldap_display_name_attr: String,
+
+    /// LDAP attribute for email
+    #[arg(long, env = "BURL_LDAP_EMAIL_ATTR", default_value = "mail")]
+    ldap_email_attr: String,
+
+    /// LDAP user attribute containing group DNs/names
+    #[arg(long, env = "BURL_LDAP_GROUP_ATTR", default_value = "memberOf")]
+    ldap_group_attr: String,
+
+    /// Optional separate group search base DN (for directories without `memberOf`)
+    #[arg(long, env = "BURL_LDAP_GROUP_BASE_DN")]
+    ldap_group_base_dn: Option<String>,
+
+    /// Group search filter (`{dn}` and `{username}` are safely escaped)
+    #[arg(
+        long,
+        env = "BURL_LDAP_GROUP_FILTER",
+        default_value = "(|(member={dn})(uniqueMember={dn})(memberUid={username}))"
+    )]
+    ldap_group_filter: String,
+
+    /// Comma-separated LDAP group DNs or CNs mapped to the `admin` role
+    #[arg(long, env = "BURL_LDAP_ADMIN_GROUPS", value_delimiter = ',')]
+    ldap_admin_group: Vec<String>,
+
+    /// Comma-separated LDAP group DNs or CNs mapped to the `operator` role
+    #[arg(long, env = "BURL_LDAP_OPERATOR_GROUPS", value_delimiter = ',')]
+    ldap_operator_group: Vec<String>,
+
+    /// Comma-separated LDAP group DNs or CNs mapped to the `developer` role
+    #[arg(long, env = "BURL_LDAP_DEVELOPER_GROUPS", value_delimiter = ',')]
+    ldap_developer_group: Vec<String>,
+
+    /// Comma-separated LDAP group DNs or CNs mapped to the `approver` role
+    #[arg(long, env = "BURL_LDAP_APPROVER_GROUPS", value_delimiter = ',')]
+    ldap_approver_group: Vec<String>,
+
+    /// Comma-separated LDAP group DNs or CNs mapped to the `viewer` role
+    #[arg(long, env = "BURL_LDAP_VIEWER_GROUPS", value_delimiter = ',')]
+    ldap_viewer_group: Vec<String>,
+
+    /// Default RBAC role for LDAP users when no group rule matches
+    #[arg(long, env = "BURL_LDAP_DEFAULT_ROLE", default_value = "developer")]
+    ldap_default_role: String,
+
     // --- Phase 10: Pipeline Artifacts Storage (Local / RWX PVC / S3-compatible) ---
     /// Optional explicit directory for pipeline artifacts (defaults to `<k8s-pvc-mount-path>/artifacts` or `<data-dir>/artifacts`)
     #[arg(long, env = "BURL_ARTIFACTS_DIR")]
@@ -585,6 +703,16 @@ async fn main() -> Result<()> {
                 .init();
             worker::cmd_worker(a).await
         }
+        Some(Commands::Node(a)) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    EnvFilter::new(
+                        "burl_server=info,burl_runner_local=info,burl_runner_container=info",
+                    )
+                }))
+                .init();
+            node_agent::cmd_node(*a).await
+        }
         other => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -661,20 +789,79 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         (None, None) => None,
     };
 
-    let has_auth = token.is_some() || trusted_auth_header.is_some() || oidc_service.is_some();
-    if !args.host.is_loopback() && !has_auth && !args.allow_insecure_no_auth {
-        bail!(
-            "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN), --trusted-auth-header (BURL_TRUSTED_AUTH_HEADER), or --oidc-issuer-url (BURL_OIDC_ISSUER_URL). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
-            args.host
-        );
-    }
+    let ldap_default_role: Role = args
+        .ldap_default_role
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("invalid --ldap-default-role: {e}"))?;
 
-    if !has_auth && !args.host.is_loopback() {
-        warn!(
-            "Running without authentication on non-loopback address {}",
-            args.host
-        );
-    }
+    let ldap_bind_password = args
+        .ldap_bind_password
+        .clone()
+        .filter(|s| !s.is_empty());
+    let bootstrap_admin_password = args
+        .bootstrap_admin_password
+        .clone()
+        .filter(|s| !s.is_empty());
+
+    let env_ldap_config = args
+        .ldap_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|url| -> Result<LdapConfig> {
+            let ca_cert_pem = match args
+                .ldap_ca_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) if raw.contains("-----BEGIN") => Some(raw.to_string()),
+                Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                    anyhow::anyhow!("failed to read --ldap-ca-cert '{path}': {e}")
+                })?),
+                None => None,
+            };
+            Ok(LdapConfig {
+                enabled: true,
+                url: url.to_string(),
+                start_tls: args.ldap_start_tls,
+                insecure_skip_verify: args.ldap_insecure_skip_verify,
+                ca_cert_pem,
+                bind_dn: args
+                    .ldap_bind_dn
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                bind_password: ldap_bind_password.clone(),
+                user_base_dn: args.ldap_user_base_dn.trim().to_string(),
+                user_filter: args.ldap_user_filter.trim().to_string(),
+                user_dn_template: args
+                    .ldap_user_dn_template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                username_attr: args.ldap_username_attr.trim().to_string(),
+                display_name_attr: args.ldap_display_name_attr.trim().to_string(),
+                email_attr: args.ldap_email_attr.trim().to_string(),
+                group_attr: args.ldap_group_attr.trim().to_string(),
+                group_base_dn: args
+                    .ldap_group_base_dn
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                group_filter: args.ldap_group_filter.trim().to_string(),
+                admin_groups: args.ldap_admin_group.clone(),
+                operator_groups: args.ldap_operator_group.clone(),
+                developer_groups: args.ldap_developer_group.clone(),
+                approver_groups: args.ldap_approver_group.clone(),
+                viewer_groups: args.ldap_viewer_group.clone(),
+                default_role: ldap_default_role,
+            })
+        })
+        .transpose()?;
 
     let max_job_age = match args
         .max_job_age
@@ -749,14 +936,14 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             .is_some();
 
     struct InitializedRunner {
-        runner: Arc<dyn JobRunner>,
+        runner: Option<Arc<dyn JobRunner>>,
         local_runner: Option<Arc<LocalWorktreeRunner>>,
         container_runner: Option<Arc<ContainerRunner>>,
         runner_name: &'static str,
     }
 
     let InitializedRunner {
-        runner,
+        runner: base_runner,
         local_runner,
         container_runner,
         runner_name,
@@ -766,7 +953,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             let worktrees_dir = args.data_dir.join("worktrees");
             let lr = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
             InitializedRunner {
-                runner: Arc::clone(&lr) as Arc<dyn JobRunner>,
+                runner: Some(Arc::clone(&lr) as Arc<dyn JobRunner>),
                 local_runner: Some(lr),
                 container_runner: None,
                 runner_name: "local-worktree",
@@ -846,10 +1033,20 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             }
             let lr = cr.local_worktrees();
             InitializedRunner {
-                runner: Arc::clone(&cr) as Arc<dyn JobRunner>,
+                runner: Some(Arc::clone(&cr) as Arc<dyn JobRunner>),
                 local_runner: Some(lr),
                 container_runner: Some(cr),
                 runner_name: engine.as_str(),
+            }
+        }
+        RunnerMode::Nodes => {
+            std::fs::create_dir_all(&args.data_dir)?;
+            info!("initializing remote compute node fleet runner (all jobs dispatch to connected `burl node` instances)");
+            InitializedRunner {
+                runner: None,
+                local_runner: None,
+                container_runner: None,
+                runner_name: "nodes",
             }
         }
         RunnerMode::K8s => {
@@ -872,7 +1069,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 "initializing Kubernetes Pod runner"
             );
             InitializedRunner {
-                runner: Arc::new(K8sPodRunner::try_default(cfg).await?),
+                runner: Some(Arc::new(K8sPodRunner::try_default(cfg).await?)),
                 local_runner: None,
                 container_runner: None,
                 runner_name: "k8s-pod",
@@ -926,6 +1123,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         audit_webhook_url.clone(),
         audit_webhook_secret.clone(),
         oidc_client_secret.clone(),
+        ldap_bind_password.clone(),
+        bootstrap_admin_password.clone(),
         args.s3_secret_key
             .as_deref()
             .map(str::trim)
@@ -948,8 +1147,80 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor))
             .await?
             .with_plugins_dir(args.data_dir.join("plugins").join("runtimes"))
-            .with_allowed_roots(allowed_repo_roots.clone()),
+            .with_allowed_roots(allowed_repo_roots.clone())
+            .with_env_ldap(env_ldap_config),
     );
+
+    // Bootstrap initial local Admin user when BURL_BOOTSTRAP_ADMIN_PASSWORD is supplied.
+    if let Some(raw_pw) = bootstrap_admin_password.clone() {
+        let admin_user = args.bootstrap_admin_username.trim().to_ascii_lowercase();
+        if admin_user.is_empty() || admin_user.contains(char::is_whitespace) {
+            bail!("--bootstrap-admin-username must be non-empty without whitespace");
+        }
+        let email = args
+            .bootstrap_admin_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        match store.get_user_by_username(&admin_user).await? {
+            Some(existing) if !existing.has_password => {
+                let hash = hash_password_async(raw_pw).await?;
+                let _ = store.set_user_password_hash(existing.id, Some(&hash)).await?;
+                if existing.role != Role::Admin {
+                    let _ = store
+                        .update_user_role_and_status(existing.id, Some(Role::Admin), Some(false))
+                        .await?;
+                }
+                info!(username = %admin_user, "set local password on bootstrapped Admin user");
+            }
+            Some(_) => {}
+            None => {
+                let hash = hash_password_async(raw_pw).await?;
+                let u = burl_core::User {
+                    id: uuid::Uuid::new_v4(),
+                    username: admin_user.clone(),
+                    display_name: admin_user.clone(),
+                    email,
+                    avatar_url: None,
+                    role: Role::Admin,
+                    auth_source: "local".to_string(),
+                    oidc_subject: None,
+                    oidc_issuer: None,
+                    ldap_dn: None,
+                    has_password: true,
+                    disabled: false,
+                    created_at: chrono::Utc::now(),
+                    last_login_at: None,
+                };
+                store.create_user_with_password(&u, Some(&hash)).await?;
+                info!(username = %admin_user, "created bootstrapped local Admin user");
+            }
+        }
+    }
+
+    let ldap_enabled_at_boot = settings.ldap_enabled().await;
+    let has_password_users_at_boot = store.has_password_users().await.unwrap_or(false);
+    let local_auth_enabled = args.local_auth || has_password_users_at_boot;
+    let password_auth_active = Arc::new(AtomicBool::new(local_auth_enabled || ldap_enabled_at_boot));
+
+    let has_auth = token.is_some()
+        || trusted_auth_header.is_some()
+        || oidc_service.is_some()
+        || local_auth_enabled
+        || ldap_enabled_at_boot;
+    if !args.host.is_loopback() && !has_auth && !args.allow_insecure_no_auth {
+        bail!(
+            "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN), --trusted-auth-header, --oidc-issuer-url, --ldap-url, or local database users (--local-auth / --bootstrap-admin-password). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
+            args.host
+        );
+    }
+    if !has_auth && !args.host.is_loopback() {
+        warn!(
+            "Running without authentication on non-loopback address {}",
+            args.host
+        );
+    }
     let provider_auth = ProviderAuthService::new(
         store.clone(),
         Arc::clone(&settings),
@@ -1076,6 +1347,40 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         s3_cfg,
     )?);
 
+    let resolved_control_plane_url = args
+        .control_plane_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| public_url.clone())
+        .unwrap_or_else(|| {
+            let host_str = if args.host.is_unspecified() {
+                "127.0.0.1".to_string()
+            } else if args.host.is_ipv6() {
+                format!("[{}]", args.host)
+            } else {
+                args.host.to_string()
+            };
+            format!("http://{}:{}", host_str, args.port)
+        });
+
+    let node_fleet = NodeFleet::new(
+        store.clone(),
+        Arc::clone(&settings),
+        Arc::clone(&redactor),
+        resolved_control_plane_url.clone(),
+        args.data_dir.join("node-workspaces"),
+    );
+
+    let runner: Arc<dyn JobRunner> = match args.runner {
+        RunnerMode::K8s => base_runner.expect("k8s runner initialized"),
+        RunnerMode::Nodes => HybridFleetRunner::new(Arc::clone(&node_fleet), None, true),
+        RunnerMode::Local | RunnerMode::Docker | RunnerMode::Podman => {
+            HybridFleetRunner::new(Arc::clone(&node_fleet), base_runner, false)
+        }
+    };
+
     let manager = JobManager::new(
         store.clone(),
         runner,
@@ -1101,22 +1406,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             max_audit_age,
             max_jobs: args.max_jobs,
             metrics: Arc::clone(&metrics),
-            control_plane_url: args
-                .control_plane_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    let host_str = if args.host.is_unspecified() {
-                        "127.0.0.1".to_string()
-                    } else if args.host.is_ipv6() {
-                        format!("[{}]", args.host)
-                    } else {
-                        args.host.to_string()
-                    };
-                    format!("http://{}:{}", host_str, args.port)
-                }),
+            control_plane_url: resolved_control_plane_url,
+            node_fleet: Some(Arc::clone(&node_fleet)),
         },
     );
 
@@ -1204,6 +1495,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         allowed_origins: Arc::new(allowed_origins.clone()),
         is_loopback_bind: args.host.is_loopback(),
         oidc: oidc_service.clone(),
+        local_auth_enabled,
+        password_auth_active,
         presence,
         public_url: public_url.clone(),
         session_ttl_secs,
@@ -1215,6 +1508,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         preview_tickets,
         lsp_semaphore,
         webpush,
+        node_fleet,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

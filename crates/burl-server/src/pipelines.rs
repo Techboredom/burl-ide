@@ -1354,6 +1354,7 @@ impl PipelineManager {
                 visibility: run.visibility,
                 project_id: pipeline.project_id,
                 task_id: None,
+                runner_tags: Vec::new(),
             };
 
             let created_job = match self

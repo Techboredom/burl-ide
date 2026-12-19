@@ -20,6 +20,9 @@ pub const CONTROL_PLANE_SECRET_ENVS: &[&str] = &[
     "BURL_S3_SECRET_KEY",
     "BURL_WORKER_TOKEN",
     "BURL_PREVIEW_SIGNING_SECRET",
+    "BURL_BOOTSTRAP_ADMIN_PASSWORD",
+    "BURL_LDAP_BIND_PASSWORD",
+    "BURL_NODE_TOKEN",
 ];
 
 /// Dynamic loader / shell / git execution-hijack environment variables that

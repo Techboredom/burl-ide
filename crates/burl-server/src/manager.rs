@@ -73,6 +73,7 @@ pub struct JobManagerConfig {
     pub max_jobs: Option<usize>,
     pub metrics: Arc<Metrics>,
     pub control_plane_url: String,
+    pub node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
 }
 
 /// Active channels handed to the Axum `/api/v1/worker/jobs/{id}/bridge` WebSocket handler
@@ -140,6 +141,7 @@ pub struct JobManager {
     control_plane_url: String,
     worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
     spend_limit_lock: Mutex<()>,
+    node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
 }
 
 impl JobManager {
@@ -196,6 +198,7 @@ impl JobManager {
             control_plane_url: config.control_plane_url.trim_end_matches('/').to_string(),
             worker_sessions: RwLock::new(HashMap::new()),
             spend_limit_lock: Mutex::new(()),
+            node_fleet: config.node_fleet,
         })
     }
 
@@ -635,6 +638,18 @@ impl JobManager {
         &self.projects_dir
     }
 
+    pub async fn is_remote_node_job(&self, job_id: Uuid) -> bool {
+        if self.runner_name == "nodes" {
+            return true;
+        }
+        if let Some(ref fleet) = self.node_fleet {
+            if fleet.is_job_assigned(job_id).await {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn supports_ephemeral_container_exec(&self) -> bool {
         (self.runner_name == "k8s-pod" && self.k8s_pvc_mount_path.is_some())
             || self.container_runner.is_some()
@@ -644,8 +659,17 @@ impl JobManager {
                 .is_some_and(|r| r.container_cli_available())
     }
 
-    pub fn inject_container_exec_env(&self, job_id: Uuid, env: &mut HashMap<String, String>) {
-        if self.supports_ephemeral_container_exec() {
+    pub async fn supports_ephemeral_container_exec_for_job(&self, job_id: Uuid) -> bool {
+        if let Some(ref fleet) = self.node_fleet {
+            if fleet.is_job_assigned(job_id).await {
+                return fleet.assigned_node_has_container_cli(job_id).await;
+            }
+        }
+        self.supports_ephemeral_container_exec()
+    }
+
+    pub async fn inject_container_exec_env(&self, job_id: Uuid, env: &mut HashMap<String, String>) {
+        if self.supports_ephemeral_container_exec_for_job(job_id).await {
             let exec_token = self.settings.derive_job_exec_token(job_id);
             env.insert(
                 "BURL_CONTROL_PLANE_URL".to_string(),
@@ -1084,6 +1108,24 @@ impl JobManager {
             return Ok(WorkspaceTarget::RemoteExec(job_id));
         }
 
+        if self.runner_name == "nodes" || job.assigned_node_id.is_some() {
+            if let Some(ref fleet) = self.node_fleet {
+                if fleet.is_job_node_connected(job_id).await {
+                    return Ok(WorkspaceTarget::RemoteExec(job_id));
+                }
+                let mirror = fleet.node_workspace_mirror_dir(job_id);
+                if mirror.is_dir() {
+                    return Ok(WorkspaceTarget::Local(mirror));
+                }
+            }
+            return Err(BurlError::InvalidState(format!(
+                "remote compute node '{}' is offline and no synced workspace mirror is available",
+                job.assigned_node_name
+                    .as_deref()
+                    .unwrap_or("unknown")
+            )));
+        }
+
         let has_provisioned_ws = job
             .workspace_path
             .as_deref()
@@ -1486,6 +1528,9 @@ impl JobManager {
             comparison_id,
             project_id: resolved_project_id,
             task_id: resolved_task_id,
+            runner_tags: burl_core::normalize_runner_tags(&req.runner_tags),
+            assigned_node_id: None,
+            assigned_node_name: None,
         };
 
         self.store.create_job(&job).await?;
@@ -1790,6 +1835,7 @@ impl JobManager {
                 visibility: req.visibility,
                 project_id: req.project_id,
                 task_id: None,
+                runner_tags: Vec::new(),
             };
             self.create_and_start_job_internal(
                 job_req,
@@ -2811,6 +2857,14 @@ impl JobManager {
             )
             .await;
 
+        if let Ok(Some(refreshed)) = self.store.get_job(job_id).await {
+            if refreshed.assigned_node_id.is_some() {
+                let _ = self
+                    .dashboard_tx
+                    .send(DashboardEvent::JobUpdated { job: refreshed });
+            }
+        }
+
         {
             let mut ws = self.workspaces.write().await;
             ws.insert(job_id, handle.clone());
@@ -2858,6 +2912,17 @@ impl JobManager {
             _ => {
                 self.execute_cli_job(&job, &handle, &extra_env, None, allow_repo_local)
                     .await;
+            }
+        }
+
+        // For jobs executed on a remote compute node, sync a git bundle back to the control plane
+        // so diffs, file viewing, and Apply-to-Project keep working even if the node disconnects.
+        if let Some(ref fleet) = self.node_fleet {
+            if fleet.is_job_assigned(job_id).await {
+                if let Err(e) = fleet.sync_job_bundle(job_id).await {
+                    warn!(job_id = %job_id, error = %e, "post-job git bundle sync from remote node failed");
+                }
+                fleet.release_job_slot(job_id).await;
             }
         }
 
@@ -2911,7 +2976,8 @@ impl JobManager {
         let auth_subpath = auth_env.auth_subpath.clone();
         let auth_env_vars = auth_env.env_vars;
         let mut job_env_clone = job_extra_env.clone();
-        self.inject_container_exec_env(job_id, &mut job_env_clone);
+        self.inject_container_exec_env(job_id, &mut job_env_clone)
+            .await;
         let acp_task = tokio::spawn(async move {
             let (bin_ov, extra_args, runtime_env) = if let Some(p) = plugin {
                 let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
@@ -3109,7 +3175,9 @@ impl JobManager {
             .await
             .unwrap_or_default();
 
+        let is_remote_node = self.is_remote_node_job(job_id).await;
         let use_worker_bridge = self.is_containerized_runner()
+            || is_remote_node
             || std::env::var("BURL_NATIVE_WORKER_MODE")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "subprocess" | "remote"));
@@ -3205,11 +3273,15 @@ impl JobManager {
                 );
             }
 
-            let status_note = match self.runner_name {
-                "k8s-pod" => "Native Rust agent worker Pod running".to_string(),
-                "docker" => "Native Rust agent Docker worker running".to_string(),
-                "podman" => "Native Rust agent Podman worker running".to_string(),
-                _ => "Native Rust agent headless worker running".to_string(),
+            let status_note = if is_remote_node {
+                "Native Rust agent running on remote compute node".to_string()
+            } else {
+                match self.runner_name {
+                    "k8s-pod" => "Native Rust agent worker Pod running".to_string(),
+                    "docker" => "Native Rust agent Docker worker running".to_string(),
+                    "podman" => "Native Rust agent Podman worker running".to_string(),
+                    _ => "Native Rust agent headless worker running".to_string(),
+                }
             };
             let _ = self
                 .transition_status(
@@ -3228,7 +3300,7 @@ impl JobManager {
             let control_url = self.control_plane_url.clone();
             let worker_token_cleanup = worker_token.clone();
             tokio::spawn(async move {
-                let res = if mgr.is_containerized_runner() {
+                let res = if mgr.is_containerized_runner() || is_remote_node {
                     let mut env_vars = HashMap::new();
                     for (k, v) in &extra_env_clone {
                         if !burl_core::is_blocked_child_env(k) {
@@ -3238,7 +3310,7 @@ impl JobManager {
                     env_vars.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
                     env_vars.insert("BURL_JOB_ID".to_string(), job_id.to_string());
                     env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
-                    mgr.inject_container_exec_env(job_id, &mut env_vars);
+                    mgr.inject_container_exec_env(job_id, &mut env_vars).await;
                     env_vars.insert(
                         "BURL_WORKSPACE_DIR".to_string(),
                         handle_clone.path.display().to_string(),
@@ -3312,7 +3384,7 @@ impl JobManager {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                     let mut exec_env = HashMap::new();
-                    mgr.inject_container_exec_env(job_id, &mut exec_env);
+                    mgr.inject_container_exec_env(job_id, &mut exec_env).await;
                     for (k, v) in exec_env {
                         cmd.env(k, v);
                     }
@@ -3377,7 +3449,8 @@ impl JobManager {
             let job_clone = job.clone();
             let ws_path = handle.path.clone();
             let mut extra_env_clone = job_extra_env.clone();
-            self.inject_container_exec_env(job_id, &mut extra_env_clone);
+            self.inject_container_exec_env(job_id, &mut extra_env_clone)
+                .await;
             tokio::spawn(async move {
                 burl_agent::native::run_native_job_with_mcp_and_env(
                     &job_clone,
@@ -3662,7 +3735,8 @@ impl JobManager {
         allow_repo_local: bool,
     ) {
         let job_id = job.id;
-        let resolve_locally = !self.is_containerized_runner();
+        let is_remote_node = self.is_remote_node_job(job_id).await;
+        let resolve_locally = !self.is_containerized_runner() && !is_remote_node;
         let runtime_cfg = if plugin.is_none() {
             self.settings.resolve_runtime_config(job.agent).await
         } else {
@@ -3756,7 +3830,8 @@ impl JobManager {
                 launch_spec.env.insert(k.clone(), v.clone());
             }
         }
-        self.inject_container_exec_env(job_id, &mut launch_spec.env);
+        self.inject_container_exec_env(job_id, &mut launch_spec.env)
+            .await;
 
         let mut custom_shell_audit: Option<CustomShellAuditCtx> = None;
         if job.agent == AgentKind::CustomShell {
@@ -4315,6 +4390,7 @@ impl JobManager {
             visibility: existing.visibility,
             project_id: existing.project_id,
             task_id: existing.task_id,
+            runner_tags: existing.runner_tags,
         };
 
         self.create_and_start_job(req, actor).await

@@ -108,7 +108,11 @@ pub(super) async fn origin_and_host_guard(
         state.is_loopback_bind,
         state.auth_token.is_some(),
         state.trusted_auth_header.is_some(),
-        state.oidc.is_some(),
+        state.oidc.is_some()
+            || state.local_auth_enabled
+            || state
+                .password_auth_active
+                .load(std::sync::atomic::Ordering::Relaxed),
     ) {
         let host_ok = host_header.is_some_and(is_loopback_authority);
         if !host_ok {

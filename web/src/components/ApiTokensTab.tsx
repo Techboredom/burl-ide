@@ -5,6 +5,7 @@ import {
   Copy,
   KeyRound,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Trash2,
@@ -25,6 +26,42 @@ export function ApiTokensTab({ me }: Props) {
   const [creating, setCreating] = useState(false);
   const [newPlaintext, setNewPlaintext] = useState<{ name: string; value: string } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Local account password change
+  const canChangeLocalPassword =
+    Boolean(me?.user.user_id) && (me?.auth_source === "local" || Boolean(me?.has_password));
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+    if (newPassword.length < 8) {
+      setPwError("New password must be at least 8 characters long.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPwError("New password and confirmation do not match.");
+      return;
+    }
+    setPwSaving(true);
+    try {
+      await api.changeMyPassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwSuccess("Password updated successfully.");
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : "Failed to update password");
+    } finally {
+      setPwSaving(false);
+    }
+  };
 
   const loadTokens = useCallback(async () => {
     setLoading(true);
@@ -88,6 +125,65 @@ export function ApiTokensTab({ me }: Props) {
 
   return (
     <div className="space-y-4">
+      {canChangeLocalPassword && (
+        <form
+          onSubmit={handleChangePassword}
+          className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4 space-y-3"
+        >
+          <div>
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-100">
+              <Lock className="h-4 w-4 text-amber-400" />
+              {me?.has_password ? "Change Account Password" : "Set Local Account Password"}
+            </h3>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              {me?.has_password
+                ? "Update your local database password used for username & password sign-in."
+                : "Set a password on your local account so you can sign in without a token."}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {me?.has_password && (
+              <input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                autoComplete="current-password"
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+              />
+            )}
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New password (min 8 chars)"
+              autoComplete="new-password"
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+            />
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Confirm new password"
+              autoComplete="new-password"
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/70 focus:outline-none"
+            />
+          </div>
+          {pwError && <p className="text-xs text-rose-400">{pwError}</p>}
+          {pwSuccess && <p className="text-xs text-emerald-400">{pwSuccess}</p>}
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={pwSaving || !newPassword || (Boolean(me?.has_password) && !currentPassword)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {pwSaving && <Loader2 className="h-3 w-3 animate-spin" />}
+              {me?.has_password ? "Update Password" : "Set Password"}
+            </button>
+          </div>
+        </form>
+      )}
+
       <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-4 space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>

@@ -35,6 +35,15 @@ fn sqlite_row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
     let created_str: String = row.get("created_at");
     let last_login_str: Option<String> = row.get("last_login_at");
     let disabled: i64 = row.get("disabled");
+    let auth_source: String = row
+        .try_get::<String, _>("auth_source")
+        .unwrap_or_else(|_| "local".to_string());
+    let ldap_dn: Option<String> = row.try_get("ldap_dn").ok().flatten();
+    let has_password: bool = row
+        .try_get::<Option<String>, _>("password_hash")
+        .ok()
+        .flatten()
+        .is_some_and(|h| !h.trim().is_empty());
     Ok(User {
         id: parse_uuid(&id_str, "user")?,
         username: row.get("username"),
@@ -42,8 +51,11 @@ fn sqlite_row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
         email: row.get("email"),
         avatar_url: row.get("avatar_url"),
         role: Role::from_str(&role_str).map_err(BurlError::Store)?,
+        auth_source,
         oidc_subject: row.get("oidc_subject"),
         oidc_issuer: row.get("oidc_issuer"),
+        ldap_dn,
+        has_password,
         disabled: disabled != 0,
         created_at: parse_dt(&created_str)?,
         last_login_at: last_login_str.as_deref().map(parse_dt).transpose()?,
@@ -55,6 +67,15 @@ fn pg_row_to_user(row: &sqlx::postgres::PgRow) -> Result<User> {
     let role_str: String = row.get("role");
     let created_str: String = row.get("created_at");
     let last_login_str: Option<String> = row.get("last_login_at");
+    let auth_source: String = row
+        .try_get::<String, _>("auth_source")
+        .unwrap_or_else(|_| "local".to_string());
+    let ldap_dn: Option<String> = row.try_get("ldap_dn").ok().flatten();
+    let has_password: bool = row
+        .try_get::<Option<String>, _>("password_hash")
+        .ok()
+        .flatten()
+        .is_some_and(|h| !h.trim().is_empty());
     Ok(User {
         id: parse_uuid(&id_str, "user")?,
         username: row.get("username"),
@@ -62,8 +83,11 @@ fn pg_row_to_user(row: &sqlx::postgres::PgRow) -> Result<User> {
         email: row.get("email"),
         avatar_url: row.get("avatar_url"),
         role: Role::from_str(&role_str).map_err(BurlError::Store)?,
+        auth_source,
         oidc_subject: row.get("oidc_subject"),
         oidc_issuer: row.get("oidc_issuer"),
+        ldap_dn,
+        has_password,
         disabled: row.get("disabled"),
         created_at: parse_dt(&created_str)?,
         last_login_at: last_login_str.as_deref().map(parse_dt).transpose()?,
@@ -221,12 +245,26 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
 // ---------------------------------------------------------------------------
 
 pub async fn sqlite_create_user(pool: &SqlitePool, user: &User) -> Result<()> {
+    sqlite_create_user_with_password(pool, user, None).await
+}
+
+pub async fn sqlite_create_user_with_password(
+    pool: &SqlitePool,
+    user: &User,
+    password_hash: Option<&str>,
+) -> Result<()> {
+    let auth_source = if user.auth_source.trim().is_empty() {
+        "local"
+    } else {
+        user.auth_source.as_str()
+    };
     sqlx::query(
         r#"
         INSERT INTO users (
             id, username, display_name, email, avatar_url, role,
-            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            auth_source, oidc_subject, oidc_issuer, ldap_dn, password_hash,
+            disabled, created_at, last_login_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         "#,
     )
     .bind(user.id.to_string())
@@ -235,8 +273,11 @@ pub async fn sqlite_create_user(pool: &SqlitePool, user: &User) -> Result<()> {
     .bind(&user.email)
     .bind(&user.avatar_url)
     .bind(user.role.as_str())
+    .bind(auth_source)
     .bind(&user.oidc_subject)
     .bind(&user.oidc_issuer)
+    .bind(&user.ldap_dn)
+    .bind(password_hash)
     .bind(if user.disabled { 1_i64 } else { 0_i64 })
     .bind(user.created_at.to_rfc3339())
     .bind(user.last_login_at.map(|t| t.to_rfc3339()))
@@ -244,6 +285,74 @@ pub async fn sqlite_create_user(pool: &SqlitePool, user: &User) -> Result<()> {
     .await
     .map_err(|e| BurlError::Store(format!("sqlite create_user failed: {e}")))?;
     Ok(())
+}
+
+pub async fn sqlite_get_user_credentials(
+    pool: &SqlitePool,
+    identifier: &str,
+) -> Result<Option<(User, Option<String>)>> {
+    let needle = identifier.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT * FROM users WHERE lower(username) = lower(?1) OR (email IS NOT NULL AND lower(email) = lower(?1)) LIMIT 1",
+    )
+    .bind(needle)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("sqlite get_user_credentials failed: {e}")))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let password_hash: Option<String> = row.try_get("password_hash").ok().flatten();
+    let user = sqlite_row_to_user(&row)?;
+    Ok(Some((user, password_hash)))
+}
+
+pub async fn sqlite_set_user_password_hash(
+    pool: &SqlitePool,
+    id: Uuid,
+    password_hash: Option<&str>,
+) -> Result<User> {
+    sqlx::query("UPDATE users SET password_hash = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(password_hash)
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite set_user_password_hash failed: {e}")))?;
+    sqlite_get_user(pool, id)
+        .await?
+        .ok_or_else(|| BurlError::NotFound(format!("user '{id}' not found")))
+}
+
+pub async fn sqlite_touch_user_last_login(pool: &SqlitePool, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE users SET last_login_at = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite touch_user_last_login failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn sqlite_delete_user(pool: &SqlitePool, id: Uuid) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM users WHERE id = ?1")
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite delete_user failed: {e}")))?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn sqlite_has_password_users(pool: &SqlitePool) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM users WHERE password_hash IS NOT NULL AND password_hash != '' AND disabled = 0 LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("sqlite has_password_users failed: {e}")))?;
+    Ok(row.is_some())
 }
 
 pub async fn sqlite_get_user(pool: &SqlitePool, id: Uuid) -> Result<Option<User>> {
@@ -398,8 +507,11 @@ pub async fn sqlite_upsert_oidc_user(
         email: email.map(|s| s.to_string()),
         avatar_url: avatar_url.map(|s| s.to_string()),
         role: mapped_role.unwrap_or(default_role),
+        auth_source: "oidc".to_string(),
         oidc_subject: Some(subject.to_string()),
         oidc_issuer: Some(issuer.to_string()),
+        ldap_dn: None,
+        has_password: false,
         disabled: false,
         created_at: now,
         last_login_at: Some(now),
@@ -408,8 +520,8 @@ pub async fn sqlite_upsert_oidc_user(
         r#"
         INSERT INTO users (
             id, username, display_name, email, avatar_url, role,
-            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            auth_source, oidc_subject, oidc_issuer, disabled, created_at, last_login_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
         "#,
     )
     .bind(user.id.to_string())
@@ -418,6 +530,7 @@ pub async fn sqlite_upsert_oidc_user(
     .bind(&user.email)
     .bind(&user.avatar_url)
     .bind(user.role.as_str())
+    .bind(&user.auth_source)
     .bind(&user.oidc_subject)
     .bind(&user.oidc_issuer)
     .bind(if user.disabled { 1i64 } else { 0i64 })
@@ -430,6 +543,131 @@ pub async fn sqlite_upsert_oidc_user(
     tx.commit()
         .await
         .map_err(|e| BurlError::Store(format!("commit sqlite upsert_oidc_user failed: {e}")))?;
+    Ok(user)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sqlite_upsert_ldap_user(
+    pool: &SqlitePool,
+    ldap_dn: &str,
+    preferred_username: &str,
+    display_name: &str,
+    email: Option<&str>,
+    mapped_role: Option<Role>,
+    default_role: Role,
+) -> Result<User> {
+    let now = Utc::now();
+    let dn_clean = ldap_dn.trim();
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| BurlError::Store(format!("begin sqlite upsert_ldap_user failed: {e}")))?;
+
+    let existing_row = sqlx::query("SELECT * FROM users WHERE lower(ldap_dn) = lower(?1)")
+        .bind(dn_clean)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite lookup ldap user failed: {e}")))?;
+
+    if let Some(row) = existing_row {
+        let existing = sqlite_row_to_user(&row)?;
+        let next_role = mapped_role.unwrap_or(existing.role);
+        let next_display = if display_name.trim().is_empty() {
+            existing.display_name.clone()
+        } else {
+            display_name.trim().to_string()
+        };
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET display_name = ?2,
+                email = COALESCE(?3, email),
+                role = ?4,
+                ldap_dn = ?5,
+                last_login_at = ?6
+            WHERE id = ?1
+            "#,
+        )
+        .bind(existing.id.to_string())
+        .bind(&next_display)
+        .bind(email)
+        .bind(next_role.as_str())
+        .bind(dn_clean)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite update ldap user failed: {e}")))?;
+
+        let updated_row = sqlx::query("SELECT * FROM users WHERE id = ?1")
+            .bind(existing.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("sqlite refetch ldap user failed: {e}")))?
+            .ok_or_else(|| BurlError::Store("updated ldap user disappeared".into()))?;
+        let user = sqlite_row_to_user(&updated_row)?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite upsert_ldap_user failed: {e}")))?;
+        return Ok(user);
+    }
+
+    let mut username = sanitize_username(preferred_username);
+    let name_taken = sqlx::query("SELECT id FROM users WHERE lower(username) = lower(?1)")
+        .bind(&username)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite check ldap username failed: {e}")))?
+        .is_some();
+    if name_taken {
+        username = format!("{username}-{}", &Uuid::new_v4().to_string()[..6]);
+    }
+
+    let user = User {
+        id: Uuid::new_v4(),
+        username,
+        display_name: if display_name.trim().is_empty() {
+            preferred_username.to_string()
+        } else {
+            display_name.trim().to_string()
+        },
+        email: email.map(|s| s.to_string()),
+        avatar_url: None,
+        role: mapped_role.unwrap_or(default_role),
+        auth_source: "ldap".to_string(),
+        oidc_subject: None,
+        oidc_issuer: None,
+        ldap_dn: Some(dn_clean.to_string()),
+        has_password: false,
+        disabled: false,
+        created_at: now,
+        last_login_at: Some(now),
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, display_name, email, avatar_url, role,
+            auth_source, ldap_dn, disabled, created_at, last_login_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "#,
+    )
+    .bind(user.id.to_string())
+    .bind(&user.username)
+    .bind(&user.display_name)
+    .bind(&user.email)
+    .bind(&user.avatar_url)
+    .bind(user.role.as_str())
+    .bind(&user.auth_source)
+    .bind(&user.ldap_dn)
+    .bind(0_i64)
+    .bind(user.created_at.to_rfc3339())
+    .bind(user.last_login_at.map(|t| t.to_rfc3339()))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("sqlite insert ldap user failed: {e}")))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit sqlite upsert_ldap_user failed: {e}")))?;
     Ok(user)
 }
 
@@ -456,8 +694,11 @@ pub async fn sqlite_ensure_local_user(
         email: email.map(|s| s.to_string()),
         avatar_url: None,
         role: default_role,
+        auth_source: "local".to_string(),
         oidc_subject: None,
         oidc_issuer: None,
+        ldap_dn: None,
+        has_password: false,
         disabled: false,
         created_at: now,
         last_login_at: Some(now),
@@ -503,7 +744,8 @@ pub async fn sqlite_resolve_session_by_hash(
             s.created_at AS s_created_at, s.expires_at AS s_expires_at,
             s.last_seen_at AS s_last_seen_at, s.user_agent AS s_user_agent, s.ip_address AS s_ip_address,
             u.id, u.username, u.display_name, u.email, u.avatar_url, u.role,
-            u.oidc_subject, u.oidc_issuer, u.disabled, u.created_at, u.last_login_at
+            u.auth_source, u.oidc_subject, u.oidc_issuer, u.ldap_dn, u.password_hash,
+            u.disabled, u.created_at, u.last_login_at
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = ?1
@@ -653,7 +895,8 @@ pub async fn sqlite_resolve_api_token_by_hash(
             t.created_at AS t_created_at, t.expires_at AS t_expires_at,
             t.last_used_at AS t_last_used_at, t.revoked_at AS t_revoked_at,
             u.id, u.username, u.display_name, u.email, u.avatar_url, u.role,
-            u.oidc_subject, u.oidc_issuer, u.disabled, u.created_at, u.last_login_at
+            u.auth_source, u.oidc_subject, u.oidc_issuer, u.ldap_dn, u.password_hash,
+            u.disabled, u.created_at, u.last_login_at
         FROM api_tokens t
         JOIN users u ON u.id = t.user_id
         WHERE t.token_hash = ?1
@@ -890,12 +1133,26 @@ pub async fn sqlite_delete_user_template(
 // ---------------------------------------------------------------------------
 
 pub async fn pg_create_user(pool: &PgPool, user: &User) -> Result<()> {
+    pg_create_user_with_password(pool, user, None).await
+}
+
+pub async fn pg_create_user_with_password(
+    pool: &PgPool,
+    user: &User,
+    password_hash: Option<&str>,
+) -> Result<()> {
+    let auth_source = if user.auth_source.trim().is_empty() {
+        "local"
+    } else {
+        user.auth_source.as_str()
+    };
     sqlx::query(
         r#"
         INSERT INTO users (
             id, username, display_name, email, avatar_url, role,
-            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            auth_source, oidc_subject, oidc_issuer, ldap_dn, password_hash,
+            disabled, created_at, last_login_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         "#,
     )
     .bind(user.id.to_string())
@@ -904,8 +1161,11 @@ pub async fn pg_create_user(pool: &PgPool, user: &User) -> Result<()> {
     .bind(&user.email)
     .bind(&user.avatar_url)
     .bind(user.role.as_str())
+    .bind(auth_source)
     .bind(&user.oidc_subject)
     .bind(&user.oidc_issuer)
+    .bind(&user.ldap_dn)
+    .bind(password_hash)
     .bind(user.disabled)
     .bind(user.created_at.to_rfc3339())
     .bind(user.last_login_at.map(|t| t.to_rfc3339()))
@@ -913,6 +1173,74 @@ pub async fn pg_create_user(pool: &PgPool, user: &User) -> Result<()> {
     .await
     .map_err(|e| BurlError::Store(format!("pg create_user failed: {e}")))?;
     Ok(())
+}
+
+pub async fn pg_get_user_credentials(
+    pool: &PgPool,
+    identifier: &str,
+) -> Result<Option<(User, Option<String>)>> {
+    let needle = identifier.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT * FROM users WHERE lower(username) = lower($1) OR (email IS NOT NULL AND lower(email) = lower($1)) LIMIT 1",
+    )
+    .bind(needle)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg get_user_credentials failed: {e}")))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let password_hash: Option<String> = row.try_get("password_hash").ok().flatten();
+    let user = pg_row_to_user(&row)?;
+    Ok(Some((user, password_hash)))
+}
+
+pub async fn pg_set_user_password_hash(
+    pool: &PgPool,
+    id: Uuid,
+    password_hash: Option<&str>,
+) -> Result<User> {
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        .bind(id.to_string())
+        .bind(password_hash)
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg set_user_password_hash failed: {e}")))?;
+    pg_get_user(pool, id)
+        .await?
+        .ok_or_else(|| BurlError::NotFound(format!("user '{id}' not found")))
+}
+
+pub async fn pg_touch_user_last_login(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE users SET last_login_at = $2 WHERE id = $1")
+        .bind(id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg touch_user_last_login failed: {e}")))?;
+    Ok(())
+}
+
+pub async fn pg_delete_user(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg delete_user failed: {e}")))?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn pg_has_password_users(pool: &PgPool) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM users WHERE password_hash IS NOT NULL AND password_hash != '' AND disabled = FALSE LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg has_password_users failed: {e}")))?;
+    Ok(row.is_some())
 }
 
 pub async fn pg_get_user(pool: &PgPool, id: Uuid) -> Result<Option<User>> {
@@ -1078,8 +1406,11 @@ pub async fn pg_upsert_oidc_user(
         email: email.map(|s| s.to_string()),
         avatar_url: avatar_url.map(|s| s.to_string()),
         role: mapped_role.unwrap_or(default_role),
+        auth_source: "oidc".to_string(),
         oidc_subject: Some(subject.to_string()),
         oidc_issuer: Some(issuer.to_string()),
+        ldap_dn: None,
+        has_password: false,
         disabled: false,
         created_at: now,
         last_login_at: Some(now),
@@ -1088,8 +1419,8 @@ pub async fn pg_upsert_oidc_user(
         r#"
         INSERT INTO users (
             id, username, display_name, email, avatar_url, role,
-            oidc_subject, oidc_issuer, disabled, created_at, last_login_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            auth_source, oidc_subject, oidc_issuer, disabled, created_at, last_login_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         "#,
     )
     .bind(user.id.to_string())
@@ -1098,6 +1429,7 @@ pub async fn pg_upsert_oidc_user(
     .bind(&user.email)
     .bind(&user.avatar_url)
     .bind(user.role.as_str())
+    .bind(&user.auth_source)
     .bind(&user.oidc_subject)
     .bind(&user.oidc_issuer)
     .bind(user.disabled)
@@ -1110,6 +1442,137 @@ pub async fn pg_upsert_oidc_user(
     tx.commit()
         .await
         .map_err(|e| BurlError::Store(format!("commit pg upsert_oidc_user failed: {e}")))?;
+    Ok(user)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pg_upsert_ldap_user(
+    pool: &PgPool,
+    ldap_dn: &str,
+    preferred_username: &str,
+    display_name: &str,
+    email: Option<&str>,
+    mapped_role: Option<Role>,
+    default_role: Role,
+) -> Result<User> {
+    let now = Utc::now();
+    let dn_clean = ldap_dn.trim();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| BurlError::Store(format!("begin pg upsert_ldap_user failed: {e}")))?;
+
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(pg_oidc_lock_key("ldap", &dn_clean.to_ascii_lowercase()))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg ldap advisory lock failed: {e}")))?;
+
+    let existing_row = sqlx::query("SELECT * FROM users WHERE lower(ldap_dn) = lower($1)")
+        .bind(dn_clean)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg lookup ldap user failed: {e}")))?;
+
+    if let Some(row) = existing_row {
+        let existing = pg_row_to_user(&row)?;
+        let next_role = mapped_role.unwrap_or(existing.role);
+        let next_display = if display_name.trim().is_empty() {
+            existing.display_name.clone()
+        } else {
+            display_name.trim().to_string()
+        };
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET display_name = $2,
+                email = COALESCE($3, email),
+                role = $4,
+                ldap_dn = $5,
+                last_login_at = $6
+            WHERE id = $1
+            "#,
+        )
+        .bind(existing.id.to_string())
+        .bind(&next_display)
+        .bind(email)
+        .bind(next_role.as_str())
+        .bind(dn_clean)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg update ldap user failed: {e}")))?;
+
+        let updated_row = sqlx::query("SELECT * FROM users WHERE id = $1")
+            .bind(existing.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BurlError::Store(format!("pg refetch ldap user failed: {e}")))?
+            .ok_or_else(|| BurlError::Store("updated ldap user disappeared".into()))?;
+        let user = pg_row_to_user(&updated_row)?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit pg upsert_ldap_user failed: {e}")))?;
+        return Ok(user);
+    }
+
+    let mut username = sanitize_username(preferred_username);
+    let name_taken = sqlx::query("SELECT id FROM users WHERE lower(username) = lower($1)")
+        .bind(&username)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| BurlError::Store(format!("pg check ldap username failed: {e}")))?
+        .is_some();
+    if name_taken {
+        username = format!("{username}-{}", &Uuid::new_v4().to_string()[..6]);
+    }
+
+    let user = User {
+        id: Uuid::new_v4(),
+        username,
+        display_name: if display_name.trim().is_empty() {
+            preferred_username.to_string()
+        } else {
+            display_name.trim().to_string()
+        },
+        email: email.map(|s| s.to_string()),
+        avatar_url: None,
+        role: mapped_role.unwrap_or(default_role),
+        auth_source: "ldap".to_string(),
+        oidc_subject: None,
+        oidc_issuer: None,
+        ldap_dn: Some(dn_clean.to_string()),
+        has_password: false,
+        disabled: false,
+        created_at: now,
+        last_login_at: Some(now),
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, display_name, email, avatar_url, role,
+            auth_source, ldap_dn, disabled, created_at, last_login_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "#,
+    )
+    .bind(user.id.to_string())
+    .bind(&user.username)
+    .bind(&user.display_name)
+    .bind(&user.email)
+    .bind(&user.avatar_url)
+    .bind(user.role.as_str())
+    .bind(&user.auth_source)
+    .bind(&user.ldap_dn)
+    .bind(false)
+    .bind(user.created_at.to_rfc3339())
+    .bind(user.last_login_at.map(|t| t.to_rfc3339()))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| BurlError::Store(format!("pg insert ldap user failed: {e}")))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| BurlError::Store(format!("commit pg upsert_ldap_user failed: {e}")))?;
     Ok(user)
 }
 
@@ -1136,8 +1599,11 @@ pub async fn pg_ensure_local_user(
         email: email.map(|s| s.to_string()),
         avatar_url: None,
         role: default_role,
+        auth_source: "local".to_string(),
         oidc_subject: None,
         oidc_issuer: None,
+        ldap_dn: None,
+        has_password: false,
         disabled: false,
         created_at: now,
         last_login_at: Some(now),
@@ -1183,7 +1649,8 @@ pub async fn pg_resolve_session_by_hash(
             s.created_at AS s_created_at, s.expires_at AS s_expires_at,
             s.last_seen_at AS s_last_seen_at, s.user_agent AS s_user_agent, s.ip_address AS s_ip_address,
             u.id, u.username, u.display_name, u.email, u.avatar_url, u.role,
-            u.oidc_subject, u.oidc_issuer, u.disabled, u.created_at, u.last_login_at
+            u.auth_source, u.oidc_subject, u.oidc_issuer, u.ldap_dn, u.password_hash,
+            u.disabled, u.created_at, u.last_login_at
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = $1
@@ -1330,7 +1797,8 @@ pub async fn pg_resolve_api_token_by_hash(
             t.created_at AS t_created_at, t.expires_at AS t_expires_at,
             t.last_used_at AS t_last_used_at, t.revoked_at AS t_revoked_at,
             u.id, u.username, u.display_name, u.email, u.avatar_url, u.role,
-            u.oidc_subject, u.oidc_issuer, u.disabled, u.created_at, u.last_login_at
+            u.auth_source, u.oidc_subject, u.oidc_issuer, u.ldap_dn, u.password_hash,
+            u.disabled, u.created_at, u.last_login_at
         FROM api_tokens t
         JOIN users u ON u.id = t.user_id
         WHERE t.token_hash = $1
