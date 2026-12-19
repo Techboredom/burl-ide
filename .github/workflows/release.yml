@@ -93,21 +93,29 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
   binaries:
-    name: Build Binary (${{ matrix.target }})
+    name: Build Binary (${{ matrix.label }})
     needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - label: linux-x86_64-glibc2.31
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+            docker_builder: rust:1-bullseye
+          - label: linux-aarch64-glibc2.31
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-15
+            docker_builder: rust:1-bullseye
+          - label: macos-aarch64
+            os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15
+            docker_builder: ""
+          - label: macos-x86_64
+            os: macos-15
             target: x86_64-apple-darwin
+            docker_builder: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -127,18 +135,35 @@ jobs:
           npm ci
           npm run build
 
-      - name: Setup Rust Target
+      - name: Setup Rust Target (macOS)
+        if: matrix.docker_builder == ''
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Rust Cache
+      - name: Rust Cache (macOS)
+        if: matrix.docker_builder == ''
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
-      - name: Build Release Binary
+      - name: Build Release Binary (macOS)
+        if: matrix.docker_builder == ''
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: thin
         run: cargo build --release --locked --target ${{ matrix.target }} -p burl-server
+
+      - name: Build Release Binary (Linux glibc 2.31 via Docker)
+        if: matrix.docker_builder != ''
+        run: |
+          docker run --rm \
+            -v "${PWD}:/src" \
+            -w /src \
+            -e CARGO_PROFILE_RELEASE_STRIP=symbols \
+            -e CARGO_PROFILE_RELEASE_LTO=thin \
+            "${{ matrix.docker_builder }}" \
+            cargo build --release --locked --target ${{ matrix.target }} -p burl-server
 
       - name: Package Release Archive
         env:
@@ -149,7 +174,7 @@ jobs:
           mkdir -p "$PKG_DIR"
           cp "target/${TARGET}/release/burl" "$PKG_DIR/burl"
           cp README.md "$PKG_DIR/README.md"
-          tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
+          GZIP=-9 tar -czf "${PKG_DIR}.tar.gz" "$PKG_DIR"
 
       - name: Upload Binary Archive
         uses: actions/upload-artifact@v4

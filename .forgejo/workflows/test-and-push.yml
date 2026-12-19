@@ -232,10 +232,12 @@ jobs:
           COPY web/ ./
           RUN npm run build
 
-          FROM rust:1-bookworm AS binary-builder
+          FROM rust:1-bullseye AS binary-builder
           ARG TAG
           ARG CARGO_BUILD_JOBS=4
           ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+          ENV CARGO_PROFILE_RELEASE_STRIP=symbols
+          ENV CARGO_PROFILE_RELEASE_LTO=thin
           WORKDIR /src
           RUN dpkg --print-architecture > /tmp/host_arch && \
               HOST_ARCH="$(cat /tmp/host_arch)" && \
@@ -270,7 +272,7 @@ jobs:
                 mkdir -p "/tmp/${PKG_DIR}" && \
                 cp "target/${TARGET}/release/burl" "/tmp/${PKG_DIR}/burl" && \
                 cp README.md "/tmp/${PKG_DIR}/README.md" && \
-                tar -C /tmp -czf "/out/${PKG_DIR}.tar.gz" "${PKG_DIR}" && \
+                GZIP=-9 tar -C /tmp -czf "/out/${PKG_DIR}.tar.gz" "${PKG_DIR}" && \
                 rm -rf "/tmp/${PKG_DIR}"; \
               done
 
@@ -335,8 +337,8 @@ jobs:
             const body = [
               "## Deployment Artifacts",
               "",
-              "### Prebuilt Linux Binaries (`amd64` & `arm64`)",
-              "Download the archive matching your platform below and verify with `SHA256SUMS.txt`:",
+              "### Prebuilt Linux Binaries (`amd64` & `arm64`, glibc 2.31+)",
+              "Compatible with Debian 11+, Ubuntu 22.04+, RHEL/AlmaLinux/Rocky 9+, and newer Linux distros. Download the archive matching your platform below and verify with `SHA256SUMS.txt`:",
               "```bash",
               `tar -xzf burl-${tag}-x86_64-unknown-linux-gnu.tar.gz`,
               `./burl-${tag}-x86_64-unknown-linux-gnu/burl serve`,
@@ -398,10 +400,16 @@ jobs:
               echo "Deleting previous asset ${NAME} (id=${EXISTING_ASSET_ID})"
               curl -fsS -X DELETE -H "$AUTH_HEADER" "${API_BASE}/releases/${RELEASE_ID}/assets/${EXISTING_ASSET_ID}" > /dev/null
             fi
-            echo "Uploading release asset ${NAME}..."
-            curl -fsS -X POST \
+            echo "Uploading release asset ${NAME} ($(du -h "$FILE" | cut -f1))..."
+            UPLOAD_CODE="$(curl -sS -o /tmp/upload-resp.txt -w '%{http_code}' -X POST \
               -H "$AUTH_HEADER" \
               -F "attachment=@${FILE}" \
-              "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}" > /dev/null
+              "${API_BASE}/releases/${RELEASE_ID}/assets?name=${NAME}")"
+            if [ "$UPLOAD_CODE" -lt 200 ] || [ "$UPLOAD_CODE" -ge 300 ]; then
+              echo "ERROR: Upload of ${NAME} failed with HTTP ${UPLOAD_CODE}:" >&2
+              cat /tmp/upload-resp.txt >&2
+              echo "" >&2
+              exit 1
+            fi
           done
           echo "Published Forgejo release ${TAG} (id=${RELEASE_ID})"
