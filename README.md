@@ -287,9 +287,20 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 
 Run Burl as a single self-contained Rust binary on any Linux VM or bare-metal server—with embedded SQLite WAL (or optional PostgreSQL), local `git worktree` isolation, and automatic Docker/Podman detection for ephemeral `rust`/`python`/`gcc` build & test containers.
 
-#### 1. Install the Prebuilt Binary
+#### 1. Choose & Install the Prebuilt Binary
 
-Download the release archive matching your architecture (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) from **GitHub Releases** and verify its checksum:
+Every Burl release includes the same single `burl` binary (which serves the control plane + embedded Web UI via `burl serve`, joins a fleet as a remote compute node via `burl node`, runs headless workers via `burl worker`, and acts as the remote CLI via `burl run` / `ls` / `logs` / `attach`). Pick the artifact matching your OS and architecture:
+
+| Release Artifact | Target Platform | Compatibility & Intended Use |
+| --- | --- | --- |
+| `burl-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Linux `amd64` / `x86_64` | Built against **glibc 2.31** — works on Debian 11+, Ubuntu 20.04/22.04/24.04+, RHEL/AlmaLinux/Rocky 9+, and newer Linux servers & compute nodes |
+| `burl-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` | Linux `arm64` / `aarch64` | Built against **glibc 2.31** — works on ARM64 servers, Raspberry Pi 4/5 (64-bit), AWS Graviton, and Oracle/Ampere Linux hosts |
+| `burl-vX.Y.Z-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon (`M1`–`M4`) | Native macOS CLI client, local single-node server, or macOS remote compute node (`burl node`) |
+| `burl-vX.Y.Z-x86_64-apple-darwin.tar.gz` | macOS Intel (`x86_64`) | Native Intel macOS CLI client, local server, or remote compute node |
+| `burl-X.Y.Z.tgz` | Kubernetes (Helm v3) | Packaged Helm chart for deploying HA `burl` + `burl-agent` Pods on Kubernetes |
+| `SHA256SUMS.txt` | All platforms | SHA-256 checksums for verifying downloaded release archives |
+
+Download the archive matching your Linux architecture from **GitHub Releases** and verify its checksum:
 
 ```bash
 REPO="burl-dev/BurlIDE" # replace with your GitHub org/repo if forked
@@ -564,7 +575,7 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 - **GitHub Releases (`.github/workflows/release.yml`):**
   - Triggered by pushing a semver tag (e.g. `git tag v1.6.1 && git push origin v1.6.1`) or via `workflow_dispatch`.
   - Publishes:
-    - **Prebuilt binaries** (`linux/x86_64`, `linux/aarch64`, `macos/aarch64`, `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
+    - **Prebuilt binaries** (`linux/x86_64` and `linux/aarch64` built against **glibc 2.31+** for Debian 11+/Ubuntu 20.04+/RHEL/AlmaLinux/Rocky 9+, plus `macos/aarch64` and `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
     - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` and `ghcr.io/<owner>/burl-agent`.
     - **Packaged Helm chart** (`burl-<version>.tgz` attached to the GitHub Release and pushed as an OCI chart to `oci://ghcr.io/<owner>/charts/burl`).
 
