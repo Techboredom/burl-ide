@@ -158,6 +158,7 @@ struct PendingTool {
     turn: Option<u32>,
     started_at: DateTime<Utc>,
     command: Option<String>,
+    working_dir: Option<String>,
     file_path: Option<String>,
     change_kind: Option<FileChangeKind>,
 }
@@ -218,21 +219,45 @@ impl CliEventAuditTracker {
                     format!("anon-{}", self.anon_counter)
                 });
                 let (file_path, change_kind) = match file_info {
-                    Some((p, k)) => (Some(p), Some(k)),
+                    Some((p, k)) => (
+                        Some(relativize_to_working_dir(&p, &self.working_dir)),
+                        Some(k),
+                    ),
                     None => (None, None),
                 };
-                self.pending_tools.insert(
-                    key,
-                    PendingTool {
-                        tool_name: tool.clone(),
-                        event_seq: event_seq as i64,
-                        turn: self.current_turn,
-                        started_at: Utc::now(),
-                        command,
-                        file_path,
-                        change_kind,
-                    },
-                );
+                let tool_cwd = input
+                    .get("Cwd")
+                    .or_else(|| input.get("cwd"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if let Some(existing) = self.pending_tools.get_mut(&key) {
+                    if existing.command.is_none() {
+                        existing.command = command;
+                    }
+                    if existing.working_dir.is_none() {
+                        existing.working_dir = tool_cwd;
+                    }
+                    if existing.file_path.is_none() {
+                        existing.file_path = file_path;
+                        existing.change_kind = change_kind;
+                    }
+                } else {
+                    self.pending_tools.insert(
+                        key,
+                        PendingTool {
+                            tool_name: tool.clone(),
+                            event_seq: event_seq as i64,
+                            turn: self.current_turn,
+                            started_at: Utc::now(),
+                            command,
+                            working_dir: tool_cwd,
+                            file_path,
+                            change_kind,
+                        },
+                    );
+                }
                 None
             }
             EventPayload::ToolCallFinished {
@@ -276,7 +301,11 @@ impl CliEventAuditTracker {
                         tool_call_id: call_id.clone(),
                         tool_name: pending.tool_name,
                         command: cmd_str,
-                        working_dir: Some(self.working_dir.clone()),
+                        working_dir: Some(
+                            pending
+                                .working_dir
+                                .unwrap_or_else(|| self.working_dir.clone()),
+                        ),
                         started_at: pending.started_at,
                         finished_at: Some(finished_at),
                         duration_ms: Some(duration_ms),
@@ -350,6 +379,9 @@ fn extract_command_from_tool(tool: &str, input: &Value) -> Option<String> {
     }
     input
         .get("command")
+        .or_else(|| input.get("CommandLine"))
+        .or_else(|| input.get("command_line"))
+        .or_else(|| input.get("commandLine"))
         .or_else(|| input.get("cmd"))
         .or_else(|| input.get("script"))
         .and_then(Value::as_str)
@@ -370,16 +402,25 @@ fn extract_file_change_from_tool(tool: &str, input: &Value) -> Option<(String, F
         | "multiedit"
         | "str_replace_editor"
         | "apply_patch"
-        | "replace_file_content" => FileChangeKind::Modified,
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "sed_file"
+        | "notebook_edit" => FileChangeKind::Modified,
         "delete_file" | "remove_file" => FileChangeKind::Deleted,
         _ => return None,
     };
 
     let path = input
         .get("path")
+        .or_else(|| input.get("Path"))
         .or_else(|| input.get("file_path"))
         .or_else(|| input.get("filePath"))
+        .or_else(|| input.get("FilePath"))
         .or_else(|| input.get("target_file"))
+        .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("targetFile"))
+        .or_else(|| input.get("notebook_path"))
+        .or_else(|| input.get("NotebookPath"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?
@@ -388,9 +429,29 @@ fn extract_file_change_from_tool(tool: &str, input: &Value) -> Option<(String, F
     Some((path, kind))
 }
 
+fn relativize_to_working_dir(path: &str, working_dir: &str) -> String {
+    let wd = working_dir.trim_end_matches('/');
+    if !wd.is_empty() {
+        if let Some(rest) = path.strip_prefix(wd) {
+            if let Some(rel) = rest.strip_prefix('/') {
+                if !rel.is_empty() {
+                    return rel.to_string();
+                }
+            }
+        }
+    }
+    path.to_string()
+}
+
 fn parse_exit_code_from_output(out: &str) -> Option<i32> {
-    let first = out.lines().next()?;
-    first.strip_prefix("exit_code:")?.trim().parse::<i32>().ok()
+    let first = out.lines().next()?.trim();
+    if let Some(rest) = first.strip_prefix("exit_code:") {
+        return rest.trim().parse::<i32>().ok();
+    }
+    if let Some(rest) = first.strip_prefix("Command exited with code ") {
+        return rest.trim_end_matches('.').trim().parse::<i32>().ok();
+    }
+    None
 }
 
 /// Reconciles actual workspace filesystem mutations via `git status` & `git diff`
@@ -852,6 +913,114 @@ mod tests {
                 assert_eq!(cmd.policy_action, Some(PolicyAction::RequireApproval));
             }
             _ => panic!("expected command entry"),
+        }
+    }
+
+    #[test]
+    fn cli_event_tracker_captures_antigravity_stream_json_commands_and_files() {
+        let job = Job {
+            id: Uuid::new_v4(),
+            title: "Antigravity audit test".into(),
+            prompt: "Run tests and edit file".into(),
+            agent: AgentKind::Antigravity,
+            runtime_plugin_id: None,
+            repo_path: "/repo".into(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: Some("/repo".into()),
+            command_override: None,
+            model: None,
+            status: JobStatus::Running,
+            exit_code: None,
+            error_message: None,
+            created_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            finished_at: None,
+            last_seq: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: None,
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: None,
+            max_cost_usd: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: burl_core::JobVisibility::Shared,
+            comparison_id: None,
+            project_id: None,
+            task_id: None,
+            runner_tags: Vec::new(),
+            assigned_node_id: None,
+            assigned_node_name: None,
+        };
+        let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
+        let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);
+
+        let lines = [
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello_audit","Cwd":"/repo/sub"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.4,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello_audit","Cwd":"/repo/sub"},"output":"Command exited with code 0.\n\nCommand output:\nhello_audit\n"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/repo/src/lib.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"write_file","duration_seconds":0.2,"tool_info":{"name":"write_file","parameters":{"Path":"/repo/src/lib.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"multi_replace_file_content","tool_info":{"name":"multi_replace_file_content","parameters":{"TargetFile":"/repo/Cargo.toml"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"DONE","step_type":"tool","tool_name":"multi_replace_file_content","duration_seconds":0.1,"tool_info":{"name":"multi_replace_file_content","parameters":{"TargetFile":"/repo/Cargo.toml"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"},"output":"Command exited with code 101.\n"}}}"#,
+        ];
+
+        let mut recorded = Vec::new();
+        let mut seq = 1u64;
+        for line in lines {
+            for payload in burl_agent::parse_output_line(
+                AgentKind::Antigravity,
+                burl_core::OutputStream::Stdout,
+                line,
+            ) {
+                if let Some(entry) = tracker.observe(seq, &payload) {
+                    recorded.push(entry);
+                }
+                seq += 1;
+            }
+        }
+
+        assert_eq!(recorded.len(), 4);
+        match &recorded[0] {
+            TrackedAuditEntry::Command(cmd) => {
+                assert_eq!(cmd.agent, AgentKind::Antigravity);
+                assert_eq!(cmd.tool_name, "run_command");
+                assert_eq!(cmd.command, "echo hello_audit");
+                assert_eq!(cmd.working_dir.as_deref(), Some("/repo/sub"));
+                assert_eq!(cmd.exit_code, Some(0));
+                assert!(cmd
+                    .output_excerpt
+                    .as_deref()
+                    .is_some_and(|o| o.contains("hello_audit")));
+            }
+            _ => panic!("expected first audit entry to be command"),
+        }
+        match &recorded[1] {
+            TrackedAuditEntry::FileChange(fc) => {
+                assert_eq!(fc.agent, AgentKind::Antigravity);
+                assert_eq!(fc.source, "tool:write_file");
+                assert_eq!(fc.path, "src/lib.rs");
+                assert_eq!(fc.change_kind, FileChangeKind::Modified);
+            }
+            _ => panic!("expected second audit entry to be file change"),
+        }
+        match &recorded[2] {
+            TrackedAuditEntry::FileChange(fc) => {
+                assert_eq!(fc.source, "tool:multi_replace_file_content");
+                assert_eq!(fc.path, "Cargo.toml");
+            }
+            _ => panic!("expected third audit entry to be file change"),
+        }
+        match &recorded[3] {
+            TrackedAuditEntry::Command(cmd) => {
+                assert_eq!(cmd.command, "cargo test");
+                assert_eq!(cmd.exit_code, Some(101));
+            }
+            _ => panic!("expected fourth audit entry to be failed command"),
         }
     }
 

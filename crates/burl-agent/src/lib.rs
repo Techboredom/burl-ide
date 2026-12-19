@@ -418,12 +418,13 @@ pub fn parse_output_line(_agent: AgentKind, stream: OutputStream, line: &str) ->
 }
 
 /// Parses Antigravity (`agy -p ... --output-format stream-json`) JSON-lines events
-/// which use an `"event"` discriminator (`step_update`, `result`, `error`).
+/// which use an `"event"` discriminator (`init`, `step_update`, `result`, `error`).
 fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
     let event_kind = json.get("event")?.as_str()?;
     let mut out = Vec::new();
 
     match event_kind {
+        "init" => Some(out),
         "result" => {
             let res = json.get("result")?;
             if let Some(text) = res.get("response").and_then(Value::as_str) {
@@ -443,7 +444,12 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                 }
             }
             if let Some(usage) = res.get("usage") {
-                push_usage_event(usage, 1, None, &mut out);
+                let turn = res
+                    .get("num_turns")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.max(1) as u32)
+                    .unwrap_or(1);
+                push_usage_event(usage, turn, None, &mut out);
             }
             Some(out)
         }
@@ -468,6 +474,10 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                 }
             }
 
+            if step_type == "user_input" {
+                return Some(out);
+            }
+
             if delta.is_some()
                 || matches!(step_type, "agent_response" | "thinking" | "planner_response")
             {
@@ -485,23 +495,94 @@ fn parse_antigravity_event_json(json: &Value) -> Option<Vec<EventPayload>> {
                 return Some(out);
             }
 
-            // Emit a clean tool completion summary when non-text steps finish.
-            if state == "DONE" && !step_type.is_empty() {
-                let step_idx = su.get("step_index").and_then(Value::as_u64);
-                let dur = su
-                    .get("duration_seconds")
-                    .and_then(Value::as_f64)
-                    .map(|d| format!(" ({d:.1}s)"))
-                    .unwrap_or_default();
-                let summary = match step_idx {
-                    Some(i) => format!("Step #{i}: {step_type} completed{dur}"),
-                    None => format!("{step_type} completed{dur}"),
+            let step_idx = su.get("step_index").and_then(Value::as_u64);
+            let call_id = su
+                .get("tool_call_id")
+                .or_else(|| su.pointer("/tool_info/call_id"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| step_idx.map(|i| format!("step-{i}")));
+            let tool_name = su
+                .get("tool_name")
+                .or_else(|| su.pointer("/tool_info/name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+
+            // Tool invocation started (`state == "ACTIVE"` / `"RUNNING"` / `"STARTED"`).
+            if (step_type == "tool" || tool_name.is_some())
+                && matches!(state, "ACTIVE" | "RUNNING" | "STARTED")
+            {
+                if let Some(name) = tool_name {
+                    let input = su
+                        .pointer("/tool_info/parameters")
+                        .or_else(|| su.pointer("/tool_info/input"))
+                        .or_else(|| su.get("parameters"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    out.push(EventPayload::ToolCallStarted {
+                        call_id,
+                        tool: name.to_string(),
+                        input,
+                    });
+                }
+                return Some(out);
+            }
+
+            // Emit structured tool completion (real tool name, output & error state) when a step finishes.
+            let is_terminal = matches!(
+                state,
+                "DONE" | "ERROR" | "FAILED" | "CANCELLED" | "CANCELED" | "DENIED"
+            );
+            if is_terminal && (!step_type.is_empty() || tool_name.is_some()) {
+                let effective_tool = tool_name.unwrap_or(step_type);
+                let tool_output = su
+                    .pointer("/tool_info/output")
+                    .or_else(|| su.get("output"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let tool_error = su
+                    .pointer("/tool_info/error")
+                    .or_else(|| su.get("error"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+
+                let output = if let Some(out_str) = tool_output {
+                    out_str.to_string()
+                } else if let Some(err_str) = tool_error {
+                    err_str.to_string()
+                } else {
+                    let dur = su
+                        .get("duration_seconds")
+                        .and_then(Value::as_f64)
+                        .map(|d| format!(" ({d:.1}s)"))
+                        .unwrap_or_default();
+                    match step_idx {
+                        Some(i) => format!("Step #{i}: {effective_tool} completed{dur}"),
+                        None => format!("{effective_tool} completed{dur}"),
+                    }
                 };
+
+                let nonzero_exit = tool_output
+                    .and_then(|o| o.lines().next())
+                    .and_then(|first| first.trim().strip_prefix("Command exited with code "))
+                    .and_then(|rest| rest.trim_end_matches('.').trim().parse::<i32>().ok())
+                    .is_some_and(|code| code != 0);
+
+                let is_error = matches!(
+                    state,
+                    "ERROR" | "FAILED" | "CANCELLED" | "CANCELED" | "DENIED"
+                ) || su
+                    .pointer("/tool_info/is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || tool_error.is_some()
+                    || nonzero_exit;
+
                 out.push(EventPayload::ToolCallFinished {
-                    call_id: step_idx.map(|i| format!("step-{i}")),
-                    tool: Some(step_type.to_string()),
-                    output: Some(summary),
-                    is_error: false,
+                    call_id,
+                    tool: Some(effective_tool.to_string()),
+                    output: Some(output),
+                    is_error,
                 });
             }
             Some(out)
@@ -980,6 +1061,46 @@ mod tests {
                 total_tokens: 15721,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn parses_antigravity_tool_steps_for_audit_and_ui() {
+        let init_line = r#"{"event":"init","conversation_id":"c1","init":{"cwd":"/repo","tools":["run_command","write_to_file"]}}"#;
+        assert!(parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, init_line).is_empty());
+
+        let user_input = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}"#;
+        assert!(parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, user_input).is_empty());
+
+        let cmd_start = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#;
+        let start_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, cmd_start);
+        assert_eq!(start_events.len(), 1);
+        assert!(matches!(
+            &start_events[0],
+            EventPayload::ToolCallStarted { call_id, tool, input }
+                if call_id.as_deref() == Some("step-2")
+                && tool == "run_command"
+                && input.get("CommandLine").and_then(Value::as_str) == Some("cargo test")
+        ));
+
+        let cmd_done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.59,"tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"},"output":"Command exited with code 0.\n\nCommand output:\nok\n"}}}"#;
+        let done_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, cmd_done);
+        assert_eq!(done_events.len(), 1);
+        assert!(matches!(
+            &done_events[0],
+            EventPayload::ToolCallFinished { call_id, tool, output, is_error }
+                if call_id.as_deref() == Some("step-2")
+                && tool.as_deref() == Some("run_command")
+                && output.as_deref().is_some_and(|o| o.contains("Command exited with code 0."))
+                && !*is_error
+        ));
+
+        let cmd_fail = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"output":"Command exited with code 1.\n"}}}"#;
+        let fail_events = parse_output_line(AgentKind::Antigravity, OutputStream::Stdout, cmd_fail);
+        assert_eq!(fail_events.len(), 1);
+        assert!(matches!(
+            &fail_events[0],
+            EventPayload::ToolCallFinished { is_error: true, .. }
         ));
     }
 
