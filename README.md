@@ -304,7 +304,7 @@ Download the archive matching your Linux architecture from **GitHub Releases** a
 
 ```bash
 REPO="burl-dev/BurlIDE" # replace with your GitHub org/repo if forked
-VERSION="v1.6.1"
+VERSION="v1.6.2"
 ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 ARCHIVE="burl-${VERSION}-${ARCH}.tar.gz"
 
@@ -573,7 +573,7 @@ The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`)
 - **GitHub CI (`.github/workflows/ci.yml`):**
   - Runs web typecheck/build, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, Helm lint/template, and Docker smoke builds on pushes and pull requests to `main`.
 - **GitHub Releases (`.github/workflows/release.yml`):**
-  - Triggered by pushing a semver tag (e.g. `git tag v1.6.1 && git push origin v1.6.1`) or via `workflow_dispatch`.
+  - Triggered by pushing a semver tag (e.g. `git tag v1.6.2 && git push origin v1.6.2`) or via `workflow_dispatch`.
   - Publishes:
     - **Prebuilt binaries** (`linux/x86_64` and `linux/aarch64` built against **glibc 2.31+** for Debian 11+/Ubuntu 20.04+/RHEL/AlmaLinux/Rocky 9+, plus `macos/aarch64` and `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
     - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` and `ghcr.io/<owner>/burl-agent`.
