@@ -397,6 +397,16 @@ pub fn build_bwrap_args(
         }
     }
 
+    // 8b. Expose custom CA cert files read-only if outside /etc and /usr
+    for ca_key in ["BURL_CA_CERT", "SSL_CERT_FILE"] {
+        if let Some(val) = launch.env.get(ca_key) {
+            let p = Path::new(val);
+            if p.is_absolute() && p.exists() && !p.starts_with("/etc") && !p.starts_with("/usr") {
+                push_ro_bind(&mut args, &mut bound_ro, p);
+            }
+        }
+    }
+
     // 9. Working directory & wrapped command
     let chdir = if launch.cwd.as_os_str().is_empty() {
         &handle.path

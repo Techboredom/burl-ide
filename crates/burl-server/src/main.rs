@@ -22,6 +22,7 @@ mod ratelimit;
 mod redact;
 mod repos;
 mod settings;
+mod tls;
 mod webpush;
 mod worker;
 mod workspace;
@@ -382,10 +383,19 @@ struct ServeArgs {
     #[arg(long, env = "BURL_K8S_MEMORY_LIMIT", default_value = "4Gi")]
     k8s_memory_limit: String,
 
-    /// Internal control-plane URL reachable by containerized `burl worker` Pods
-    /// (defaults to `http://127.0.0.1:<port>` locally; set to the K8s Service URL in cluster mode)
+    /// Internal control-plane URL reachable by containerized `burl worker` Pods and remote compute nodes
+    /// (defaults to `BURL_PUBLIC_URL` when set, or `http://127.0.0.1:<port>` locally; same-host local
+    /// sandboxed workers always dial the local bind address directly)
     #[arg(long, env = "BURL_CONTROL_PLANE_URL")]
     control_plane_url: Option<String>,
+
+    /// Optional PEM CA certificate file forwarded to spawned `burl worker` processes connecting over HTTPS
+    #[arg(long, env = "BURL_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+
+    /// Forward `BURL_TLS_INSECURE=true` to spawned `burl worker` processes (for self-signed HTTPS proxies)
+    #[arg(long, env = "BURL_TLS_INSECURE", default_value_t = false)]
+    tls_insecure: bool,
 
     // --- Outbound Notification options ---
     /// Generic JSON webhook URL fired on job completion and approval requests
@@ -1395,6 +1405,17 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         s3_cfg,
     )?);
 
+    let local_control_plane_url = {
+        let host_str = if args.host.is_unspecified() {
+            "127.0.0.1".to_string()
+        } else if args.host.is_ipv6() {
+            format!("[{}]", args.host)
+        } else {
+            args.host.to_string()
+        };
+        format!("http://{}:{}", host_str, args.port)
+    };
+
     let resolved_control_plane_url = args
         .control_plane_url
         .as_deref()
@@ -1402,16 +1423,9 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .filter(|v| !v.is_empty())
         .map(ToString::to_string)
         .or_else(|| public_url.clone())
-        .unwrap_or_else(|| {
-            let host_str = if args.host.is_unspecified() {
-                "127.0.0.1".to_string()
-            } else if args.host.is_ipv6() {
-                format!("[{}]", args.host)
-            } else {
-                args.host.to_string()
-            };
-            format!("http://{}:{}", host_str, args.port)
-        });
+        .unwrap_or_else(|| local_control_plane_url.clone());
+
+    let worker_tls = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.tls_insecure);
 
     let node_fleet = NodeFleet::new(
         store.clone(),
@@ -1458,6 +1472,8 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             max_jobs: args.max_jobs,
             metrics: Arc::clone(&metrics),
             control_plane_url: resolved_control_plane_url,
+            local_control_plane_url,
+            worker_tls,
             node_fleet: Some(Arc::clone(&node_fleet)),
         },
     );

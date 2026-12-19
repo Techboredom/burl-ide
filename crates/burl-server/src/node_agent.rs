@@ -122,6 +122,14 @@ pub struct NodeArgs {
     /// Opt-in to adding `--add-host=host.docker.internal:host-gateway` to agent containers
     #[arg(long, env = "BURL_CONTAINER_ADD_HOST_GATEWAY", default_value_t = false)]
     pub container_add_host_gateway: bool,
+
+    /// Optional PEM CA certificate file for verifying the control-plane TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification when connecting to a self-signed control plane
+    #[arg(long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
 }
 
 enum NodePtyHandle {
@@ -134,6 +142,7 @@ enum NodePtyHandle {
 
 struct NodeRuntime {
     control_plane_url: String,
+    tls: crate::tls::ClientTlsOptions,
     data_dir: PathBuf,
     executor: NodeExecutor,
     runner: Arc<dyn JobRunner>,
@@ -172,6 +181,17 @@ impl NodeRuntime {
         if let Some(existing) = env.get("BURL_CONTROL_PLANE_URL").cloned() {
             let rewritten = self.rewrite_url_for_node(&existing);
             env.insert("BURL_CONTROL_PLANE_URL".to_string(), rewritten);
+        }
+        if self.tls.insecure && !env.contains_key("BURL_TLS_INSECURE") {
+            env.insert("BURL_TLS_INSECURE".to_string(), "true".to_string());
+        }
+        if let Some(ca_path) = self.tls.ca_cert.as_deref() {
+            if !env.contains_key("BURL_CA_CERT") {
+                env.insert(
+                    "BURL_CA_CERT".to_string(),
+                    ca_path.display().to_string(),
+                );
+            }
         }
     }
 }
@@ -280,10 +300,13 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
         }
     };
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .context("failed building node HTTP client")?;
+    let tls_opts = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
+    let http = crate::tls::configure_reqwest_tls(
+        reqwest::Client::builder().timeout(Duration::from_secs(180)),
+        &tls_opts,
+    )?
+    .build()
+    .context("failed building node HTTP client")?;
 
     let local_sandbox_active = local_runner
         .as_ref()
@@ -291,6 +314,7 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
 
     let runtime = Arc::new(NodeRuntime {
         control_plane_url: base_url.clone(),
+        tls: tls_opts.clone(),
         data_dir: args.data_dir.clone(),
         executor: args.executor,
         runner,
@@ -375,7 +399,7 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
             .context("invalid node token header")?;
         req.headers_mut().insert("Authorization", auth_val);
 
-        match tokio_tungstenite::connect_async(req).await {
+        match crate::tls::connect_ws_async(req, &tls_opts).await {
             Ok((ws_stream, _)) => {
                 backoff_secs = 1;
                 info!(url = %base_url, "connected to Burl control plane");

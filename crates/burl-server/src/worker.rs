@@ -33,9 +33,18 @@ pub struct WorkerArgs {
     /// Workspace root directory inside this container/host
     #[arg(long, env = "BURL_WORKSPACE_DIR", default_value = "/workspace")]
     pub workspace: PathBuf,
+
+    /// Optional PEM CA certificate file for verifying the control-plane TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification when connecting to a self-signed control plane
+    #[arg(long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
 }
 
 pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
+    let tls_opts = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
 
     let ws_url = crate::cli::build_ws_url(
         &args.control_plane_url,
@@ -55,7 +64,7 @@ pub async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         "connecting headless burl worker to control-plane bridge"
     );
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+    let (ws_stream, _) = crate::tls::connect_ws_async(req, &tls_opts)
         .await
         .context("failed to connect to Burl worker bridge WebSocket")?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();

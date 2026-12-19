@@ -1434,10 +1434,30 @@ async fn tool_run_in_container(
         job_id
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(
-            timeout_secs.unwrap_or(600).clamp(10, 1800) + 60,
-        ))
+    burl_core::init_tls_provider();
+    let mut client_builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(
+        timeout_secs.unwrap_or(600).clamp(10, 1800) + 60,
+    ));
+    let tls_insecure = lookup_env("BURL_TLS_INSECURE").is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if tls_insecure {
+        client_builder = client_builder.danger_accept_invalid_certs(true);
+    } else if let Some(ca_path) = lookup_env("BURL_CA_CERT") {
+        let pem_bytes = std::fs::read(&ca_path).map_err(|e| {
+            BurlError::Agent(format!("failed to read BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
+            BurlError::Agent(format!("invalid PEM in BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        for cert in certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+    }
+    let client = client_builder
         .build()
         .map_err(|e| BurlError::Agent(format!("failed to construct HTTP client: {e}")))?;
 

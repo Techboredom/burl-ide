@@ -1179,7 +1179,8 @@ async fn bridge_preview_ws(
                 req.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, hv);
             }
         }
-        match tokio_tungstenite::connect_async(req).await {
+        let tls_opts = crate::tls::ClientTlsOptions::from_env();
+        match crate::tls::connect_ws_async(req, &tls_opts).await {
             Ok((stream, _resp)) => {
                 upstream_stream = Some(stream);
                 break;

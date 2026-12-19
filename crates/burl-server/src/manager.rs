@@ -73,6 +73,8 @@ pub struct JobManagerConfig {
     pub max_jobs: Option<usize>,
     pub metrics: Arc<Metrics>,
     pub control_plane_url: String,
+    pub local_control_plane_url: String,
+    pub worker_tls: crate::tls::ClientTlsOptions,
     pub node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
 }
 
@@ -139,6 +141,8 @@ pub struct JobManager {
     pending_approvals: RwLock<HashMap<(Uuid, String), oneshot::Sender<ApprovalDecision>>>,
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
     control_plane_url: String,
+    local_control_plane_url: String,
+    worker_tls: crate::tls::ClientTlsOptions,
     worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
     spend_limit_lock: Mutex<()>,
     node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
@@ -196,6 +200,11 @@ impl JobManager {
             pending_approvals: RwLock::new(HashMap::new()),
             workspaces: RwLock::new(HashMap::new()),
             control_plane_url: config.control_plane_url.trim_end_matches('/').to_string(),
+            local_control_plane_url: config
+                .local_control_plane_url
+                .trim_end_matches('/')
+                .to_string(),
+            worker_tls: config.worker_tls,
             worker_sessions: RwLock::new(HashMap::new()),
             spend_limit_lock: Mutex::new(()),
             node_fleet: config.node_fleet,
@@ -735,13 +744,45 @@ impl JobManager {
         self.supports_ephemeral_container_exec()
     }
 
+    /// Returns the control-plane base URL that a job's processes should dial.
+    ///
+    /// Jobs running directly on this control-plane host (`local` runner, including
+    /// Bubblewrap-sandboxed `burl worker` processes) share the host network namespace
+    /// and dial `local_control_plane_url` (e.g. `http://127.0.0.1:3080`) directly,
+    /// avoiding unnecessary hairpinning through an external reverse proxy or
+    /// self-signed TLS certificate. Containerized, Kubernetes, and remote compute
+    /// node jobs dial `control_plane_url`.
+    pub async fn control_plane_url_for_job(&self, job_id: Uuid) -> String {
+        let is_remote_node = match &self.node_fleet {
+            Some(fleet) => fleet.is_job_assigned(job_id).await,
+            None => false,
+        };
+        if !is_remote_node && !self.is_containerized_runner() && self.local_runner.is_some() {
+            self.local_control_plane_url.clone()
+        } else {
+            self.control_plane_url.clone()
+        }
+    }
+
+    fn inject_worker_tls_env(&self, env: &mut HashMap<String, String>) {
+        if self.worker_tls.insecure && !env.contains_key("BURL_TLS_INSECURE") {
+            env.insert("BURL_TLS_INSECURE".to_string(), "true".to_string());
+        }
+        if let Some(ca_path) = self.worker_tls.ca_cert.as_deref() {
+            if !env.contains_key("BURL_CA_CERT") {
+                env.insert(
+                    "BURL_CA_CERT".to_string(),
+                    ca_path.display().to_string(),
+                );
+            }
+        }
+    }
+
     pub async fn inject_container_exec_env(&self, job_id: Uuid, env: &mut HashMap<String, String>) {
         if self.supports_ephemeral_container_exec_for_job(job_id).await {
             let exec_token = self.settings.derive_job_exec_token(job_id);
-            env.insert(
-                "BURL_CONTROL_PLANE_URL".to_string(),
-                self.control_plane_url.clone(),
-            );
+            let control_url = self.control_plane_url_for_job(job_id).await;
+            env.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
             env.insert("BURL_JOB_ID".to_string(), job_id.to_string());
             env.insert("BURL_JOB_EXEC_TOKEN".to_string(), exec_token);
             env.insert("BURL_CONTAINER_EXEC_ENABLED".to_string(), "1".to_string());
@@ -750,6 +791,7 @@ impl JobManager {
                 "Run builds/tests in ephemeral toolchain pods mounted on /workspace via: burl container-run --image rust|python|gcc|node|go|<oci-image> -- <command>"
                     .to_string(),
             );
+            self.inject_worker_tls_env(env);
         }
     }
 
@@ -3372,7 +3414,7 @@ impl JobManager {
             let mgr = Arc::clone(self);
             let handle_clone = handle.clone();
             let extra_env_clone = job_extra_env.clone();
-            let control_url = self.control_plane_url.clone();
+            let control_url = self.control_plane_url_for_job(job_id).await;
             let worker_token_cleanup = worker_token.clone();
             tokio::spawn(async move {
                 let res = if mgr.is_containerized_runner() || is_remote_node || is_local_sandboxed {
@@ -3385,6 +3427,7 @@ impl JobManager {
                     env_vars.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
                     env_vars.insert("BURL_JOB_ID".to_string(), job_id.to_string());
                     env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
+                    mgr.inject_worker_tls_env(&mut env_vars);
                     mgr.inject_container_exec_env(job_id, &mut env_vars).await;
                     env_vars.insert(
                         "BURL_WORKSPACE_DIR".to_string(),

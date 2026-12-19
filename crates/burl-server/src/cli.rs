@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -27,6 +28,14 @@ pub struct ClientArgs {
     /// Emit machine-readable JSON output
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Optional PEM CA certificate file for verifying the Burl server's TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification (for self-signed LAN/dev certificates)
+    #[arg(short = 'k', long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -193,6 +202,14 @@ pub struct ContainerRunArgs {
     #[arg(long, default_value_t = false)]
     pub json: bool,
 
+    /// Optional PEM CA certificate file for verifying the control-plane TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification when connecting to a self-signed control plane
+    #[arg(short = 'k', long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
+
     /// Shell command to execute inside the ephemeral container (pass after `--`)
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -243,6 +260,7 @@ struct BurlClient {
     base_url: String,
     token: Option<String>,
     http: reqwest::Client,
+    tls: crate::tls::ClientTlsOptions,
 }
 
 impl BurlClient {
@@ -260,14 +278,18 @@ impl BurlClient {
                 base_url
             );
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("failed to build HTTP client")?;
+        let tls = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
+        let http = crate::tls::configure_reqwest_tls(
+            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+            &tls,
+        )?
+        .build()
+        .context("failed to build HTTP client")?;
         Ok(Self {
             base_url,
             token,
             http,
+            tls,
         })
     }
 
@@ -1028,7 +1050,7 @@ async fn stream_job_logs(
                 printer.finish();
                 return Ok(terminal_status);
             }
-            res = tokio_tungstenite::connect_async(req) => res,
+            res = crate::tls::connect_ws_async(req, &client.tls) => res,
         };
 
         let (mut ws, _) = match ws_conn {
@@ -1206,7 +1228,7 @@ pub async fn cmd_attach(args: AttachArgs) -> Result<()> {
         &[("cols", cols.to_string()), ("rows", rows.to_string())],
     )?;
 
-    let (ws, _) = tokio_tungstenite::connect_async(req)
+    let (ws, _) = crate::tls::connect_ws_async(req, &client.tls)
         .await
         .with_context(|| format!("failed to attach terminal for job {}", short_id(job_id)))?;
 
@@ -1330,10 +1352,14 @@ pub async fn cmd_container_run(args: ContainerRunArgs) -> Result<()> {
 
     let base = normalize_base_url(&args.control_plane_url)?;
     let url = format!("{base}/api/v1/worker/jobs/{}/container-exec", args.job_id);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(args.timeout.clamp(10, 1800) + 60))
-        .build()
-        .context("failed to build HTTP client")?;
+    let tls_opts = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
+    let client = crate::tls::configure_reqwest_tls(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(args.timeout.clamp(10, 1800) + 60)),
+        &tls_opts,
+    )?
+    .build()
+    .context("failed to build HTTP client")?;
 
     let resp = client
         .post(&url)

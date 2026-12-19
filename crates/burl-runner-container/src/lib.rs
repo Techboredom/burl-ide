@@ -588,6 +588,34 @@ pub fn build_container_run_invocation(
         }
     }
 
+    // Optional custom CA certificate file bind-mounted read-only at `/burl-ca.crt`
+    let mut mounted_ca_cert = false;
+    if let Some(raw_ca) = launch
+        .env
+        .get("BURL_CA_CERT")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ca_path = Path::new(raw_ca);
+        if ca_path.is_file() {
+            let host_ca = resolve_docker_host_path(ca_path);
+            let host_ca_str = host_ca.to_string_lossy();
+            if !host_ca_str.is_empty()
+                && !host_ca_str.contains(':')
+                && !host_ca_str.chars().any(|c| c.is_control())
+            {
+                let mount = match relabel {
+                    Some(_) => format!("{host_ca_str}:/burl-ca.crt:ro,z"),
+                    None => format!("{host_ca_str}:/burl-ca.crt:ro"),
+                };
+                args.push("-v".to_string());
+                args.push(mount);
+                mounted_ca_cert = true;
+            }
+        }
+    }
+
     args.push("-w".to_string());
     args.push("/workspace".to_string());
 
@@ -615,6 +643,8 @@ pub fn build_container_run_invocation(
             "/workspace".to_string()
         } else if key == "BURL_CONTROL_PLANE_URL" {
             rewrite_control_plane_url_for_container(raw_val, config.engine)
+        } else if key == "BURL_CA_CERT" && mounted_ca_cert {
+            "/burl-ca.crt".to_string()
         } else {
             raw_val.clone()
         };
