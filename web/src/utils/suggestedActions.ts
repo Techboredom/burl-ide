@@ -10,19 +10,40 @@ export interface SuggestedAction {
   priority: ProjectTaskPriority;
 }
 
-const ACTION_HEADING_PATTERNS: RegExp[] = [
-  /\bsuggested\s+(?:actions?|next\s+steps?|improvements?|follow[- ]?ups?|tasks?|changes?)\b/i,
-  /\bnext\s+steps?\b/i,
-  /\brecommended\s+(?:actions?|next\s+steps?|improvements?|changes?|fixes?)\b/i,
-  /\brecommendations?\b/i,
-  /\bfollow[- ]?ups?(?:\s+(?:actions?|tasks?|items?|work|steps?))?\b/i,
-  /\baction\s+items?\b/i,
-  /\b(?:to[- ]?do|remaining\s+work|future\s+work|quick\s+wins?|proposed\s+changes?|potential\s+improvements?)\b/i,
+const NON_ACTION_HEADING_PATTERNS: RegExp[] = [
+  /\bwhat\s+(?:i'?d|to)\s+leave\s+alone\b/i,
+  /\bwhat\s+works?\s+well\b/i,
+  /\bwhat'?s\s+working\b/i,
+  /^(?:strengths?|pros|positives?|good\s+parts?|summary|overview|tl;?dr|context|background|conclusion|methodology|scope|files?\s+(?:changed|modified|reviewed)|tests?\s+(?:run|results?)|verification)$/i,
 ];
+
+const ACTION_HEADING_PATTERNS: RegExp[] = [
+  /\bsuggested\b/i,
+  /\bsuggestions?\b/i,
+  /\bnext\s+steps?\b/i,
+  /\brecommend(?:ed|ations?)\b/i,
+  /\bfollow[- ]?ups?\b/i,
+  /\baction\s+items?\b/i,
+  /\b(?:bugs?|issues?|defects?|vulnerabilities|findings?)\b/i,
+  /\b(?:duplicated|duplicate|overly\s+complicated|unneeded|unused|dead|redundant)\s+code\b/i,
+  /\b(?:fixes?|remediation|refactoring(?:\s+opportunities)?|cleanup|tech(?:nical)?\s+debt|code\s+smells?|improvements?|optimizations?|priorities|to[- ]?do|remaining\s+work|future\s+work|quick\s+wins?|proposed\s+changes?|opportunities)\b/i,
+];
+
+const ACTIONABLE_TABLE_HEADER_RE =
+  /\b(?:suggestion|recommendation|fix|action|remediation|change|refactor|improvement|proposed|solution|mitigation|next\s+step)\b/i;
+
+const PRIORITY_TABLE_HEADER_RE = /\b(?:priority|severity|impact|urgency)\b/i;
+
+function isNonActionHeading(text: string): boolean {
+  const clean = stripInlineMarkdown(text).replace(/:+\s*$/, "").trim();
+  if (!clean) return false;
+  return NON_ACTION_HEADING_PATTERNS.some((re) => re.test(clean));
+}
 
 function isActionHeading(text: string): boolean {
   const clean = stripInlineMarkdown(text).replace(/:+\s*$/, "").trim();
-  if (!clean || clean.length > 90) return false;
+  if (!clean || clean.length > 100) return false;
+  if (isNonActionHeading(clean)) return false;
   return ACTION_HEADING_PATTERNS.some((re) => re.test(clean));
 }
 
@@ -31,14 +52,14 @@ function stripInlineMarkdown(text: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
+    .replace(/(^|[\s(])__([^_\n]+)__(?=[\s).,!?:;]|$)/g, "$1$2")
     .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/_([^_]+)_/g, "$1")
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function detectPriority(raw: string): ProjectTaskPriority {
+function detectPriority(raw: string, sectionTitle = ""): ProjectTaskPriority {
   if (/\[(?:p0|urgent|critical)\]|(?:\b(?:p0|urgent|critical)\s*[:\]-])/i.test(raw)) {
     return "urgent";
   }
@@ -46,6 +67,15 @@ function detectPriority(raw: string): ProjectTaskPriority {
     return "high";
   }
   if (/\[(?:p3|low)\]|(?:\b(?:p3|low\s+priority)\s*[:\]-])/i.test(raw)) {
+    return "low";
+  }
+  if (/\b(?:p0|critical|urgent)\b/i.test(sectionTitle)) {
+    return "urgent";
+  }
+  if (/\b(?:p1|high\s+priority|bugs?\s+to\s+fix|bugs?|security|vulnerabilities)\b/i.test(sectionTitle)) {
+    return "high";
+  }
+  if (/\b(?:p3|low\s+priority|unneeded|unused|dead\s+code|cleanup|nice\s+to\s+have|future\s+work)\b/i.test(sectionTitle)) {
     return "low";
   }
   return "medium";
@@ -127,6 +157,32 @@ function slugKey(title: string, description: string): string {
 interface RawExtractedItem {
   raw: string;
   sectionTitle: string;
+  priorityOverride?: ProjectTaskPriority;
+}
+
+function splitMarkdownTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  let inner = trimmed;
+  if (inner.startsWith("|")) inner = inner.slice(1);
+  if (inner.endsWith("|")) inner = inner.slice(0, -1);
+  const cells = inner.split("|").map((c) => c.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const cells = splitMarkdownTableRow(line);
+  if (!cells) return false;
+  return cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function parseTablePriority(cell: string): ProjectTaskPriority | undefined {
+  const lower = stripInlineMarkdown(cell).toLowerCase();
+  if (/\b(?:p0|critical|urgent)\b/.test(lower)) return "urgent";
+  if (/\b(?:p1|high)\b/.test(lower)) return "high";
+  if (/\b(?:p3|low|minor|nit)\b/.test(lower)) return "low";
+  if (/\b(?:p2|medium|moderate)\b/.test(lower)) return "medium";
+  return undefined;
 }
 
 function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolean): RawExtractedItem[] {
@@ -137,19 +193,40 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
   let fenceChar = "";
   let inActionSection = false;
   let actionHeadingLevel = 0;
+  let sectionRootTitle = "Suggested Actions";
   let currentSectionTitle = "Suggested Actions";
 
   let activeItemLines: string[] | null = null;
   let activeItemIndent = 0;
+
+  // Track subheadings (e.g. `### 1. Add rate limiting`) inside an action section:
+  // if a subheading has prose paragraphs but no bullets/tables underneath, emit it as an item.
+  let pendingSubheading: { title: string; parentSection: string; bodyLines: string[]; hadChildren: boolean } | null =
+    null;
 
   const flushActive = () => {
     if (activeItemLines && activeItemLines.length > 0) {
       const joined = activeItemLines.join("\n").trim();
       if (joined.length >= 6) {
         results.push({ raw: joined, sectionTitle: currentSectionTitle });
+        if (pendingSubheading) pendingSubheading.hadChildren = true;
       }
     }
     activeItemLines = null;
+  };
+
+  const flushPendingSubheading = () => {
+    if (pendingSubheading && !pendingSubheading.hadChildren) {
+      const cleanTitle = pendingSubheading.title.replace(/^\d+[.)]\s+/, "").trim();
+      const body = pendingSubheading.bodyLines.join("\n").trim();
+      if (cleanTitle.length >= 4 && body.length >= 10) {
+        results.push({
+          raw: `**${cleanTitle}**: ${body}`,
+          sectionTitle: pendingSubheading.parentSection,
+        });
+      }
+    }
+    pendingSubheading = null;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -174,37 +251,115 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
     // Horizontal rule ends an active action section
     if (/^(?:---+|\*\*\*+|___+)\s*$/.test(trimmed)) {
       flushActive();
+      flushPendingSubheading();
       inActionSection = false;
       continue;
     }
 
-    // ATX Markdown heading (# ... #### ...)
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    // ATX Markdown heading (# ... ##### ...)
+    const headingMatch = trimmed.match(/^(#{1,5})\s+(.+?)\s*#*$/);
     if (headingMatch) {
       flushActive();
+      flushPendingSubheading();
       const level = headingMatch[1].length;
       const headingText = headingMatch[2].trim();
       if (isActionHeading(headingText)) {
         inActionSection = true;
         actionHeadingLevel = level;
-        currentSectionTitle = stripInlineMarkdown(headingText).replace(/:+\s*$/, "");
+        sectionRootTitle = stripInlineMarkdown(headingText).replace(/:+\s*$/, "");
+        currentSectionTitle = sectionRootTitle;
       } else if (inActionSection && level <= actionHeadingLevel) {
         inActionSection = false;
-      } else if (inActionSection && level > actionHeadingLevel) {
-        // Subheading inside an action section (e.g. `### High Priority`) stays in section
-        currentSectionTitle = stripInlineMarkdown(headingText).replace(/:+\s*$/, "");
+      } else if (inActionSection && level > actionHeadingLevel && !isNonActionHeading(headingText)) {
+        const cleanSub = stripInlineMarkdown(headingText).replace(/:+\s*$/, "");
+        pendingSubheading = {
+          title: cleanSub,
+          parentSection: sectionRootTitle,
+          bodyLines: [],
+          hadChildren: false,
+        };
+        currentSectionTitle = cleanSub;
+      } else if (isNonActionHeading(headingText)) {
+        inActionSection = false;
       }
       continue;
     }
 
+    // Markdown table: parse inside an action section, or anywhere if the table has an actionable column
+    if (i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
+      const headerCells = splitMarkdownTableRow(line);
+      if (headerCells) {
+        const hasActionableCol = headerCells.some((h) => ACTIONABLE_TABLE_HEADER_RE.test(h));
+        if (inActionSection || hasActionableCol) {
+          flushActive();
+          const priorityCol = headerCells.findIndex((h) => PRIORITY_TABLE_HEADER_RE.test(h));
+          const actionCol = headerCells.findIndex((h) => ACTIONABLE_TABLE_HEADER_RE.test(h));
+          const tableSection = inActionSection ? currentSectionTitle : "Recommendations";
+
+          i += 2; // Skip header & separator rows
+          while (i < lines.length) {
+            const rowCells = splitMarkdownTableRow(lines[i]);
+            if (!rowCells) {
+              i -= 1;
+              break;
+            }
+            const priorityOverride =
+              priorityCol >= 0 && rowCells[priorityCol]
+                ? parseTablePriority(rowCells[priorityCol])
+                : undefined;
+
+            // Choose primary label (first non-priority, non-action column, else first non-empty)
+            let primaryIdx = rowCells.findIndex(
+              (c, idx) => idx !== priorityCol && idx !== actionCol && stripInlineMarkdown(c).length > 0
+            );
+            if (primaryIdx === -1) {
+              primaryIdx = rowCells.findIndex((c) => stripInlineMarkdown(c).length > 0);
+            }
+            if (primaryIdx >= 0) {
+              const primaryText = stripInlineMarkdown(rowCells[primaryIdx]);
+              const detailParts: string[] = [];
+              for (let col = 0; col < rowCells.length; col++) {
+                if (col === primaryIdx || col === priorityCol) continue;
+                const val = rowCells[col]?.trim();
+                if (!val) continue;
+                const colLabel = stripInlineMarkdown(headerCells[col] ?? "");
+                detailParts.push(colLabel ? `${colLabel}: ${val}` : val);
+              }
+              const rawRow =
+                detailParts.length > 0
+                  ? `**${primaryText}** — ${detailParts.join(" · ")}`
+                  : primaryText;
+              if (rawRow.length >= 6) {
+                results.push({
+                  raw: rawRow,
+                  sectionTitle: tableSection,
+                  priorityOverride,
+                });
+                if (pendingSubheading) pendingSubheading.hadChildren = true;
+              }
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+    }
+
     // Bold standalone lead-in line like `**Suggested Actions:**` or `**Next Steps**`
     const boldHeadingMatch = trimmed.match(/^\*\*([^*]{3,80})\*\*:?\s*$/);
-    if (boldHeadingMatch && isActionHeading(boldHeadingMatch[1])) {
-      flushActive();
-      inActionSection = true;
-      actionHeadingLevel = 4;
-      currentSectionTitle = stripInlineMarkdown(boldHeadingMatch[1]).replace(/:+\s*$/, "");
-      continue;
+    if (boldHeadingMatch) {
+      if (isActionHeading(boldHeadingMatch[1])) {
+        flushActive();
+        flushPendingSubheading();
+        inActionSection = true;
+        actionHeadingLevel = 4;
+        currentSectionTitle = stripInlineMarkdown(boldHeadingMatch[1]).replace(/:+\s*$/, "");
+        continue;
+      }
+      if (inActionSection && !activeItemLines) {
+        // Bold sub-label inside an action section (e.g. `**High Priority**`) stays in section
+        continue;
+      }
     }
 
     // Plain label ending in colon like `Next steps:`
@@ -216,6 +371,7 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
       isActionHeading(trimmed)
     ) {
       flushActive();
+      flushPendingSubheading();
       inActionSection = true;
       actionHeadingLevel = 4;
       currentSectionTitle = stripInlineMarkdown(trimmed).replace(/:+\s*$/, "");
@@ -251,7 +407,6 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
       }
 
       if (trimmed === "") {
-        // Blank line might separate items or end the section; keep active item closed
         flushActive();
         continue;
       }
@@ -262,8 +417,13 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
         continue;
       }
 
-      // Non-indented prose after items ends the action list section
-      if (results.length > 0 && !activeItemLines) {
+      if (pendingSubheading && !pendingSubheading.hadChildren) {
+        pendingSubheading.bodyLines.push(trimmed);
+        continue;
+      }
+
+      // Non-indented prose after items ends the action list section (unless it's a brief callout)
+      if (results.length > 0 && !activeItemLines && !trimmed.startsWith("**")) {
         inActionSection = false;
       }
     } else if (includeUncheckedTasks) {
@@ -289,6 +449,7 @@ function parseMarkdownForActions(markdown: string, includeUncheckedTasks: boolea
   }
 
   flushActive();
+  flushPendingSubheading();
   return results;
 }
 
@@ -376,7 +537,7 @@ export function extractSuggestedActions(events: JobEvent[], job?: Job): Suggeste
     const parsed = parseMarkdownForActions(msg.text, idx === lastIndex);
     for (let itemIdx = 0; itemIdx < parsed.length; itemIdx++) {
       const item = parsed[itemIdx];
-      const priority = detectPriority(item.raw);
+      const priority = item.priorityOverride ?? detectPriority(item.raw, item.sectionTitle);
       const { title, description } = deriveTitleAndDescription(item.raw);
       if (!title || title.length < 4) continue;
       const key = slugKey(title, description);
@@ -393,7 +554,7 @@ export function extractSuggestedActions(events: JobEvent[], job?: Job): Suggeste
         priority,
       });
 
-      if (actions.length >= 25) {
+      if (actions.length >= 50) {
         return actions;
       }
     }

@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Sparkles,
   Terminal,
   User,
   Wrench,
@@ -48,6 +49,7 @@ interface Props {
   checkpoints?: TurnCheckpointInfo[];
   onResolveApproval?: (requestId: string, approved: boolean, note?: string) => Promise<void>;
   onRewindTurn?: (req: RewindJobRequest) => Promise<void>;
+  onCreateJobFromText?: (text: string) => void;
 }
 
 interface ApprovalResolution {
@@ -279,6 +281,7 @@ export function JobEventStream({
   checkpoints = [],
   onResolveApproval,
   onRewindTurn,
+  onCreateJobFromText,
 }: Props) {
   const [query, setQuery] = useState("");
   const [hideRaw, setHideRaw] = useState(false);
@@ -771,6 +774,7 @@ export function JobEventStream({
                         firstSeq={item.firstSeq}
                         lastSeq={item.lastSeq}
                         isStreaming={item.isStreaming}
+                        onCreateJobFromText={onCreateJobFromText}
                       />
                     ) : (
                       <EventRow
@@ -780,6 +784,7 @@ export function JobEventStream({
                         checkpointsByTurn={checkpointsByTurn}
                         canRewind={!isActive && Boolean(onRewindTurn)}
                         onSelectRewindTurn={openRewindTurn}
+                        onCreateJobFromText={onCreateJobFromText}
                       />
                     )}
                   </div>
@@ -804,6 +809,12 @@ export function JobEventStream({
   );
 }
 
+function pickSelectionOrMessage(fallbackText: string): string {
+  const selected =
+    typeof window !== "undefined" ? window.getSelection()?.toString().trim() ?? "" : "";
+  return selected.length >= 4 ? selected : fallbackText;
+}
+
 function StreamedMessageCard({
   role,
   text,
@@ -811,6 +822,7 @@ function StreamedMessageCard({
   firstSeq,
   lastSeq,
   isStreaming,
+  onCreateJobFromText,
 }: {
   role: string;
   text: string;
@@ -818,6 +830,7 @@ function StreamedMessageCard({
   firstSeq: number;
   lastSeq: number;
   isStreaming: boolean;
+  onCreateJobFromText?: (text: string) => void;
 }) {
   const seqLabel = firstSeq === lastSeq ? `#${firstSeq}` : `#${firstSeq}–${lastSeq}`;
   return (
@@ -828,7 +841,7 @@ function StreamedMessageCard({
           : "border-amber-500/20 bg-zinc-900/90"
       }`}
     >
-      <div className="mb-2 flex items-center justify-between text-xs text-amber-300">
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs text-amber-300">
         <span className="inline-flex items-center gap-2 font-medium capitalize">
           <span className="inline-flex items-center gap-1.5">
             <Bot className="h-3.5 w-3.5" />
@@ -841,9 +854,23 @@ function StreamedMessageCard({
             </span>
           )}
         </span>
-        <span className="font-mono text-[11px] text-zinc-500">
-          {time} · {seqLabel}
-        </span>
+        <div className="flex items-center gap-2">
+          {!isStreaming && onCreateJobFromText && text.trim().length > 0 && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onCreateJobFromText(pickSelectionOrMessage(text))}
+              title="Open New Job pre-filled with highlighted text (or this full message)"
+              className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-sans text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/20"
+            >
+              <Sparkles className="h-3 w-3" />
+              Create Job
+            </button>
+          )}
+          <span className="font-mono text-[11px] text-zinc-500">
+            {time} · {seqLabel}
+          </span>
+        </div>
       </div>
       <div className="min-w-0">
         {text.length > 0 && <MarkdownContent content={text} />}
@@ -893,6 +920,7 @@ function EventRow({
   checkpointsByTurn,
   canRewind,
   onSelectRewindTurn,
+  onCreateJobFromText,
 }: {
   event: JobEvent;
   resolvedApprovals: Map<string, ApprovalResolution>;
@@ -900,6 +928,7 @@ function EventRow({
   checkpointsByTurn: Map<number, TurnCheckpointInfo>;
   canRewind: boolean;
   onSelectRewindTurn: (turn: number) => void;
+  onCreateJobFromText?: (text: string) => void;
 }) {
   const { payload, seq, ts } = event;
   const time = formatTimeShort(ts);
@@ -1089,7 +1118,7 @@ function EventRow({
           }`}
         >
           <div
-            className={`mb-2 flex items-center justify-between text-xs ${
+            className={`mb-2 flex items-center justify-between gap-2 text-xs ${
               isUser ? "text-sky-300" : "text-amber-300"
             }`}
           >
@@ -1097,9 +1126,23 @@ function EventRow({
               {isUser ? <User className="h-3.5 w-3.5" /> : <Bot className="h-3.5 w-3.5" />}
               {payload.role}
             </span>
-            <span className="font-mono text-[11px] text-zinc-500">
-              {time} · #{seq}
-            </span>
+            <div className="flex items-center gap-2">
+              {!isUser && onCreateJobFromText && payload.text.trim().length > 0 && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onCreateJobFromText(pickSelectionOrMessage(payload.text))}
+                  title="Open New Job pre-filled with highlighted text (or this full message)"
+                  className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-sans text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/20"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Create Job
+                </button>
+              )}
+              <span className="font-mono text-[11px] text-zinc-500">
+                {time} · #{seq}
+              </span>
+            </div>
           </div>
           <MarkdownContent content={payload.text} />
         </div>

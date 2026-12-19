@@ -1328,6 +1328,44 @@ export function App() {
           onRewindTurn={
             canWriteSelectedJob && selectedJob.agent === "native" ? handleRewindTurn : undefined
           }
+          onCreateJobFromText={
+            canCreateJobs
+              ? (rawText) => {
+                  const trimmed = rawText.trim();
+                  if (!trimmed) return;
+                  const firstLine = trimmed
+                    .split("\n")
+                    .map((l) => l.replace(/^[#*\-\d.)\s`]+/, "").trim())
+                    .find((l) => l.length > 0) ?? `Follow-up: ${selectedJob.title}`;
+                  const title =
+                    firstLine.length > 88 ? `${firstLine.slice(0, 87).trim()}…` : firstLine;
+                  const matchingProject =
+                    (selectedJob.project_id && projectsById.get(selectedJob.project_id)) ||
+                    projects.find(
+                      (p) =>
+                        p.workspace_path === selectedJob.repo_path ||
+                        selectedJob.repo_path.startsWith(`${p.workspace_path}/`)
+                    ) ||
+                    null;
+                  setInitialTemplate(null);
+                  setInitialJobRepo(null);
+                  setInitialJobProject(null);
+                  setInitialJobDraft({
+                    title,
+                    prompt: `${trimmed}\n\nContext: Follow-up from job "${selectedJob.title}".`,
+                    projectId: matchingProject?.id ?? selectedJob.project_id ?? null,
+                    repoPath: matchingProject?.workspace_path ?? selectedJob.repo_path,
+                    baseBranch: selectedJob.base_branch ?? null,
+                    agent: selectedJob.agent,
+                    runtimePluginId: selectedJob.runtime_plugin_id ?? null,
+                    model: selectedJob.model ?? null,
+                    requireApproval: selectedJob.require_approval,
+                    visibility: selectedJob.visibility ?? "shared",
+                  });
+                  setNewJobOpen(true);
+                }
+              : undefined
+          }
         />
 
         {/* Suggested Actions -> 1-click follow-up jobs & project tasks */}
