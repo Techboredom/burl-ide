@@ -54,7 +54,7 @@ use axum::Router;
 use burl_core::{JobRunner, Role};
 use burl_runner_container::{ContainerEngine, ContainerRunner, ContainerRunnerConfig};
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
-use burl_runner_local::LocalWorktreeRunner;
+use burl_runner_local::{LocalSandboxConfig, LocalSandboxMode, LocalWorktreeRunner};
 use burl_store::JobStore;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
@@ -112,6 +112,26 @@ enum RunnerMode {
     K8s,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum LocalSandboxArg {
+    /// Automatically enable Bubblewrap (`bwrap`) user+mount+PID namespace isolation when available on Linux
+    Auto,
+    /// Require Bubblewrap (`bwrap`) namespace isolation (fail fast if unavailable)
+    Bwrap,
+    /// Disable local namespace sandboxing
+    None,
+}
+
+impl From<LocalSandboxArg> for LocalSandboxMode {
+    fn from(value: LocalSandboxArg) -> Self {
+        match value {
+            LocalSandboxArg::Auto => LocalSandboxMode::Auto,
+            LocalSandboxArg::Bwrap => LocalSandboxMode::Bwrap,
+            LocalSandboxArg::None => LocalSandboxMode::None,
+        }
+    }
+}
+
 #[derive(Parser, Clone)]
 struct ServeArgs {
     /// Host IP to bind to
@@ -134,6 +154,18 @@ struct ServeArgs {
     /// Execution runner backend: `local` (git worktrees), `docker` (Docker containers), `podman` (Podman containers), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods)
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
+
+    /// Per-job Linux user+mount+PID namespace sandbox for `--runner local`: `auto` (use `bwrap` when supported), `bwrap` (require `bwrap`), or `none`
+    #[arg(long, env = "BURL_LOCAL_SANDBOX", value_enum, default_value_t = LocalSandboxArg::Auto)]
+    local_sandbox: LocalSandboxArg,
+
+    /// Optional comma-separated extra host directories mounted read-only inside local `bwrap` sandboxes (e.g. `/opt/cuda,/srv/datasets`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_RO_BINDS", value_delimiter = ',')]
+    local_sandbox_ro_bind: Vec<PathBuf>,
+
+    /// Expose host GPU devices (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside local `bwrap` sandboxes
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_GPU", default_value_t = false)]
+    local_sandbox_gpu: bool,
 
     /// Default repository path or git URL pre-filled in the UI
     #[arg(long, env = "BURL_DEFAULT_REPO")]
@@ -951,7 +983,20 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         RunnerMode::Local => {
             std::fs::create_dir_all(&args.data_dir)?;
             let worktrees_dir = args.data_dir.join("worktrees");
-            let lr = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
+            let sandbox_cfg = LocalSandboxConfig {
+                mode: args.local_sandbox.into(),
+                extra_ro_binds: args
+                    .local_sandbox_ro_bind
+                    .iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .cloned()
+                    .collect(),
+                allow_gpu: args.local_sandbox_gpu,
+            };
+            let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
+                worktrees_dir,
+                sandbox_cfg,
+            )?);
             InitializedRunner {
                 runner: Some(Arc::clone(&lr) as Arc<dyn JobRunner>),
                 local_runner: Some(lr),

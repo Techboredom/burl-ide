@@ -21,6 +21,20 @@ pub struct PtySession {
 
 impl PtySession {
     fn spawn(cwd: PathBuf, cols: u16, rows: u16) -> Result<Arc<Self>> {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        Self::spawn_command(&shell, &[], Some(cwd), cols, rows)
+    }
+
+    fn spawn_command(
+        program: &str,
+        args: &[String],
+        cwd: Option<PathBuf>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<Self>> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -31,12 +45,10 @@ impl PtySession {
             })
             .map_err(|e| BurlError::Runner(format!("failed to open pty: {e}")))?;
 
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_string());
-
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args {
+            cmd.arg(arg);
+        }
         for secret_key in CONTROL_PLANE_SECRET_ENVS {
             cmd.env_remove(secret_key);
         }
@@ -47,12 +59,14 @@ impl PtySession {
                 }
             }
         }
-        cmd.cwd(&cwd);
+        if let Some(dir) = cwd {
+            cmd.cwd(&dir);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| {
-            BurlError::Runner(format!("failed to spawn shell '{shell}' in pty: {e}"))
+            BurlError::Runner(format!("failed to spawn '{program}' in pty: {e}"))
         })?;
 
         drop(pair.slave);
@@ -191,6 +205,37 @@ impl PtyManager {
 
         let session = PtySession::spawn(cwd.clone(), cols, rows)?;
         debug!(job_id = %job_id, cwd = %cwd.display(), "spawned persistent PTY terminal session");
+        map.insert(job_id, Arc::clone(&session));
+        Ok(session)
+    }
+
+    pub async fn get_or_spawn_command(
+        &self,
+        job_id: Uuid,
+        program: &str,
+        args: &[String],
+        cwd: Option<PathBuf>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<PtySession>> {
+        {
+            let map = self.sessions.read().await;
+            if let Some(existing) = map.get(&job_id) {
+                if existing.is_alive() {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+
+        let mut map = self.sessions.write().await;
+        if let Some(existing) = map.get(&job_id) {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let session = PtySession::spawn_command(program, args, cwd, cols, rows)?;
+        debug!(job_id = %job_id, program = %program, "spawned sandboxed persistent PTY terminal session");
         map.insert(job_id, Arc::clone(&session));
         Ok(session)
     }

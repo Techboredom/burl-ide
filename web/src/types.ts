@@ -259,6 +259,7 @@ export interface ServerInfo {
   preview_domain?: string | null;
   preview_port?: number | null;
   connected_nodes?: number;
+  local_sandbox?: string;
 }
 
 export type PreviewIsolationMode = "domain" | "port" | "sandboxed";

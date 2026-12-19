@@ -1,0 +1,502 @@
+use burl_core::{BurlError, LaunchSpec, Result, WorkspaceHandle};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use tracing::{info, warn};
+
+/// Controls optional Linux unprivileged namespace sandboxing for `LocalWorktreeRunner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalSandboxMode {
+    /// Automatically enable Bubblewrap (`bwrap`) when installed and supported by the kernel;
+    /// otherwise fall back cleanly to plain host execution.
+    Auto,
+    /// Require Bubblewrap (`bwrap`) user+mount+PID+IPC namespace isolation; fail fast if unavailable.
+    Bwrap,
+    /// Disable namespace sandboxing (plain host child processes in isolated git worktrees).
+    #[default]
+    None,
+}
+
+impl LocalSandboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bwrap => "bwrap",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalSandboxConfig {
+    pub mode: LocalSandboxMode,
+    /// Additional host directories/files exposed read-only inside each sandbox (e.g. `/opt/cuda`).
+    pub extra_ro_binds: Vec<PathBuf>,
+    /// Expose GPU device nodes (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside the sandbox.
+    pub allow_gpu: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedLocalSandbox {
+    None,
+    Bwrap {
+        binary: String,
+        extra_ro_binds: Vec<PathBuf>,
+        allow_gpu: bool,
+    },
+}
+
+impl ResolvedLocalSandbox {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bwrap { .. } => "bwrap",
+        }
+    }
+
+    /// Resolves and self-tests the requested sandbox mode.
+    pub fn resolve(cfg: &LocalSandboxConfig) -> Result<Self> {
+        match cfg.mode {
+            LocalSandboxMode::None => Ok(Self::None),
+            LocalSandboxMode::Auto | LocalSandboxMode::Bwrap => {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    if cfg.mode == LocalSandboxMode::Bwrap {
+                        return Err(BurlError::Runner(
+                            "bwrap local namespace sandbox is only supported on Linux".to_string(),
+                        ));
+                    }
+                    return Ok(Self::None);
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    let bin = detect_bwrap_binary();
+                    let Some(binary) = bin else {
+                        if cfg.mode == LocalSandboxMode::Bwrap {
+                            return Err(BurlError::Runner(
+                                "local sandbox 'bwrap' requested but `bwrap` (bubblewrap) was not found on PATH"
+                                    .to_string(),
+                            ));
+                        }
+                        info!("bubblewrap (`bwrap`) not found; local runner running without namespace sandbox");
+                        return Ok(Self::None);
+                    };
+
+                    match probe_bwrap(&binary) {
+                        Ok(()) => {
+                            info!(
+                                binary = %binary,
+                                gpu = cfg.allow_gpu,
+                                extra_ro_binds = cfg.extra_ro_binds.len(),
+                                "local Linux user+mount+PID namespace sandbox enabled (bwrap)"
+                            );
+                            Ok(Self::Bwrap {
+                                binary,
+                                extra_ro_binds: cfg.extra_ro_binds.clone(),
+                                allow_gpu: cfg.allow_gpu,
+                            })
+                        }
+                        Err(reason) => {
+                            if cfg.mode == LocalSandboxMode::Bwrap {
+                                return Err(BurlError::Runner(format!(
+                                    "local sandbox 'bwrap' self-test failed (check kernel unprivileged userns / AppArmor): {reason}"
+                                )));
+                            }
+                            warn!(
+                                binary = %binary,
+                                reason = %reason,
+                                "bwrap self-test failed in auto mode; falling back to unsandboxed local execution"
+                            );
+                            Ok(Self::None)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds a `bwrap` command wrapping `launch` inside an unprivileged user+mount+PID+IPC namespace.
+    /// Returns `None` when sandboxing is inactive.
+    pub fn wrap_launch(
+        &self,
+        handle: &WorkspaceHandle,
+        launch: &LaunchSpec,
+        sandbox_home: &Path,
+        interactive_pty: bool,
+    ) -> Option<(String, Vec<String>)> {
+        let Self::Bwrap {
+            binary,
+            extra_ro_binds,
+            allow_gpu,
+        } = self
+        else {
+            return None;
+        };
+
+        let args = build_bwrap_args(
+            handle,
+            launch,
+            sandbox_home,
+            extra_ro_binds,
+            *allow_gpu,
+            interactive_pty,
+        );
+        Some((binary.clone(), args))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_bwrap_binary() -> Option<String> {
+    if let Ok(explicit) = std::env::var("BURL_BWRAP_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && path_executable_exists(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    if path_executable_exists("bwrap") {
+        return Some("bwrap".to_string());
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn path_executable_exists(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap(binary: &str) -> std::result::Result<(), String> {
+    let out = StdCommand::new(binary)
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed spawning {binary}: {e}"))?;
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("exited with status {}", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+/// Constructs Bubblewrap (`bwrap`) CLI arguments isolating a job into its own user, mount, PID,
+/// IPC, and UTS namespaces while exposing read-only host toolchains and read-write access ONLY
+/// to the job's workspace (plus its parent `.git` metadata when running in a git worktree).
+pub fn build_bwrap_args(
+    handle: &WorkspaceHandle,
+    launch: &LaunchSpec,
+    sandbox_home: &Path,
+    extra_ro_binds: &[PathBuf],
+    allow_gpu: bool,
+    interactive_pty: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--unshare-user".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--die-with-parent".into(),
+    ];
+    if !interactive_pty {
+        args.push("--new-session".into());
+    }
+
+    let mut bound_ro: HashSet<PathBuf> = HashSet::new();
+    let mut bound_rw: HashSet<PathBuf> = HashSet::new();
+
+    // 1. Read-only host OS/toolchain roots (preserving merged-/usr symlinks like /bin -> usr/bin)
+    for root in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/lib32",
+        "/etc",
+        "/opt",
+        "/nix",
+        "/snap",
+    ] {
+        let p = Path::new(root);
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(p) {
+                    args.push("--symlink".into());
+                    args.push(target.display().to_string());
+                    args.push(root.into());
+                }
+            } else if meta.is_dir() {
+                push_ro_bind(&mut args, &mut bound_ro, p);
+            }
+        }
+    }
+
+    // 2. Minimal /dev, private /proc, private /tmp and /run
+    args.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--tmpfs".into(),
+        "/run".into(),
+    ]);
+
+    // Preserve systemd-resolved stub resolver if /etc/resolv.conf points into /run/systemd/resolve
+    let resolve_dir = Path::new("/run/systemd/resolve");
+    if resolve_dir.is_dir() {
+        push_ro_bind(&mut args, &mut bound_ro, resolve_dir);
+    }
+
+    // Optional GPU device passthrough for ML/CUDA/ROCm workloads
+    if allow_gpu {
+        for dev in ["/dev/dri", "/dev/kfd"] {
+            if Path::new(dev).exists() {
+                args.extend(["--dev-bind".into(), dev.into(), dev.into()]);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/dev") {
+            let mut nvidia_devs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("nvidia"))
+                })
+                .collect();
+            nvidia_devs.sort();
+            for dev in nvidia_devs {
+                let s = dev.display().to_string();
+                args.extend(["--dev-bind".into(), s.clone(), s]);
+            }
+        }
+    }
+
+    // 3. Read-only bind of the running `burl` binary if outside /usr (for `burl worker` / `burl container-run`)
+    if let Ok(exe) = std::env::current_exe() {
+        if !exe.starts_with("/usr") && !exe.starts_with("/bin") && exe.exists() {
+            push_ro_bind(&mut args, &mut bound_ro, &exe);
+        }
+    }
+
+    // 4. Read-only bind of known user toolchain directories (never ~/.ssh, burl.db, or .burl-master.key)
+    if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for sub in [
+            ".cargo",
+            ".rustup",
+            ".local",
+            ".nvm",
+            ".pyenv",
+            ".asdf",
+            ".volta",
+            ".bun",
+            ".npm-global",
+            ".go",
+        ] {
+            let dir = host_home.join(sub);
+            if dir.is_dir() {
+                push_ro_bind(&mut args, &mut bound_ro, &dir);
+            }
+        }
+    }
+
+    // 5. Operator-configured extra read-only binds
+    for p in extra_ro_binds {
+        if p.exists() {
+            push_ro_bind(&mut args, &mut bound_ro, p);
+        }
+    }
+
+    // 6. Per-job private writable HOME at /burl-home
+    args.extend([
+        "--bind".into(),
+        sandbox_home.display().to_string(),
+        "/burl-home".into(),
+    ]);
+    if !launch.env.contains_key("HOME") {
+        args.extend(["--setenv".into(), "HOME".into(), "/burl-home".into()]);
+    }
+
+    // 7. Job workspace (read-write) + parent .git directory for git worktree operations
+    push_rw_bind(&mut args, &mut bound_rw, &handle.path);
+    if handle.is_worktree {
+        if let Some(repo_root) = &handle.repo_root {
+            let dot_git = repo_root.join(".git");
+            if dot_git.exists() {
+                push_rw_bind(&mut args, &mut bound_rw, &dot_git);
+            }
+        }
+        // Also follow `.git` file `gitdir:` pointer in case repo_root wasn't populated
+        if let Some(git_common) = detect_worktree_git_root(&handle.path) {
+            push_rw_bind(&mut args, &mut bound_rw, &git_common);
+        }
+    }
+
+    // 8. Explicit per-job env paths (provider auth HOME/XDG, ephemeral GIT_ASKPASS, pipeline artifacts)
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "BURL_ARTIFACT_DIR",
+        "BURL_INPUT_ARTIFACTS_DIR",
+    ] {
+        if let Some(val) = launch.env.get(key) {
+            let p = Path::new(val);
+            if p.is_absolute() && p.exists() {
+                push_rw_bind(&mut args, &mut bound_rw, p);
+            }
+        }
+    }
+    for file_key in ["GIT_ASKPASS", "BURL_STEP_OUTPUT_FILE"] {
+        if let Some(val) = launch.env.get(file_key) {
+            let p = Path::new(val);
+            if p.is_absolute() {
+                if let Some(parent) = p.parent() {
+                    if parent.is_dir() && parent != Path::new("/tmp") {
+                        push_rw_bind(&mut args, &mut bound_rw, parent);
+                    } else if p.exists() {
+                        push_rw_bind(&mut args, &mut bound_rw, p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Working directory & wrapped command
+    let chdir = if launch.cwd.as_os_str().is_empty() {
+        &handle.path
+    } else {
+        &launch.cwd
+    };
+    args.extend(["--chdir".into(), chdir.display().to_string()]);
+    args.push("--".into());
+    args.push(launch.program.clone());
+    args.extend(launch.args.iter().cloned());
+    args
+}
+
+fn push_ro_bind(args: &mut Vec<String>, seen: &mut HashSet<PathBuf>, path: &Path) {
+    if seen.insert(path.to_path_buf()) {
+        let s = path.display().to_string();
+        args.extend(["--ro-bind".into(), s.clone(), s]);
+    }
+}
+
+fn push_rw_bind(args: &mut Vec<String>, seen: &mut HashSet<PathBuf>, path: &Path) {
+    if seen.insert(path.to_path_buf()) {
+        let s = path.display().to_string();
+        args.extend(["--bind".into(), s.clone(), s]);
+    }
+}
+
+fn detect_worktree_git_root(worktree_path: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_path.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(gitdir_raw).is_absolute() {
+        PathBuf::from(gitdir_raw)
+    } else {
+        worktree_path.join(gitdir_raw)
+    };
+    // `<repo>/.git/worktrees/<name>` -> `<repo>/.git`
+    let parent = gitdir.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
+        let git_root = parent.parent()?;
+        if git_root.is_dir() {
+            return Some(git_root.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    #[test]
+    fn builds_bwrap_args_isolating_workspace_and_private_home() {
+        let tmp = std::env::temp_dir().join(format!("burl-bwrap-test-{}", Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        let repo_git = repo.join(".git");
+        let ws = tmp.join("worktrees").join("job-1");
+        let home = tmp.join("sandbox-home");
+        std::fs::create_dir_all(&repo_git).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let handle = WorkspaceHandle {
+            job_id: Uuid::new_v4(),
+            path: ws.clone(),
+            repo_root: Some(repo.clone()),
+            base_branch: Some("main".into()),
+            branch: Some("burl/test".into()),
+            is_worktree: true,
+            note: None,
+        };
+        let launch = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo hello".into()],
+            env: HashMap::new(),
+            cwd: ws.clone(),
+        };
+
+        let args = build_bwrap_args(&handle, &launch, &home, &[], false, false);
+        assert!(args.contains(&"--unshare-user".to_string()));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--unshare-ipc".to_string()));
+        assert!(args.contains(&"--new-session".to_string()));
+        assert!(args.contains(&"--tmpfs".to_string()));
+        assert!(args.contains(&"/burl-home".to_string()));
+        assert!(args.contains(&ws.display().to_string()));
+        assert!(args.contains(&repo_git.display().to_string()));
+        // Never bind-mount the parent temp dir containing sibling jobs!
+        assert!(!args.contains(&tmp.display().to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("echo hello"));
+
+        // Interactive PTY mode omits --new-session so shell job control works
+        let pty_args = build_bwrap_args(&handle, &launch, &home, &[], false, true);
+        assert!(!pty_args.contains(&"--new-session".to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -622,6 +622,73 @@ impl JobManager {
         matches!(self.runner_name, "k8s-pod" | "docker" | "podman")
     }
 
+    pub fn local_sandbox_active(&self) -> bool {
+        self.runner_name == "local-worktree"
+            && self
+                .local_runner
+                .as_ref()
+                .is_some_and(|r| r.sandbox_active())
+    }
+
+    pub fn local_sandbox_kind(&self) -> &'static str {
+        if self.runner_name == "local-worktree" {
+            self.local_runner
+                .as_ref()
+                .map(|r| r.sandbox_kind())
+                .unwrap_or("none")
+        } else {
+            "none"
+        }
+    }
+
+    /// If local Bubblewrap sandboxing is active, returns `(bwrap_bin, bwrap_args)` wrapping an
+    /// interactive shell for `job_id` so the Web IDE Terminal tab runs inside the job's namespace.
+    pub async fn sandbox_wrap_shell_for_job(
+        &self,
+        job_id: Uuid,
+        cwd: &Path,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if !self.local_sandbox_active() {
+            return Ok(None);
+        }
+        let Some(ref lr) = self.local_runner else {
+            return Ok(None);
+        };
+        let handle = {
+            let ws_map = self.workspaces.read().await;
+            ws_map.get(&job_id).cloned()
+        };
+        let handle = match handle {
+            Some(h) => h,
+            None => {
+                let job = self.store.get_job(job_id).await?;
+                WorkspaceHandle {
+                    job_id,
+                    path: cwd.to_path_buf(),
+                    repo_root: job.as_ref().map(|j| PathBuf::from(&j.repo_path)),
+                    base_branch: job.as_ref().and_then(|j| j.base_branch.clone()),
+                    branch: job.as_ref().and_then(|j| j.worktree_branch.clone()),
+                    is_worktree: job
+                        .as_ref()
+                        .and_then(|j| j.worktree_branch.as_ref())
+                        .is_some(),
+                    note: None,
+                }
+            }
+        };
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let launch = LaunchSpec {
+            program: shell,
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: cwd.to_path_buf(),
+        };
+        lr.wrap_command_for_job(&handle, &launch, true)
+    }
+
     pub fn notifier(&self) -> &Notifier {
         &self.notifier
     }
@@ -3176,8 +3243,10 @@ impl JobManager {
             .unwrap_or_default();
 
         let is_remote_node = self.is_remote_node_job(job_id).await;
+        let is_local_sandboxed = self.local_sandbox_active() && !is_remote_node;
         let use_worker_bridge = self.is_containerized_runner()
             || is_remote_node
+            || is_local_sandboxed
             || std::env::var("BURL_NATIVE_WORKER_MODE")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "subprocess" | "remote"));
@@ -3275,6 +3344,11 @@ impl JobManager {
 
             let status_note = if is_remote_node {
                 "Native Rust agent running on remote compute node".to_string()
+            } else if is_local_sandboxed {
+                format!(
+                    "Native Rust agent running in local {} namespace sandbox",
+                    self.local_sandbox_kind()
+                )
             } else {
                 match self.runner_name {
                     "k8s-pod" => "Native Rust agent worker Pod running".to_string(),
@@ -3300,7 +3374,7 @@ impl JobManager {
             let control_url = self.control_plane_url.clone();
             let worker_token_cleanup = worker_token.clone();
             tokio::spawn(async move {
-                let res = if mgr.is_containerized_runner() || is_remote_node {
+                let res = if mgr.is_containerized_runner() || is_remote_node || is_local_sandboxed {
                     let mut env_vars = HashMap::new();
                     for (k, v) in &extra_env_clone {
                         if !burl_core::is_blocked_child_env(k) {
@@ -3315,8 +3389,15 @@ impl JobManager {
                         "BURL_WORKSPACE_DIR".to_string(),
                         handle_clone.path.display().to_string(),
                     );
+                    let worker_program = if is_local_sandboxed {
+                        std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "burl".to_string())
+                    } else {
+                        "burl".to_string()
+                    };
                     let launch_spec = LaunchSpec {
-                        program: "burl".to_string(),
+                        program: worker_program,
                         args: vec!["worker".to_string()],
                         env: env_vars,
                         cwd: handle_clone.path.clone(),

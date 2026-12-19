@@ -866,6 +866,7 @@ struct ServerInfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     preview_port: Option<u16>,
     connected_nodes: usize,
+    local_sandbox: &'static str,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -914,6 +915,7 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         preview_domain: state.preview_policy.preview_domain.clone(),
         preview_port: state.preview_policy.preview_port,
         connected_nodes: state.node_fleet.connected_node_count().await,
+        local_sandbox: state.manager.local_sandbox_kind(),
     })
 }
 

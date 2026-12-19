@@ -1,3 +1,6 @@
+mod sandbox;
+pub use sandbox::{LocalSandboxConfig, LocalSandboxMode, ResolvedLocalSandbox};
+
 use async_trait::async_trait;
 use burl_core::{
     is_blocked_child_env, is_control_plane_secret_env, normalize_lexical_rel_path,
@@ -22,6 +25,7 @@ use std::os::unix::process::CommandExt;
 pub struct LocalWorktreeRunner {
     worktrees_dir: PathBuf,
     active: Arc<Mutex<HashMap<Uuid, u32>>>,
+    sandbox: ResolvedLocalSandbox,
 }
 
 fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(
@@ -81,11 +85,53 @@ fn is_forbidden_system_path(path: &Path) -> bool {
 
 impl LocalWorktreeRunner {
     pub fn new(worktrees_dir: PathBuf) -> Result<Self> {
+        Self::with_sandbox(worktrees_dir, LocalSandboxConfig::default())
+    }
+
+    pub fn with_sandbox(worktrees_dir: PathBuf, sandbox_cfg: LocalSandboxConfig) -> Result<Self> {
         std::fs::create_dir_all(&worktrees_dir)?;
+        let sandbox = ResolvedLocalSandbox::resolve(&sandbox_cfg)?;
         Ok(Self {
             worktrees_dir,
             active: Arc::new(Mutex::new(HashMap::new())),
+            sandbox,
         })
+    }
+
+    pub fn sandbox_active(&self) -> bool {
+        self.sandbox.is_active()
+    }
+
+    pub fn sandbox_kind(&self) -> &'static str {
+        self.sandbox.kind_name()
+    }
+
+    fn sandbox_home_dir(&self, job_id: Uuid) -> PathBuf {
+        self.worktrees_dir
+            .join(".sandbox-homes")
+            .join(job_id.to_string())
+    }
+
+    /// Wraps a command in the configured local namespace sandbox (e.g. `bwrap`) if active.
+    pub fn wrap_command_for_job(
+        &self,
+        handle: &WorkspaceHandle,
+        launch: &LaunchSpec,
+        interactive_pty: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if !self.sandbox.is_active() {
+            return Ok(None);
+        }
+        let home_dir = self.sandbox_home_dir(handle.job_id);
+        std::fs::create_dir_all(&home_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(self
+            .sandbox
+            .wrap_launch(handle, launch, &home_dir, interactive_pty))
     }
 
     /// Detects an available container CLI (`BURL_CONTAINER_BIN`, `docker`, or `podman`) on PATH.
@@ -197,6 +243,24 @@ impl LocalWorktreeRunner {
                 .stderr(Stdio::null())
                 .status()
                 .await;
+        }
+
+        // Also prune orphaned per-job sandbox home directories.
+        let homes_root = self.worktrees_dir.join(".sandbox-homes");
+        if let Ok(mut rd) = tokio::fs::read_dir(&homes_root).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(job_id) = Uuid::parse_str(name_str) else {
+                    continue;
+                };
+                if known_job_ids.contains(&job_id) || active_ids.contains(&job_id) {
+                    continue;
+                }
+                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            }
         }
 
         removed
@@ -363,7 +427,17 @@ impl JobRunner for LocalWorktreeRunner {
     }
 
     async fn start(&self, handle: &WorkspaceHandle, launch: LaunchSpec) -> Result<RunningProcess> {
-        let mut std_cmd = std::process::Command::new(&launch.program);
+        let mut std_cmd = if let Some((bwrap_bin, bwrap_args)) =
+            self.wrap_command_for_job(handle, &launch, false)?
+        {
+            let mut cmd = std::process::Command::new(&bwrap_bin);
+            cmd.args(&bwrap_args);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(&launch.program);
+            cmd.args(&launch.args).current_dir(&launch.cwd);
+            cmd
+        };
         scrub_std_command_env(&mut std_cmd);
         for (k, v) in &launch.env {
             if validate_env_key(k).is_ok() && !is_blocked_child_env(k) && !v.contains('\0') {
@@ -371,8 +445,6 @@ impl JobRunner for LocalWorktreeRunner {
             }
         }
         std_cmd
-            .args(&launch.args)
-            .current_dir(&launch.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -515,6 +587,10 @@ impl JobRunner for LocalWorktreeRunner {
     }
 
     async fn cleanup(&self, handle: &WorkspaceHandle) -> Result<()> {
+        let sandbox_home = self.sandbox_home_dir(handle.job_id);
+        if sandbox_home.exists() {
+            let _ = tokio::fs::remove_dir_all(&sandbox_home).await;
+        }
         if !handle.is_worktree {
             return Ok(());
         }

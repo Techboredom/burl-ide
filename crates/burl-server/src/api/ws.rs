@@ -85,10 +85,19 @@ pub(super) async fn terminal_ws(
         TerminalBackend::Remote(remote)
     } else {
         let cwd = state.manager.resolve_job_workspace(id).await?;
-        let session = state
-            .pty
-            .get_or_spawn(id, cwd, query.cols, query.rows)
-            .await?;
+        let session = if let Some((prog, args)) =
+            state.manager.sandbox_wrap_shell_for_job(id, &cwd).await?
+        {
+            state
+                .pty
+                .get_or_spawn_command(id, &prog, &args, None, query.cols, query.rows)
+                .await?
+        } else {
+            state
+                .pty
+                .get_or_spawn(id, cwd, query.cols, query.rows)
+                .await?
+        };
         TerminalBackend::Local(session)
     };
     let metrics = Arc::clone(&state.metrics);

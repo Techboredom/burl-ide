@@ -792,6 +792,22 @@ export function SettingsDrawer({
                       <span className="text-zinc-500">Runner</span>
                       <span className="text-zinc-200">{serverInfo.runner}</span>
                     </div>
+                    {serverInfo.runner === "local-worktree" && serverInfo.local_sandbox && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Local Namespace Sandbox</span>
+                        <span
+                          className={
+                            serverInfo.local_sandbox !== "none"
+                              ? "text-emerald-400"
+                              : "text-zinc-400"
+                          }
+                        >
+                          {serverInfo.local_sandbox === "bwrap"
+                            ? "bwrap (user+mount+pid)"
+                            : serverInfo.local_sandbox}
+                        </span>
+                      </div>
+                    )}
                     {typeof serverInfo.connected_nodes === "number" && (
                       <div className="flex justify-between">
                         <span className="text-zinc-500">Connected Compute Nodes</span>

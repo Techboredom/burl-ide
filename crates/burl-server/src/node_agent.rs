@@ -1,4 +1,5 @@
 use crate::pty::{PtyManager, PtySession};
+use crate::LocalSandboxArg;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -7,7 +8,7 @@ use burl_core::{
     RunSpec, ServerToNode, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_container::{ContainerEngine, ContainerRunner, ContainerRunnerConfig};
-use burl_runner_local::LocalWorktreeRunner;
+use burl_runner_local::{LocalSandboxConfig, LocalWorktreeRunner};
 use clap::{Parser, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,18 @@ pub struct NodeArgs {
     /// Job execution backend on this node: `local`, `docker`, or `podman`
     #[arg(long, env = "BURL_NODE_EXECUTOR", value_enum, default_value_t = NodeExecutor::Local)]
     pub executor: NodeExecutor,
+
+    /// Per-job Linux user+mount+PID namespace sandbox when `--executor local`: `auto`, `bwrap`, or `none`
+    #[arg(long, env = "BURL_LOCAL_SANDBOX", value_enum, default_value_t = LocalSandboxArg::Auto)]
+    pub local_sandbox: LocalSandboxArg,
+
+    /// Optional comma-separated extra host paths exposed read-only inside local `bwrap` sandboxes
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_RO_BINDS", value_delimiter = ',')]
+    pub local_sandbox_ro_bind: Vec<PathBuf>,
+
+    /// Expose host GPU devices (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside local `bwrap` sandboxes
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_GPU", default_value_t = false)]
+    pub local_sandbox_gpu: bool,
 
     /// Maximum number of concurrent jobs accepted by this compute node
     #[arg(long, env = "BURL_NODE_MAX_JOBS", default_value_t = 4)]
@@ -122,6 +135,7 @@ struct NodeRuntime {
     data_dir: PathBuf,
     executor: NodeExecutor,
     runner: Arc<dyn JobRunner>,
+    local_runner: Option<Arc<LocalWorktreeRunner>>,
     pty: Arc<PtyManager>,
     http: reqwest::Client,
     workspaces: RwLock<HashMap<Uuid, WorkspaceHandle>>,
@@ -175,15 +189,32 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
     let worktrees_dir = args.data_dir.join("worktrees");
     std::fs::create_dir_all(&worktrees_dir)?;
 
-    let (runner, container_cli): (Arc<dyn JobRunner>, Option<String>) = match args.executor {
+    let (runner, local_runner, container_cli): (
+        Arc<dyn JobRunner>,
+        Option<Arc<LocalWorktreeRunner>>,
+        Option<String>,
+    ) = match args.executor {
         NodeExecutor::Local => {
-            let lr = Arc::new(LocalWorktreeRunner::new(worktrees_dir)?);
+            let sandbox_cfg = LocalSandboxConfig {
+                mode: args.local_sandbox.into(),
+                extra_ro_binds: args
+                    .local_sandbox_ro_bind
+                    .iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .cloned()
+                    .collect(),
+                allow_gpu: args.local_sandbox_gpu,
+            };
+            let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
+                worktrees_dir,
+                sandbox_cfg,
+            )?);
             let cli = if lr.container_cli_available() {
                 detect_container_cli_name()
             } else {
                 None
             };
-            (lr as Arc<dyn JobRunner>, cli)
+            (Arc::clone(&lr) as Arc<dyn JobRunner>, Some(lr), cli)
         }
         NodeExecutor::Docker | NodeExecutor::Podman => {
             let engine = if args.executor == NodeExecutor::Podman {
@@ -241,7 +272,7 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
                 image = %args.container_image,
                 "initialized compute node container executor"
             );
-            (cr as Arc<dyn JobRunner>, Some(cli_name))
+            (cr as Arc<dyn JobRunner>, None, Some(cli_name))
         }
     };
 
@@ -250,11 +281,16 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
         .build()
         .context("failed building node HTTP client")?;
 
+    let local_sandbox_active = local_runner
+        .as_ref()
+        .is_some_and(|lr| lr.sandbox_active());
+
     let runtime = Arc::new(NodeRuntime {
         control_plane_url: base_url.clone(),
         data_dir: args.data_dir.clone(),
         executor: args.executor,
         runner,
+        local_runner,
         pty: PtyManager::new(),
         http,
         workspaces: RwLock::new(HashMap::new()),
@@ -280,6 +316,9 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
         if !advertised_tags.contains(&auto_tag) {
             advertised_tags.push(auto_tag);
         }
+    }
+    if local_sandbox_active && !advertised_tags.iter().any(|t| t == "sandbox:bwrap") {
+        advertised_tags.push("sandbox:bwrap".to_string());
     }
 
     let shutdown = CancellationToken::new();
@@ -1178,19 +1217,49 @@ async fn handle_pty_open(
         return Ok(());
     }
 
-    let ws_dir = runtime
+    let handle = runtime
         .workspaces
         .read()
         .await
         .get(&job_id)
-        .map(|h| h.path.clone())
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("workspace for job {job_id} is not present on this node"))?;
+    let ws_dir = handle.path.clone();
 
-    let session = runtime
-        .pty
-        .get_or_spawn(session_id, ws_dir, cols, rows)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let session = if let Some(ref lr) = runtime.local_runner {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let shell_launch = LaunchSpec {
+            program: shell,
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: ws_dir.clone(),
+        };
+        if let Some((bwrap_bin, bwrap_args)) = lr
+            .wrap_command_for_job(&handle, &shell_launch, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            runtime
+                .pty
+                .get_or_spawn_command(session_id, &bwrap_bin, &bwrap_args, None, cols, rows)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            runtime
+                .pty
+                .get_or_spawn(session_id, ws_dir, cols, rows)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+    } else {
+        runtime
+            .pty
+            .get_or_spawn(session_id, ws_dir, cols, rows)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    };
     let (snapshot, mut rx) = session.attach();
     runtime
         .ptys
