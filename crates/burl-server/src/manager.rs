@@ -619,7 +619,7 @@ impl JobManager {
     }
 
     pub fn is_containerized_runner(&self) -> bool {
-        matches!(self.runner_name, "k8s-pod" | "docker" | "podman")
+        matches!(self.runner_name, "k8s-pod" | "container" | "docker" | "podman")
     }
 
     pub fn local_sandbox_active(&self) -> bool {
@@ -3352,6 +3352,7 @@ impl JobManager {
             } else {
                 match self.runner_name {
                     "k8s-pod" => "Native Rust agent worker Pod running".to_string(),
+                    "container" => "Native Rust agent container worker running".to_string(),
                     "docker" => "Native Rust agent Docker worker running".to_string(),
                     "podman" => "Native Rust agent Podman worker running".to_string(),
                     _ => "Native Rust agent headless worker running".to_string(),

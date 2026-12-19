@@ -483,7 +483,7 @@ impl ProviderAuthService {
     }
 
     fn is_containerized_runner(&self) -> bool {
-        matches!(self.runner_name, "k8s-pod" | "docker" | "podman")
+        matches!(self.runner_name, "k8s-pod" | "container" | "docker" | "podman")
     }
 
     /// On server startup, registers all encrypted provider account tokens with `SecretRedactor`

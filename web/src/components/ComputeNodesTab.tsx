@@ -203,8 +203,8 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
       } \\\n  --max-jobs ${enrolled.node.max_concurrency}`
     : "";
 
-  const dockerCmd = enrolled
-    ? `burl node \\\n  --url ${controlPlaneOrigin} \\\n  --token ${enrolled.token} \\\n  --executor docker${
+  const containerCmd = enrolled
+    ? `burl node \\\n  --url ${controlPlaneOrigin} \\\n  --token ${enrolled.token} \\\n  --executor container${
         enrolled.node.tags.length > 0 ? ` \\\n  --tags ${enrolled.node.tags.join(",")}` : ""
       } \\\n  --max-jobs ${enrolled.node.max_concurrency}`
     : "";
@@ -348,14 +348,14 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
               <div className="mb-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500">
                 <span className="inline-flex items-center gap-1">
                   <Terminal className="h-3 w-3" />
-                  Docker isolated executor
+                  Container isolated executor (Docker / Podman)
                 </span>
                 <button
                   type="button"
-                  onClick={() => void copyText("docker", dockerCmd)}
+                  onClick={() => void copyText("container", containerCmd)}
                   className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[10px] normal-case text-zinc-200 hover:bg-zinc-700"
                 >
-                  {copiedKey === "docker" ? (
+                  {copiedKey === "container" ? (
                     <>
                       <Check className="h-3 w-3 text-emerald-400" />
                       Copied
@@ -369,7 +369,7 @@ export function ComputeNodesTab({ canManageSystem, onConfigChanged }: Props) {
                 </button>
               </div>
               <pre className="overflow-x-auto font-mono text-[11px] text-zinc-200 whitespace-pre">
-                {dockerCmd}
+                {containerCmd}
               </pre>
             </div>
           </div>

@@ -31,7 +31,7 @@ pub struct RunnerNode {
     pub token_prefix: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Reported executor mode (`"local"`, `"docker"`, `"podman"`).
+    /// Reported executor mode (`"local"`, `"container"`, `"docker"`, `"podman"`).
     pub executor: String,
     pub max_concurrency: u32,
     pub draining: bool,

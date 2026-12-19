@@ -29,6 +29,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum NodeExecutor {
     Local,
+    Container,
     Docker,
     Podman,
 }
@@ -37,6 +38,7 @@ impl NodeExecutor {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Container => "container",
             Self::Docker => "docker",
             Self::Podman => "podman",
         }
@@ -57,7 +59,7 @@ pub struct NodeArgs {
     #[arg(long, env = "BURL_NODE_TAGS", value_delimiter = ',')]
     pub tags: Vec<String>,
 
-    /// Job execution backend on this node: `local`, `docker`, or `podman`
+    /// Job execution backend on this node: `local`, `container` (auto-detected Docker/Podman), `docker`, or `podman`
     #[arg(long, env = "BURL_NODE_EXECUTOR", value_enum, default_value_t = NodeExecutor::Local)]
     pub executor: NodeExecutor,
 
@@ -81,7 +83,7 @@ pub struct NodeArgs {
     #[arg(long, env = "BURL_NODE_DATA_DIR", default_value = ".burl-node-data")]
     pub data_dir: PathBuf,
 
-    /// Default OCI container image when `--executor docker` or `--executor podman` is used
+    /// Default OCI container image when `--executor container` (`docker`/`podman`) is used
     #[arg(
         long,
         env = "BURL_CONTAINER_IMAGE",
@@ -216,20 +218,22 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
             };
             (Arc::clone(&lr) as Arc<dyn JobRunner>, Some(lr), cli)
         }
-        NodeExecutor::Docker | NodeExecutor::Podman => {
-            let engine = if args.executor == NodeExecutor::Podman {
-                ContainerEngine::Podman
-            } else {
-                ContainerEngine::Docker
+        NodeExecutor::Container | NodeExecutor::Docker | NodeExecutor::Podman => {
+            let cli_binary = args
+                .container_cli
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let engine = match args.executor {
+                NodeExecutor::Podman => ContainerEngine::Podman,
+                NodeExecutor::Docker => ContainerEngine::Docker,
+                NodeExecutor::Container => ContainerEngine::detect(cli_binary.as_deref()),
+                NodeExecutor::Local => unreachable!(),
             };
             let cfg = ContainerRunnerConfig {
                 engine,
-                cli_binary: args
-                    .container_cli
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
+                cli_binary,
                 image: args.container_image.clone(),
                 worktree_root: worktrees_dir,
                 network: args

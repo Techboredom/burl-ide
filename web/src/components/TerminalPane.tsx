@@ -17,28 +17,33 @@ export function TerminalPane({ jobId, runner }: Props) {
   );
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const isK8s = runner === "k8s-pod";
+  const isContainer = runner === "container";
   const isDocker = runner === "docker";
   const isPodman = runner === "podman";
 
   const shellLabel = isK8s
     ? "Kubernetes Pod Exec Shell"
-    : isDocker
-      ? "Docker Container Exec Shell"
-      : isPodman
-        ? "Podman Container Exec Shell"
-        : "Workspace PTY Shell";
+    : isContainer
+      ? "Container Exec Shell"
+      : isDocker
+        ? "Docker Container Exec Shell"
+        : isPodman
+          ? "Podman Container Exec Shell"
+          : "Workspace PTY Shell";
 
   const shellSubtitle = isK8s
     ? "(interactive pods/exec in container 'agent')"
-    : isDocker
-      ? "(interactive docker exec; falls back to host worktree PTY when stopped)"
-      : isPodman
-        ? "(interactive podman exec; falls back to host worktree PTY when stopped)"
-        : "(persistent & multi-client attachable)";
+    : isContainer
+      ? "(interactive container exec; falls back to host worktree PTY when stopped)"
+      : isDocker
+        ? "(interactive docker exec; falls back to host worktree PTY when stopped)"
+        : isPodman
+          ? "(interactive podman exec; falls back to host worktree PTY when stopped)"
+          : "(persistent & multi-client attachable)";
 
   const reconnectTitle = isK8s
     ? "Reconnect Pod exec session"
-    : isDocker || isPodman
+    : isContainer || isDocker || isPodman
       ? "Reconnect container exec / PTY session"
       : "Reconnect PTY session";
 

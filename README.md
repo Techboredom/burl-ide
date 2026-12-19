@@ -203,7 +203,7 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--data-dir` | `BURL_DATA_DIR` | `.burl-data` | SQLite DB, managed repo cache (`repos/`), & local git worktrees directory |
 | `--database-url` | `BURL_DATABASE_URL` | *(SQLite)* | PostgreSQL DSN for stateless/HA mode |
 | `--encryption-key` | `BURL_ENCRYPTION_KEY` | *(`<data-dir>/.burl-master.key`)* | Master key (hex/base64/passphrase) for AES-256-GCM encryption of stored Git credentials, provider API keys, VAPID keys, & runtime secret env vars |
-| `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` (git worktrees), `docker` (Docker containers), `podman` (rootless Podman containers), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods) |
+| `--runner` | `BURL_RUNNER` | `local` | Execution runner: `local` (git worktrees), `container` (OCI containers via auto-detected Docker/Podman; `docker`/`podman` aliases also accepted), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods) |
 | `--local-sandbox` | `BURL_LOCAL_SANDBOX` | `auto` | Per-job Linux user+mount+PID+IPC namespace sandbox for `--runner local` and `burl node --executor local`: `auto` (use `bwrap` when supported), `bwrap` (require Bubblewrap), or `none` |
 | `--local-sandbox-ro-bind` | `BURL_LOCAL_SANDBOX_RO_BINDS` | *(none)* | Comma-separated extra host directories mounted read-only inside local `bwrap` sandboxes (e.g. `/opt/cuda,/srv/datasets`) |
 | `--local-sandbox-gpu` | `BURL_LOCAL_SANDBOX_GPU` | `false` | Expose host GPU devices (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside local `bwrap` sandboxes |
@@ -240,14 +240,14 @@ All options can be passed as CLI flags to `burl serve` or via environment variab
 | `--shutdown-grace-secs` | `BURL_SHUTDOWN_GRACE_SECS` | `15` | Graceful shutdown drain timeout in seconds on `SIGTERM`/`SIGINT` |
 | `--disable-preview` | `BURL_DISABLE_PREVIEW` | `false` | Disable the authenticated per-job live app preview reverse proxy |
 | `--preview-allow-ports` | `BURL_PREVIEW_ALLOW_PORTS` | *(dev ports 1024–65535 minus DB/infra ports)* | Comma-separated TCP ports or ranges allowed for live app preview (e.g. `3000-3999,5173,8000-8999`) |
-| `--container-image` | `BURL_CONTAINER_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Default OCI container image for `--runner docker` and `--runner podman` jobs |
+| `--container-image` | `BURL_CONTAINER_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Default OCI container image for `--runner container` (`docker`/`podman`) jobs |
 | `--container-cli` | `BURL_CONTAINER_CLI` | *(auto: `docker` or `podman`)* | Optional explicit OCI CLI binary override (e.g. `nerdctl`, `/opt/podman/bin/podman`) |
 | `--container-network` | `BURL_CONTAINER_NETWORK` | *(engine default)* | Container network mode (e.g. `none`, `bridge`, `slirp4netns`, or a custom network) |
 | `--container-memory` | `BURL_CONTAINER_MEMORY` | *(unlimited)* | Optional container memory limit passed to `--memory` (e.g. `4g`) |
 | `--container-cpus` | `BURL_CONTAINER_CPUS` | *(unlimited)* | Optional container CPU limit passed to `--cpus` (e.g. `2`) |
 | `--container-pids-limit` | `BURL_CONTAINER_PIDS_LIMIT` | `512` | Maximum PIDs inside each agent container (`--pids-limit`) |
 | `--container-selinux-relabel` | `BURL_CONTAINER_SELINUX_RELABEL` | *(none)* | Optional SELinux bind-mount relabel suffix (`Z` private or `z` shared) |
-| `--podman-no-userns-keep-id` | `BURL_PODMAN_NO_USERNS_KEEP_ID` | `false` | Disable automatic `--userns=keep-id` when using `--runner podman` |
+| `--podman-no-userns-keep-id` | `BURL_PODMAN_NO_USERNS_KEEP_ID` | `false` | Disable automatic `--userns=keep-id` when using Podman as the container engine |
 | `--k8s-namespace` | `BURL_K8S_NAMESPACE` | `default` | Namespace for spawned Kubernetes agent Pods |
 | `--k8s-image` | `BURL_K8S_IMAGE` | `ghcr.io/burl-dev/burl-agent:latest` | Agent Pod container image (ships `/usr/local/bin/burl` for headless `burl worker`) |
 | `--k8s-service-account` | `BURL_K8S_SERVICE_ACCOUNT` | *(none)* | ServiceAccount attached to agent Pods (`automountServiceAccountToken` disabled when unset) |
@@ -324,7 +324,7 @@ sudo useradd --system --create-home --home-dir /var/lib/burl --shell /bin/bash b
 sudo mkdir -p /var/lib/burl /srv/repos /etc/burl
 sudo chown -R burl:burl /var/lib/burl /srv/repos
 
-# Optional: allow `burl` to spawn ephemeral build/test containers (or run `--runner docker`)
+# Optional: allow `burl` to spawn ephemeral build/test containers (or run `--runner container`)
 sudo usermod -aG docker burl
 ```
 
@@ -484,7 +484,7 @@ Outside of Kubernetes, you can run a central Burl control server and attach any 
 
 1. **Start the control server** in either:
    - **Pure fleet mode (`--runner nodes`)** — every job dispatches to a matching connected compute node.
-   - **Hybrid mode (`--runner local` / `docker` / `podman`)** — untagged jobs execute locally on the server while any job with runner tags dispatches to a matching remote compute node.
+   - **Hybrid mode (`--runner local` / `container` / `docker` / `podman`)** — untagged jobs execute locally on the server while any job with runner tags dispatches to a matching remote compute node.
    Set `--public-url` or `--control-plane-url` to the URL reachable by your remote nodes (e.g. `https://burl.example.com`).
 2. **Enroll a compute node** in **Settings → Compute Nodes** (Admin) to generate a one-time `burl_node_...` token, initial tags (e.g. `gpu, rust`), and concurrency limit.
 3. **Start the node daemon** on the remote machine:
@@ -501,7 +501,7 @@ burl node \
 burl node \
   --url https://burl.example.com \
   --token burl_node_... \
-  --executor docker \
+  --executor container \
   --tags linux,docker,gpu \
   --max-jobs 4
 ```

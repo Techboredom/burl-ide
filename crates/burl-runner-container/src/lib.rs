@@ -95,6 +95,31 @@ impl ContainerEngine {
             Self::Podman => "host.containers.internal",
         }
     }
+
+    /// Infers the container engine from an explicit `--container-cli` binary path/name,
+    /// or auto-detects the available host engine (Docker with active socket, else Podman).
+    pub fn detect(cli_override: Option<&str>) -> Self {
+        if let Some(cli) = cli_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_cli_name(cli);
+        }
+        if let Some(detected) = LocalWorktreeRunner::detect_container_cli() {
+            return Self::from_cli_name(&detected);
+        }
+        Self::Docker
+    }
+
+    fn from_cli_name(cli: &str) -> Self {
+        let base = Path::new(cli)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cli)
+            .to_ascii_lowercase();
+        if base.contains("podman") {
+            Self::Podman
+        } else {
+            Self::Docker
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1891,5 +1916,25 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 3)))
         );
         assert_eq!(parse_container_ip("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn detects_container_engine_from_cli_override() {
+        assert_eq!(
+            ContainerEngine::detect(Some("/usr/bin/podman")),
+            ContainerEngine::Podman
+        );
+        assert_eq!(
+            ContainerEngine::detect(Some("podman-remote")),
+            ContainerEngine::Podman
+        );
+        assert_eq!(
+            ContainerEngine::detect(Some("/usr/local/bin/docker")),
+            ContainerEngine::Docker
+        );
+        assert_eq!(
+            ContainerEngine::detect(Some("nerdctl")),
+            ContainerEngine::Docker
+        );
     }
 }

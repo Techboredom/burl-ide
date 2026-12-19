@@ -545,7 +545,10 @@ export function ProviderAccountsTab({ me, onConfigChanged }: Props) {
   };
 
   const isContainerized =
-    data?.runner === "k8s-pod" || data?.runner === "docker" || data?.runner === "podman";
+    data?.runner === "k8s-pod" ||
+    data?.runner === "container" ||
+    data?.runner === "docker" ||
+    data?.runner === "podman";
 
   return (
     <div className="space-y-4">

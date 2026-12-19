@@ -106,6 +106,7 @@ enum Commands {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunnerMode {
     Local,
+    Container,
     Docker,
     Podman,
     Nodes,
@@ -151,7 +152,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Execution runner backend: `local` (git worktrees), `docker` (Docker containers), `podman` (Podman containers), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods)
+    /// Execution runner backend: `local` (git worktrees), `container` (OCI containers via auto-detected Docker/Podman; `docker`/`podman` aliases also accepted), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods)
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
 
@@ -274,8 +275,8 @@ struct ServeArgs {
     #[arg(long, env = "BURL_PREVIEW_PORT")]
     preview_port: Option<u16>,
 
-    // --- Docker & Podman Container Runner options (Phase 16) ---
-    /// Default OCI container image for `--runner docker` / `--runner podman` jobs
+    // --- OCI Container Runner options (Docker / Podman, Phase 16) ---
+    /// Default OCI container image for `--runner container` (`docker`/`podman`) jobs
     #[arg(
         long,
         env = "BURL_CONTAINER_IMAGE",
@@ -307,7 +308,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_CONTAINER_SELINUX_RELABEL")]
     container_selinux_relabel: Option<String>,
 
-    /// Disable automatic `--userns=keep-id` when using `--runner podman`
+    /// Disable automatic `--userns=keep-id` when using Podman as the container engine
     #[arg(long, env = "BURL_PODMAN_NO_USERNS_KEEP_ID", default_value_t = false)]
     podman_no_userns_keep_id: bool,
 
@@ -1004,23 +1005,25 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 runner_name: "local-worktree",
             }
         }
-        RunnerMode::Docker | RunnerMode::Podman => {
-            let engine = if args.runner == RunnerMode::Podman {
-                ContainerEngine::Podman
-            } else {
-                ContainerEngine::Docker
+        RunnerMode::Container | RunnerMode::Docker | RunnerMode::Podman => {
+            let cli_binary = args
+                .container_cli
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            let engine = match args.runner {
+                RunnerMode::Podman => ContainerEngine::Podman,
+                RunnerMode::Docker => ContainerEngine::Docker,
+                RunnerMode::Container => ContainerEngine::detect(cli_binary.as_deref()),
+                _ => unreachable!(),
             };
             std::fs::create_dir_all(&args.data_dir)?;
             std::fs::create_dir_all(&artifacts_base_dir)?;
             let worktrees_dir = args.data_dir.join("worktrees");
             let cfg = ContainerRunnerConfig {
                 engine,
-                cli_binary: args
-                    .container_cli
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string),
+                cli_binary,
                 image: args.container_image.clone(),
                 worktree_root: worktrees_dir,
                 network: args
@@ -1081,7 +1084,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 runner: Some(Arc::clone(&cr) as Arc<dyn JobRunner>),
                 local_runner: Some(lr),
                 container_runner: Some(cr),
-                runner_name: engine.as_str(),
+                runner_name: "container",
             }
         }
         RunnerMode::Nodes => {
@@ -1421,7 +1424,10 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let runner: Arc<dyn JobRunner> = match args.runner {
         RunnerMode::K8s => base_runner.expect("k8s runner initialized"),
         RunnerMode::Nodes => HybridFleetRunner::new(Arc::clone(&node_fleet), None, true),
-        RunnerMode::Local | RunnerMode::Docker | RunnerMode::Podman => {
+        RunnerMode::Local
+        | RunnerMode::Container
+        | RunnerMode::Docker
+        | RunnerMode::Podman => {
             HybridFleetRunner::new(Arc::clone(&node_fleet), base_runner, false)
         }
     };

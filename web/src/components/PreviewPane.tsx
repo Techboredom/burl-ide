@@ -480,11 +480,13 @@ export function PreviewPane({
               Inspect web apps, APIs, and dev servers running inside this job&apos;s{" "}
               {runnerName === "k8s-pod"
                 ? "Kubernetes Pod"
-                : runnerName === "docker"
-                  ? "Docker container"
-                  : runnerName === "podman"
-                    ? "Podman container"
-                    : "local worktree or Terminal"}{" "}
+                : runnerName === "container"
+                  ? "isolated container"
+                  : runnerName === "docker"
+                    ? "Docker container"
+                    : runnerName === "podman"
+                      ? "Podman container"
+                      : "local worktree or Terminal"}{" "}
               over an authenticated HTTP &amp; WebSocket (HMR) proxy.
             </p>
             {!isIsolatedOrigin && (
