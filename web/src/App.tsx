@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
+  ArrowLeftRight,
   BarChart3,
   Bot,
   Check,
@@ -109,7 +110,27 @@ import {
 type FilterTab = "all" | "active" | "done" | "failed";
 type OwnerFilter = "all" | "mine" | "team";
 type IdeTab = "timeline" | "chat" | "code" | "diff" | "audit" | "preview" | "terminal";
-type RightPaneTab = "chat" | "code" | "diff" | "audit" | "preview" | "terminal";
+type SplitSide = "left" | "right";
+
+const IDE_TABS: ReadonlyArray<{
+  key: IdeTab;
+  label: string;
+  Icon: typeof Bot;
+}> = [
+  { key: "chat", label: "Agent Chat", Icon: Bot },
+  { key: "code", label: "Code", Icon: Code2 },
+  { key: "timeline", label: "Timeline", Icon: MessageSquareText },
+  { key: "diff", label: "Diff & Git", Icon: FileDiff },
+  { key: "audit", label: "Audit Trail", Icon: ShieldCheck },
+  { key: "preview", label: "Preview", Icon: Globe },
+  { key: "terminal", label: "Terminal", Icon: Terminal },
+];
+
+function pickPartnerTab(tab: IdeTab): IdeTab {
+  if (tab === "chat") return "code";
+  if (tab === "code") return "chat";
+  return "chat";
+}
 
 interface PendingApproval {
   requestId: string;
@@ -122,7 +143,7 @@ interface PersistedLayout {
   splitView: boolean;
   splitRatio: number;
   activeTab: IdeTab;
-  rightPaneTab: RightPaneTab;
+  rightPaneTab: IdeTab;
 }
 
 const LAYOUT_STORAGE_KEY = "burl_layout_v1";
@@ -141,7 +162,7 @@ const DEFAULT_LAYOUT: PersistedLayout = {
   splitView: false,
   splitRatio: 0.5,
   activeTab: "chat",
-  rightPaneTab: "chat",
+  rightPaneTab: "code",
 };
 
 function loadLayout(): PersistedLayout {
@@ -150,18 +171,22 @@ function loadLayout(): PersistedLayout {
     if (!raw) return DEFAULT_LAYOUT;
     const p = JSON.parse(raw) as Partial<PersistedLayout>;
     const ratio =
-      typeof p.splitRatio === "number" && p.splitRatio >= 0.25 && p.splitRatio <= 0.75
+      typeof p.splitRatio === "number" && p.splitRatio >= 0.2 && p.splitRatio <= 0.8
         ? p.splitRatio
         : 0.5;
     const validIdeTabs: IdeTab[] = ["timeline", "chat", "code", "diff", "audit", "preview", "terminal"];
-    const validRightTabs: RightPaneTab[] = ["chat", "code", "diff", "audit", "preview", "terminal"];
+    const activeTab: IdeTab =
+      p.activeTab && validIdeTabs.includes(p.activeTab) ? p.activeTab : DEFAULT_LAYOUT.activeTab;
+    const rawRight =
+      p.rightPaneTab && validIdeTabs.includes(p.rightPaneTab) ? p.rightPaneTab : null;
+    const rightPaneTab: IdeTab =
+      rawRight && rawRight !== activeTab ? rawRight : pickPartnerTab(activeTab);
     return {
       sidebarCollapsed: Boolean(p.sidebarCollapsed),
       splitView: Boolean(p.splitView),
       splitRatio: ratio,
-      activeTab: p.activeTab && validIdeTabs.includes(p.activeTab) ? p.activeTab : "code",
-      rightPaneTab:
-        p.rightPaneTab && validRightTabs.includes(p.rightPaneTab) ? p.rightPaneTab : "code",
+      activeTab,
+      rightPaneTab,
     };
   } catch {
     return DEFAULT_LAYOUT;
@@ -295,7 +320,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<IdeTab>(initialLayout.activeTab);
   const [splitView, setSplitView] = useState(initialLayout.splitView);
   const [splitRatio, setSplitRatio] = useState(initialLayout.splitRatio);
-  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab>(initialLayout.rightPaneTab);
+  const [rightPaneTab, setRightPaneTab] = useState<IdeTab>(initialLayout.rightPaneTab);
+  const [focusedSplitPane, setFocusedSplitPane] = useState<SplitSide>("left");
   const [draggingSplit, setDraggingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -368,7 +394,7 @@ export function App() {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0) return;
       const raw = (e.clientX - rect.left) / rect.width;
-      setSplitRatio(Math.min(0.75, Math.max(0.25, raw)));
+      setSplitRatio(Math.min(0.8, Math.max(0.2, raw)));
     };
     const onUp = () => setDraggingSplit(false);
     window.addEventListener("mousemove", onMove);
@@ -612,14 +638,26 @@ export function App() {
         setPaletteOpen((prev) => (prev && paletteMode === "files" ? false : true));
       } else if (key === "f" && e.shiftKey) {
         e.preventDefault();
-        setActiveTab("code");
-        setRightPaneTab("code");
         setSearchFocusNonce((n) => n + 1);
+        // Route via state setters: keep split panes distinct when splitView is enabled
+        if (splitView) {
+          if (activeTab === "code") {
+            setFocusedSplitPane("left");
+          } else if (rightPaneTab === "code") {
+            setFocusedSplitPane("right");
+          } else if (focusedSplitPane === "right") {
+            setRightPaneTab("code");
+          } else {
+            setActiveTab("code");
+          }
+        } else {
+          setActiveTab("code");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteMode]);
+  }, [paletteMode, splitView, activeTab, rightPaneTab, focusedSplitPane]);
 
   const selectedJob: Job | null = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) ?? null,
@@ -1110,12 +1148,101 @@ export function App() {
     }
   };
 
-  const selectIdeTab = (tab: IdeTab) => {
-    const leavingCodePane =
-      (!splitView && activeTab === "code" && tab !== "code") ||
-      (splitView && rightPaneTab === "code" && tab !== "code" && tab !== "timeline");
+  const isTabVisible = (tab: IdeTab): boolean =>
+    splitView && isDesktop ? activeTab === tab || rightPaneTab === tab : activeTab === tab;
+
+  const swapSplitPanes = () => {
+    if (!splitView) return;
     if (
-      leavingCodePane &&
+      (activeTab === "code" || rightPaneTab === "code") &&
+      !confirmDiscardEditorIfNeeded(
+        "You have unsaved changes in the Code editor. Swapping panes will reload it — discard unsaved changes?"
+      )
+    ) {
+      return;
+    }
+    const prevLeft = activeTab;
+    const prevRight = rightPaneTab;
+    setActiveTab(prevRight);
+    setRightPaneTab(prevLeft);
+    setFocusedSplitPane((side) => (side === "left" ? "right" : "left"));
+  };
+
+  const toggleSplitView = () => {
+    if (splitView) {
+      if (
+        rightPaneTab === "code" &&
+        !confirmDiscardEditorIfNeeded(
+          "You have unsaved changes in the right Code pane. Close Split View and discard them?"
+        )
+      ) {
+        return;
+      }
+      setSplitView(false);
+    } else {
+      if (rightPaneTab === activeTab) {
+        setRightPaneTab(pickPartnerTab(activeTab));
+      }
+      setSplitView(true);
+    }
+  };
+
+  const closeSplitPane = (side: SplitSide) => {
+    const closingTab = side === "left" ? activeTab : rightPaneTab;
+    if (
+      closingTab === "code" &&
+      !confirmDiscardEditorIfNeeded(
+        "You have unsaved changes in the Code editor. Close this pane and discard them?"
+      )
+    ) {
+      return;
+    }
+    if (side === "left") {
+      setActiveTab(rightPaneTab);
+      setRightPaneTab(closingTab);
+    }
+    setSplitView(false);
+    setFocusedSplitPane("left");
+  };
+
+  const setSplitPaneTab = (side: SplitSide, tab: IdeTab) => {
+    const currentSideTab = side === "left" ? activeTab : rightPaneTab;
+    const otherSideTab = side === "left" ? rightPaneTab : activeTab;
+
+    if (tab === currentSideTab) {
+      setFocusedSplitPane(side);
+      return;
+    }
+    // Selecting the tab already open in the other pane swaps Left <-> Right instead of duplicating it.
+    if (splitView && isDesktop && tab === otherSideTab) {
+      swapSplitPanes();
+      return;
+    }
+    if (
+      currentSideTab === "code" &&
+      tab !== "code" &&
+      !confirmDiscardEditorIfNeeded(
+        "You have unsaved changes in the Code editor. Switch this pane and discard them?"
+      )
+    ) {
+      return;
+    }
+    if (side === "left") {
+      setActiveTab(tab);
+    } else {
+      setRightPaneTab(tab);
+    }
+    setFocusedSplitPane(side);
+  };
+
+  const selectIdeTab = (tab: IdeTab) => {
+    if (splitView && isDesktop) {
+      setSplitPaneTab(focusedSplitPane, tab);
+      return;
+    }
+    if (
+      activeTab === "code" &&
+      tab !== "code" &&
       !confirmDiscardEditorIfNeeded(
         "You have unsaved changes in the Code editor. Switch tabs and discard them?"
       )
@@ -1123,19 +1250,41 @@ export function App() {
       return;
     }
     setActiveTab(tab);
-    if (tab !== "timeline") {
-      setRightPaneTab(tab);
+    if (rightPaneTab === tab) {
+      setRightPaneTab(pickPartnerTab(tab));
     }
   };
 
+  const openTabSmart = (tab: IdeTab) => {
+    if (splitView && isDesktop) {
+      if (activeTab === tab) {
+        setFocusedSplitPane("left");
+        return;
+      }
+      if (rightPaneTab === tab) {
+        setFocusedSplitPane("right");
+        return;
+      }
+      // Prefer replacing whichever pane does NOT hold a dirty Code editor
+      const targetSide: SplitSide =
+        focusedSplitPane === "left" && activeTab === "code" && ideDirtyRef.current
+          ? "right"
+          : focusedSplitPane === "right" && rightPaneTab === "code" && ideDirtyRef.current
+            ? "left"
+            : focusedSplitPane;
+      setSplitPaneTab(targetSide, tab);
+      return;
+    }
+    selectIdeTab(tab);
+  };
+
   const handleQuickOpenFile = (path: string) => {
-    setActiveTab("code");
-    setRightPaneTab("code");
+    openTabSmart("code");
     setOpenFileReq({ path, nonce: Date.now() });
   };
 
   const handleJumpToEvent = (seq: number) => {
-    setActiveTab("timeline");
+    openTabSmart("timeline");
     setFocusSeq({ seq, nonce: Date.now() });
   };
 
@@ -1151,6 +1300,12 @@ export function App() {
         },
       },
       {
+        id: "view-chat",
+        category: "View",
+        label: "Switch to Agent Chat",
+        run: () => selectIdeTab("chat"),
+      },
+      {
         id: "view-code",
         category: "View",
         label: "Switch to Code Explorer",
@@ -1161,8 +1316,7 @@ export function App() {
         category: "Code",
         label: "Search Across Workspace (⌘⇧F)",
         run: () => {
-          setActiveTab("code");
-          setRightPaneTab("code");
+          openTabSmart("code");
           setSearchFocusNonce((n) => n + 1);
         },
       },
@@ -1200,8 +1354,18 @@ export function App() {
         id: "toggle-split",
         category: "Layout",
         label: splitView ? "Disable Split View" : "Enable Split View",
-        run: () => setSplitView((v) => !v),
+        run: () => toggleSplitView(),
       },
+      ...(splitView
+        ? [
+            {
+              id: "swap-split",
+              category: "Layout",
+              label: "Swap Left & Right Split Panes",
+              run: () => swapSplitPanes(),
+            },
+          ]
+        : []),
       {
         id: "toggle-sidebar",
         category: "Layout",
@@ -1290,7 +1454,7 @@ export function App() {
     }
 
     return cmds;
-  }, [splitView, sidebarCollapsed, selectedJob, jobs]);
+  }, [splitView, sidebarCollapsed, selectedJob, jobs, activeTab, rightPaneTab, focusedSplitPane, isDesktop]);
 
   const renderAuthCard = () => {
     const oidcEnabled = Boolean(healthInfo?.oidc_enabled);
@@ -1645,7 +1809,12 @@ export function App() {
     );
   };
 
-  const renderIdeToolPane = (tab: RightPaneTab) => {
+  const renderIdePane = (tab: IdeTab) => {
+    if (tab === "timeline") return renderTimelinePane();
+    return renderIdeToolPane(tab);
+  };
+
+  const renderIdeToolPane = (tab: Exclude<IdeTab, "timeline">) => {
     if (!selectedJob) return null;
     if (tab === "chat") {
       return (
@@ -2085,8 +2254,7 @@ export function App() {
           onOpenJob={(jobId, tab) => {
             if (!attemptSwitchJob(jobId)) return;
             if (tab === "diff") {
-              setActiveTab("diff");
-              setRightPaneTab("diff");
+              openTabSmart("diff");
             }
             setWorkspaceMode("jobs");
           }}
@@ -2657,25 +2825,20 @@ export function App() {
               {/* Web IDE View Tabs Bar */}
               <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-900/60 px-4 py-1.5">
                 <div className="flex items-center gap-1 overflow-x-auto">
-                  {(
-                    [
-                      ["chat", "Agent Chat", Bot],
-                      ["code", "Code", Code2],
-                      ["timeline", "Timeline", MessageSquareText],
-                      ["diff", "Diff & Git", FileDiff],
-                      ["audit", "Audit Trail", ShieldCheck],
-                      ["preview", "Preview", Globe],
-                      ["terminal", "Terminal", Terminal],
-                    ] as const
-                  ).map(([key, label, Icon]) => {
-                    const isSelected = splitView
-                      ? key === "timeline" || key === rightPaneTab
-                      : activeTab === key;
+                  {IDE_TABS.map(({ key, label, Icon }) => {
+                    const isLeft = splitView && isDesktop && activeTab === key;
+                    const isRight = splitView && isDesktop && rightPaneTab === key;
+                    const isSelected = splitView && isDesktop ? isLeft || isRight : activeTab === key;
                     return (
                       <button
                         key={key}
                         type="button"
                         onClick={() => selectIdeTab(key)}
+                        title={
+                          splitView && isDesktop
+                            ? `Open ${label} in the ${focusedSplitPane} pane (click inside a pane or use its header dropdown to target it)`
+                            : `Switch to ${label}`
+                        }
                         className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
                           isSelected
                             ? "bg-zinc-800 text-amber-300 shadow-sm"
@@ -2684,6 +2847,28 @@ export function App() {
                       >
                         <Icon className="h-3.5 w-3.5" />
                         <span>{label}</span>
+                        {isLeft && (
+                          <span
+                            className={`rounded px-1 py-0.25 font-mono text-[9px] font-bold uppercase ${
+                              focusedSplitPane === "left"
+                                ? "bg-amber-500 text-zinc-950"
+                                : "bg-amber-500/20 text-amber-300"
+                            }`}
+                          >
+                            L
+                          </span>
+                        )}
+                        {isRight && (
+                          <span
+                            className={`rounded px-1 py-0.25 font-mono text-[9px] font-bold uppercase ${
+                              focusedSplitPane === "right"
+                                ? "bg-sky-400 text-zinc-950"
+                                : "bg-sky-500/20 text-sky-300"
+                            }`}
+                          >
+                            R
+                          </span>
+                        )}
                         {(key === "timeline" || key === "chat") &&
                           pendingApprovals.length > 0 && (
                             <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
@@ -2695,19 +2880,32 @@ export function App() {
                   })}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setSplitView((v) => !v)}
-                  className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition lg:inline-flex ${
-                    splitView
-                      ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
-                      : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
-                  }`}
-                  title="Show Timeline alongside Code, Diff, or Terminal (drag divider to resize)"
-                >
-                  <Columns2 className="h-3.5 w-3.5" />
-                  Split View
-                </button>
+                <div className="hidden items-center gap-1.5 lg:inline-flex">
+                  {splitView && (
+                    <button
+                      type="button"
+                      onClick={swapSplitPanes}
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-xs font-medium text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
+                      title="Swap left and right split panes"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                      Swap
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={toggleSplitView}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                      splitView
+                        ? "border-amber-500/60 bg-amber-500/15 text-amber-300"
+                        : "border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                    title="View any two IDE windows side by side (drag divider to resize)"
+                  >
+                    <Columns2 className="h-3.5 w-3.5" />
+                    Split View
+                  </button>
+                </div>
               </div>
 
               {/* Sticky Approval Required Banner */}
@@ -2729,10 +2927,10 @@ export function App() {
                     </div>
 
                     <div className="flex items-center gap-2">
-                      {activeTab !== "timeline" && !splitView && (
+                      {!isTabVisible("timeline") && !isTabVisible("chat") && (
                         <button
                           type="button"
-                          onClick={() => setActiveTab("timeline")}
+                          onClick={() => openTabSmart("timeline")}
                           className="rounded-md border border-amber-500/40 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/15"
                         >
                           Inspect
@@ -2774,38 +2972,142 @@ export function App() {
               {/* Active IDE Content Area */}
               <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
                 {splitView && isDesktop ? (
-                  /* Desktop Split View (lg+): Draggable split with Code/Diff/Terminal on left, Timeline on right */
+                  /* Desktop Split View (lg+): Any two IDE windows side by side with draggable divider */
                   <div
                     ref={splitContainerRef}
                     className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
                   >
                     <div
                       style={{ width: `${splitRatio * 100}%` }}
-                      className="flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden"
+                      onMouseDown={() => setFocusedSplitPane("left")}
+                      className={`flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden border-t-2 ${
+                        focusedSplitPane === "left" ? "border-amber-500/80" : "border-transparent"
+                      }`}
                     >
-                      {renderIdeToolPane(rightPaneTab)}
+                      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/80 px-2.5 py-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase ${
+                              focusedSplitPane === "left"
+                                ? "bg-amber-500 text-zinc-950"
+                                : "bg-zinc-800 text-zinc-400"
+                            }`}
+                          >
+                            Left
+                          </span>
+                          <select
+                            aria-label="Left split pane view"
+                            value={activeTab}
+                            onChange={(e) => setSplitPaneTab("left", e.target.value as IdeTab)}
+                            className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11.5px] font-medium text-zinc-200 focus:border-amber-500/70 focus:outline-none"
+                          >
+                            {IDE_TABS.map(({ key, label }) => (
+                              <option key={key} value={key}>
+                                {label}
+                                {rightPaneTab === key ? " (swap)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closeSplitPane("left");
+                          }}
+                          title="Close left pane (keep right pane full-width)"
+                          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div
+                        className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
+                          draggingSplit ? "pointer-events-none select-none" : ""
+                        }`}
+                      >
+                        {renderIdePane(activeTab)}
+                      </div>
                     </div>
                     <div
                       role="separator"
                       aria-orientation="vertical"
-                      onMouseDown={() => setDraggingSplit(true)}
+                      aria-label="Resize split panes"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setDraggingSplit(true);
+                      }}
                       onDoubleClick={() => setSplitRatio(0.5)}
                       title="Drag to resize · Double-click to reset 50/50"
-                      className={`w-1.5 shrink-0 cursor-col-resize border-x border-zinc-800/80 transition ${
+                      className={`group relative flex w-2 shrink-0 cursor-col-resize items-center justify-center border-x border-zinc-800/80 transition ${
                         draggingSplit
-                          ? "bg-amber-500/60"
-                          : "bg-zinc-900 hover:bg-amber-500/40"
+                          ? "bg-amber-500/40"
+                          : "bg-zinc-900 hover:bg-amber-500/25"
                       }`}
-                    />
-                    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                      {renderTimelinePane()}
+                    >
+                      <span
+                        className={`h-8 w-0.5 rounded-full transition ${
+                          draggingSplit
+                            ? "bg-amber-400"
+                            : "bg-zinc-600 group-hover:bg-amber-400"
+                        }`}
+                      />
+                    </div>
+                    <div
+                      onMouseDown={() => setFocusedSplitPane("right")}
+                      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t-2 ${
+                        focusedSplitPane === "right" ? "border-sky-400/80" : "border-transparent"
+                      }`}
+                    >
+                      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/80 px-2.5 py-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase ${
+                              focusedSplitPane === "right"
+                                ? "bg-sky-400 text-zinc-950"
+                                : "bg-zinc-800 text-zinc-400"
+                            }`}
+                          >
+                            Right
+                          </span>
+                          <select
+                            aria-label="Right split pane view"
+                            value={rightPaneTab}
+                            onChange={(e) => setSplitPaneTab("right", e.target.value as IdeTab)}
+                            className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11.5px] font-medium text-zinc-200 focus:border-sky-400/70 focus:outline-none"
+                          >
+                            {IDE_TABS.map(({ key, label }) => (
+                              <option key={key} value={key}>
+                                {label}
+                                {activeTab === key ? " (swap)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closeSplitPane("right");
+                          }}
+                          title="Close right pane (keep left pane full-width)"
+                          className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div
+                        className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
+                          draggingSplit ? "pointer-events-none select-none" : ""
+                        }`}
+                      >
+                        {renderIdePane(rightPaneTab)}
+                      </div>
                     </div>
                   </div>
                 ) : (
                   <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                    {activeTab === "timeline"
-                      ? renderTimelinePane()
-                      : renderIdeToolPane(activeTab)}
+                    {renderIdePane(activeTab)}
                   </div>
                 )}
               </div>
