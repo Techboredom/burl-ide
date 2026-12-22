@@ -94,6 +94,18 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_cost_usd: Option<f64>,
 
+    /// Optional per-turn thinking / reasoning token budget (for reasoning models & vLLM)
+    #[arg(long)]
+    pub thinking_token_budget: Option<u32>,
+
+    /// Optional orchestrator model for Native Orchestrator-Worker mode (e.g. `anthropic/claude-opus-4`, or `off` to disable server default)
+    #[arg(long)]
+    pub orchestrator_model: Option<String>,
+
+    /// Optional per-turn thinking token budget for the orchestrator model
+    #[arg(long)]
+    pub orchestrator_thinking_token_budget: Option<u32>,
+
     /// Optional runner node tag requirements (repeatable or comma-separated, e.g. `--tag gpu --tag linux` or `--tag node:gpu-01`)
     #[arg(long = "tag", value_delimiter = ',')]
     pub tags: Vec<String>,
@@ -668,6 +680,9 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         require_approval: args.require_approval,
         max_turns: args.max_turns,
         max_cost_usd: args.max_cost_usd,
+        thinking_token_budget: args.thinking_token_budget,
+        orchestrator_model: args.orchestrator_model,
+        orchestrator_thinking_token_budget: args.orchestrator_thinking_token_budget,
         visibility: burl_core::JobVisibility::Shared,
         project_id: args.project,
         task_id: args.task,
@@ -1439,6 +1454,9 @@ mod tests {
             require_approval: false,
             max_turns: None,
             max_cost_usd: None,
+            thinking_token_budget: None,
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
             created_by: None,
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,

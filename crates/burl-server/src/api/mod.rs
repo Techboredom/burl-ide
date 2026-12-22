@@ -969,13 +969,20 @@ async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
         .list_runtime_configs()
         .await
         .unwrap_or_default();
-    let native_routing = state.settings.resolve_native_routing(None).await;
+    let native_routing = state.settings.resolve_native_routing(None, None).await;
 
     for preset in &mut presets {
         if preset.kind == AgentKind::Native {
             if let Some(ref rt) = native_routing {
                 preset.available = true;
-                let mut label = format!("{:?} · {}", rt.primary.provider, rt.primary.model);
+                let mut label = if let Some(ref orch) = rt.orchestrator_provider {
+                    format!(
+                        "Orchestrator: {} → Worker: {}",
+                        orch.model, rt.primary.model
+                    )
+                } else {
+                    format!("{:?} · {}", rt.primary.provider, rt.primary.model)
+                };
                 if !rt.fallbacks.is_empty() {
                     label.push_str(&format!(" (+{} fallback)", rt.fallbacks.len()));
                 }

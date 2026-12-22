@@ -2,12 +2,13 @@ use crate::control::AgentControl;
 use crate::mcp::McpClientManager;
 use crate::tools::{
     execute_tool, execute_tool_with_env, is_file_mutating_tool, is_parallel_read_only_tool,
-    is_read_only_tool, read_only_tool_definitions, resolve_jailed_path, tool_definitions,
-    truncate_utf8,
+    is_read_only_tool, orchestrator_tool_definitions, read_only_tool_definitions,
+    resolve_jailed_path, tool_definitions, truncate_utf8,
 };
 use burl_core::{
     sha256_hex, ApprovalOutcome, BurlError, EventPayload, FileChangeKind, Job,
-    McpServerRuntimeConfig, NoticeLevel, PolicyAction, PolicyDecision, Result,
+    McpServerRuntimeConfig, NoticeLevel, PlanEntry, PlanEntryStatus, PolicyAction, PolicyDecision,
+    Result,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -27,10 +28,14 @@ const DEFAULT_BASE_BACKOFF_MS: u64 = 600;
 const MAX_RETRY_DELAY_SECS: u64 = 30;
 const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 8;
 const MAX_SUBAGENT_TURNS: u32 = 12;
+const DEFAULT_WORKER_MAX_TURNS: u32 = 16;
+const MAX_WORKER_TURNS: u32 = 32;
 const MAX_SUBAGENT_CALLS_PER_TURN: usize = 16;
 const MAX_CONCURRENT_SUBAGENTS_PER_BATCH: usize = 8;
 const MAX_SUBAGENT_TASK_LABEL_BYTES: usize = 120;
 const DEFAULT_NATIVE_SAFETY_MAX_TURNS: u32 = 500;
+const DEFAULT_LLM_CONNECT_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_LLM_READ_TIMEOUT_SECS: u64 = 600;
 const REPEATED_ERROR_LOOP_THRESHOLD: u32 = 10;
 const REPEATED_IDENTICAL_LOOP_THRESHOLD: u32 = 40;
 
@@ -75,6 +80,12 @@ pub struct NativeRoutingConfig {
     pub system_prompt_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_provider: Option<NativeProviderConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
 }
 
 impl NativeRoutingConfig {
@@ -88,6 +99,58 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: env_compact_threshold_tokens(),
             system_prompt_profile: env_non_empty("BURL_AGENT_PROFILE"),
             custom_system_prompt: env_non_empty("BURL_NATIVE_SYSTEM_PROMPT"),
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
+        }
+    }
+
+    pub fn is_orchestrated(&self) -> bool {
+        self.orchestrator_provider.is_some()
+    }
+
+    pub fn for_orchestrator(&self) -> Self {
+        let primary = self
+            .orchestrator_provider
+            .clone()
+            .unwrap_or_else(|| self.primary.clone());
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .filter(|f| f.model != primary.model || f.base_url != primary.base_url)
+            .cloned()
+            .collect();
+        Self {
+            primary,
+            fallbacks,
+            fast_provider: self.fast_provider.clone(),
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+            compact_threshold_tokens: self.compact_threshold_tokens,
+            system_prompt_profile: self.system_prompt_profile.clone(),
+            custom_system_prompt: self.custom_system_prompt.clone(),
+            thinking_token_budget: self
+                .orchestrator_thinking_token_budget
+                .filter(|&b| b > 0)
+                .or_else(|| self.thinking_token_budget.filter(|&b| b > 0)),
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
+        }
+    }
+
+    pub fn for_worker(&self) -> Self {
+        Self {
+            primary: self.primary.clone(),
+            fallbacks: self.fallbacks.clone(),
+            fast_provider: self.fast_provider.clone(),
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+            compact_threshold_tokens: self.compact_threshold_tokens,
+            system_prompt_profile: None,
+            custom_system_prompt: self.custom_system_prompt.clone(),
+            thinking_token_budget: self.thinking_token_budget.filter(|&b| b > 0),
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         }
     }
 
@@ -114,6 +177,9 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: None,
             system_prompt_profile: None,
             custom_system_prompt: None,
+            thinking_token_budget: self.thinking_token_budget,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         }
     }
 }
@@ -130,6 +196,30 @@ fn env_compact_threshold_tokens() -> Option<u64> {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v >= 2_000)
+}
+
+/// Resolves the per-read HTTP timeout for Native LLM requests (never a total wall-clock cap,
+/// so long prefills and active SSE streams are not killed mid-turn).
+/// Checks `BURL_LLM_READ_TIMEOUT_SECS` then `BURL_LLM_TIMEOUT_SECS` (in `extra_env` or process env).
+/// Setting `0` disables the read timeout completely; defaults to `DEFAULT_LLM_READ_TIMEOUT_SECS` (600s).
+fn resolve_llm_read_timeout(
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Option<Duration> {
+    let raw = ["BURL_LLM_READ_TIMEOUT_SECS", "BURL_LLM_TIMEOUT_SECS"]
+        .into_iter()
+        .find_map(|key| {
+            extra_env
+                .get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| env_non_empty(key))
+        });
+
+    match raw.and_then(|s| s.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs.max(10))),
+        None => Some(Duration::from_secs(DEFAULT_LLM_READ_TIMEOUT_SECS)),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +414,19 @@ pub fn detect_native_routing(requested_model: Option<&str>) -> Option<NativeRout
         cfg.fast_provider = detect_native_provider(Some(&fast_spec));
     }
 
+    if let Some(orch_spec) = env_non_empty("BURL_LLM_ORCHESTRATOR_MODEL") {
+        if !matches!(orch_spec.to_ascii_lowercase().as_str(), "none" | "off") {
+            cfg.orchestrator_provider = detect_native_provider(Some(&orch_spec));
+        }
+    }
+
+    if let Some(orch_budget) = env_non_empty("BURL_LLM_ORCHESTRATOR_THINKING_BUDGET")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&b| b > 0)
+    {
+        cfg.orchestrator_thinking_token_budget = Some(orch_budget);
+    }
+
     Some(cfg)
 }
 
@@ -436,7 +539,7 @@ pub async fn run_native_job_with_mcp_and_env(
     mut control: AgentControl,
 ) -> Result<()> {
     let extra_env = std::sync::Arc::new(extra_env);
-    let routing = match routing_override {
+    let mut routing = match routing_override {
         Some(r) => r,
         None => detect_native_routing(job.model.as_deref()).ok_or_else(|| {
             BurlError::Agent(
@@ -444,6 +547,18 @@ pub async fn run_native_job_with_mcp_and_env(
                     .to_string(),
             )
         })?,
+    };
+    if let Some(budget) = job.thinking_token_budget.filter(|&b| b > 0) {
+        routing.thinking_token_budget = Some(budget);
+    }
+    if let Some(budget) = job.orchestrator_thinking_token_budget.filter(|&b| b > 0) {
+        routing.orchestrator_thinking_token_budget = Some(budget);
+    }
+    let orchestrated = routing.is_orchestrated();
+    let top_level_routing = if orchestrated {
+        routing.for_orchestrator()
+    } else {
+        routing.clone()
     };
 
     let mut checkpoint = match existing_checkpoint {
@@ -471,17 +586,38 @@ pub async fn run_native_job_with_mcp_and_env(
             cp
         }
         None => {
-            let mut route_note = format!(
-                "Starting native Rust agent ({:?} · {}) in {}",
-                routing.primary.provider,
-                routing.primary.model,
-                workspace_dir.display()
-            );
+            let mut route_note = if let Some(ref orch) = routing.orchestrator_provider {
+                format!(
+                    "Starting native Rust agent (Orchestrator: {:?} · {} → Worker: {:?} · {}) in {}",
+                    orch.provider,
+                    orch.model,
+                    routing.primary.provider,
+                    routing.primary.model,
+                    workspace_dir.display()
+                )
+            } else {
+                format!(
+                    "Starting native Rust agent ({:?} · {}) in {}",
+                    routing.primary.provider,
+                    routing.primary.model,
+                    workspace_dir.display()
+                )
+            };
             if !routing.fallbacks.is_empty() {
                 route_note.push_str(&format!(" (+{} fallback)", routing.fallbacks.len()));
             }
             if let Some(ref fast) = routing.fast_provider {
                 route_note.push_str(&format!(" · fast model: {}", fast.model));
+            }
+            if orchestrated {
+                if let Some(budget) = top_level_routing.thinking_token_budget.filter(|&b| b > 0) {
+                    route_note.push_str(&format!(" · orchestrator thinking: {} tok", budget));
+                }
+                if let Some(budget) = routing.thinking_token_budget.filter(|&b| b > 0) {
+                    route_note.push_str(&format!(" · worker thinking: {} tok", budget));
+                }
+            } else if let Some(budget) = routing.thinking_token_budget.filter(|&b| b > 0) {
+                route_note.push_str(&format!(" · thinking budget: {} tok", budget));
             }
             let _ = update_tx
                 .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
@@ -490,8 +626,8 @@ pub async fn run_native_job_with_mcp_and_env(
                 }))
                 .await;
             NativeCheckpoint {
-                provider: routing.primary.provider,
-                model: routing.primary.model.clone(),
+                provider: top_level_routing.primary.provider,
+                model: top_level_routing.primary.model.clone(),
                 turn: 0,
                 total_input_tokens: 0,
                 total_output_tokens: 0,
@@ -502,8 +638,13 @@ pub async fn run_native_job_with_mcp_and_env(
     };
 
     burl_core::init_tls_provider();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
+    let mut client_builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(DEFAULT_LLM_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(read_timeout) = resolve_llm_read_timeout(&extra_env) {
+        client_builder = client_builder.read_timeout(read_timeout);
+    }
+    let client = client_builder
         .build()
         .map_err(|e| BurlError::Agent(format!("failed to build http client: {e}")))?;
 
@@ -549,16 +690,29 @@ pub async fn run_native_job_with_mcp_and_env(
             .iter()
             .map(|t| format!("- `{}` (server: {})", t.qualified_name, t.server_name))
             .collect();
-        system_prompt.push_str(&format!(
-            "\n\nConnected MCP Tools (subject to workspace policy & approvals):\n{}",
-            mcp_list.join("\n")
-        ));
+        if orchestrated {
+            system_prompt.push_str(&format!(
+                "\n\nConnected MCP Tools (available to the delegated Worker model via `delegate_worker`, subject to workspace policy & approvals):\n{}",
+                mcp_list.join("\n")
+            ));
+        } else {
+            system_prompt.push_str(&format!(
+                "\n\nConnected MCP Tools (subject to workspace policy & approvals):\n{}",
+                mcp_list.join("\n")
+            ));
+        }
     }
-    let mut tools = tool_definitions();
+    let mut tools = if orchestrated {
+        orchestrator_tool_definitions()
+    } else {
+        tool_definitions()
+    };
     if !container_exec_enabled {
         tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("run_in_container"));
     }
-    tools.extend(mcp_manager.tool_definitions());
+    if !orchestrated {
+        tools.extend(mcp_manager.tool_definitions());
+    }
     let compact_threshold = routing
         .compact_threshold_tokens
         .unwrap_or(DEFAULT_COMPACT_THRESHOLD_TOKENS);
@@ -646,7 +800,7 @@ pub async fn run_native_job_with_mcp_and_env(
 
         let (response, active_provider) = call_llm_with_routing(
             &client,
-            &routing,
+            &top_level_routing,
             &system_prompt,
             &checkpoint.messages,
             &tools,
@@ -690,16 +844,18 @@ pub async fn run_native_job_with_mcp_and_env(
             }))
             .await;
 
-        if let Some(thinking) = response
-            .thinking
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let _ = update_tx
-                .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
-                    text: thinking.to_string(),
-                }))
-                .await;
+        if !response.emitted_thinking {
+            if let Some(thinking) = response
+                .thinking
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
+                        text: thinking.trim().to_string(),
+                    }))
+                    .await;
+            }
         }
 
         // Emit a single AgentMessage only if text was NOT already streamed via AgentMessageDelta
@@ -782,7 +938,22 @@ pub async fn run_native_job_with_mcp_and_env(
                 }
                 let batch = &response.tool_calls[batch_start..idx];
 
-                for call in batch {
+                let mut pending_meta: Vec<PendingReadOnlyTool> = Vec::with_capacity(batch.len());
+                let workspace_display = workspace_dir.display().to_string();
+                let mut join_set: JoinSet<(usize, String, bool, Option<SubagentUsage>)> =
+                    JoinSet::new();
+                let mut subagents_spawned = 0usize;
+                let remaining_cost_budget = max_cost_budget
+                    .map(|limit| (limit - checkpoint.estimated_cost_usd.unwrap_or(0.0)).max(0.0));
+                for (offset, call) in batch.iter().enumerate() {
+                    let started_at = Utc::now();
+                    let action_summary = summarize_tool_action(&call.name, &call.input);
+                    pending_meta.push(PendingReadOnlyTool {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        command_summary: action_summary.clone(),
+                        started_at,
+                    });
                     let _ = update_tx
                         .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
                             call_id: Some(call.id.clone()),
@@ -791,16 +962,10 @@ pub async fn run_native_job_with_mcp_and_env(
                             subagent: None,
                         }))
                         .await;
-                }
 
-                let mut join_set: JoinSet<(usize, String, bool, Option<SubagentUsage>)> =
-                    JoinSet::new();
-                let mut subagents_spawned = 0usize;
-                let remaining_cost_budget = max_cost_budget
-                    .map(|limit| (limit - checkpoint.estimated_cost_usd.unwrap_or(0.0)).max(0.0));
-                for (offset, call) in batch.iter().enumerate() {
                     let call_clone = call.clone();
                     let ws_clone = workspace_dir.clone();
+                    let ws_display = workspace_display.clone();
                     let client_clone = client.clone();
                     let routing_clone = routing.clone();
                     let cancel_clone = control.cancel.clone();
@@ -815,30 +980,36 @@ pub async fn run_native_job_with_mcp_and_env(
                     let subagent_over_limit =
                         is_subagent && subagents_spawned > MAX_CONCURRENT_SUBAGENTS_PER_BATCH;
                     join_set.spawn(async move {
-                        if is_subagent {
+                        let (out, err, usage) = if is_subagent {
                             if subagent_over_limit {
-                                return (
-                                    offset,
+                                (
                                     format!(
                                         "Sub-agent error: exceeded max concurrent sub-agents per batch ({MAX_CONCURRENT_SUBAGENTS_PER_BATCH})"
                                     ),
                                     true,
                                     None,
-                                );
-                            }
-                            let sub_ctx = SubagentRunContext {
-                                client: &client_clone,
-                                parent_routing: &routing_clone,
-                                workspace_dir: &ws_clone,
-                                cancel: &cancel_clone,
-                                update_tx: &update_tx_clone,
-                                turn: turn_snapshot,
-                                parent_call_id: &parent_call_id,
-                                remaining_cost_budget,
-                            };
-                            match run_read_only_subagent(&sub_ctx, &call_clone.input).await {
-                                Ok((report, usage)) => (offset, report, false, Some(usage)),
-                                Err(e) => (offset, format!("Sub-agent error: {e}"), true, None),
+                                )
+                            } else {
+                                let sub_ctx = SubagentRunContext {
+                                    client: &client_clone,
+                                    parent_routing: &routing_clone,
+                                    workspace_dir: &ws_clone,
+                                    cancel: &cancel_clone,
+                                    update_tx: &update_tx_clone,
+                                    turn: turn_snapshot,
+                                    parent_call_id: &parent_call_id,
+                                    remaining_cost_budget,
+                                };
+                                let (res, sub_usage) =
+                                    run_read_only_subagent(&sub_ctx, &call_clone.input).await;
+                                let has_usage = sub_usage.input_tokens > 0
+                                    || sub_usage.output_tokens > 0
+                                    || sub_usage.estimated_cost_usd.is_some();
+                                let usage_opt = has_usage.then_some(sub_usage);
+                                match res {
+                                    Ok(report) => (report, false, usage_opt),
+                                    Err(e) => (format!("Sub-agent error: {e}"), true, usage_opt),
+                                }
                             }
                         } else {
                             let (out, err) = execute_tool_with_env(
@@ -848,8 +1019,44 @@ pub async fn run_native_job_with_mcp_and_env(
                                 &env_clone,
                             )
                             .await;
-                            (offset, out, err, None)
-                        }
+                            (out, err, None)
+                        };
+
+                        let finished_at = Utc::now();
+                        let _ = update_tx_clone
+                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                call_id: Some(call_clone.id.clone()),
+                                tool: Some(call_clone.name.clone()),
+                                output: Some(out.clone()),
+                                is_error: err,
+                                subagent: None,
+                            }))
+                            .await;
+                        let audit_excerpt = if err {
+                            Some(out.clone())
+                        } else if is_subagent {
+                            Some(truncate_excerpt(&out, 1024))
+                        } else {
+                            Some(format!("[{}: {} bytes]", call_clone.name, out.len()))
+                        };
+                        let _ = update_tx_clone
+                            .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                turn: turn_snapshot,
+                                tool_call_id: call_clone.id.clone(),
+                                tool_name: call_clone.name.clone(),
+                                command: action_summary,
+                                working_dir: ws_display,
+                                started_at,
+                                finished_at,
+                                duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                                exit_code: Some(if err { 1 } else { 0 }),
+                                output_excerpt: audit_excerpt,
+                                approval_outcome: ApprovalOutcome::Auto,
+                                policy_action: None,
+                                policy_rule: None,
+                            }))
+                            .await;
+                        (offset, out, err, usage)
                     });
                 }
 
@@ -859,6 +1066,38 @@ pub async fn run_native_job_with_mcp_and_env(
                     tokio::select! {
                         _ = control.cancel.cancelled() => {
                             join_set.abort_all();
+                            let finished_at = Utc::now();
+                            for (pos, meta) in pending_meta.iter().enumerate() {
+                                if results[pos].is_none() {
+                                    let msg = "Tool cancelled".to_string();
+                                    let _ = update_tx
+                                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                            call_id: Some(meta.tool_call_id.clone()),
+                                            tool: Some(meta.tool_name.clone()),
+                                            output: Some(msg.clone()),
+                                            is_error: true,
+                                            subagent: None,
+                                        }))
+                                        .await;
+                                    let _ = update_tx
+                                        .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                            turn: checkpoint.turn,
+                                            tool_call_id: meta.tool_call_id.clone(),
+                                            tool_name: meta.tool_name.clone(),
+                                            command: meta.command_summary.clone(),
+                                            working_dir: workspace_display.clone(),
+                                            started_at: meta.started_at,
+                                            finished_at,
+                                            duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                                            exit_code: Some(130),
+                                            output_excerpt: Some(msg),
+                                            approval_outcome: ApprovalOutcome::Auto,
+                                            policy_action: None,
+                                            policy_rule: None,
+                                        }))
+                                        .await;
+                                }
+                            }
                             save_checkpoint(&update_tx, &checkpoint).await;
                             return Err(BurlError::Agent("Native agent cancelled".to_string()));
                         }
@@ -876,6 +1115,40 @@ pub async fn run_native_job_with_mcp_and_env(
                     }
                 }
 
+                // Emit synthetic finish/audit records for any parallel tool task that panicked.
+                let finished_at = Utc::now();
+                for (pos, meta) in pending_meta.iter().enumerate() {
+                    if results[pos].is_none() {
+                        let msg = "Tool task terminated unexpectedly".to_string();
+                        let _ = update_tx
+                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                call_id: Some(meta.tool_call_id.clone()),
+                                tool: Some(meta.tool_name.clone()),
+                                output: Some(msg.clone()),
+                                is_error: true,
+                                subagent: None,
+                            }))
+                            .await;
+                        let _ = update_tx
+                            .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                turn: checkpoint.turn,
+                                tool_call_id: meta.tool_call_id.clone(),
+                                tool_name: meta.tool_name.clone(),
+                                command: meta.command_summary.clone(),
+                                working_dir: workspace_display.clone(),
+                                started_at: meta.started_at,
+                                finished_at,
+                                duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                                exit_code: Some(1),
+                                output_excerpt: Some(msg),
+                                approval_outcome: ApprovalOutcome::Auto,
+                                policy_action: None,
+                                policy_rule: None,
+                            }))
+                            .await;
+                    }
+                }
+
                 let mut subagent_usage_added = false;
                 for (call, maybe_res) in batch.iter().zip(results) {
                     let (output, is_error, sub_usage) = maybe_res.unwrap_or_else(|| {
@@ -890,15 +1163,6 @@ pub async fn run_native_job_with_mcp_and_env(
                         }
                         subagent_usage_added = true;
                     }
-                    let _ = update_tx
-                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
-                            call_id: Some(call.id.clone()),
-                            tool: Some(call.name.clone()),
-                            output: Some(output.clone()),
-                            is_error,
-                            subagent: None,
-                        }))
-                        .await;
                     checkpoint.messages.push(NativeMessage::tool_result(
                         call.id.clone(),
                         call.name.clone(),
@@ -922,79 +1186,11 @@ pub async fn run_native_job_with_mcp_and_env(
                 continue;
             }
 
-            // Sequential execution for mutating / command / policy-gated tools
+            // Sequential execution for orchestration, mutating, command, and policy-gated tools
             let call = response.tool_calls[idx].clone();
             idx += 1;
 
-            let is_cmd_tool = call.name == "run_command" || call.name == "run_in_container";
-            let is_fetch_tool = call.name == "web_fetch";
-            let is_file_tool = is_file_mutating_tool(&call.name);
-            let mcp_tool_def = mcp_manager.lookup(&call.name).cloned();
-            let is_mcp_tool = mcp_tool_def.is_some();
-
-            // Evaluate Phase 8C pre-execution command, path & MCP policy guardrails
-            let policy_decision: Option<PolicyDecision> = if is_cmd_tool {
-                let cmd_str = call
-                    .input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                Some(control.policy.evaluate_command(cmd_str))
-            } else if is_fetch_tool {
-                let url_str = call.input.get("url").and_then(Value::as_str).unwrap_or("");
-                Some(
-                    control
-                        .policy
-                        .evaluate_command(&format!("web_fetch {url_str}")),
-                )
-            } else if let Some(ref mdef) = mcp_tool_def {
-                let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
-                Some(control.policy.evaluate_command(&format!(
-                    "mcp:{}:{} {}",
-                    mdef.server_name, mdef.tool_name, compact_args
-                )))
-            } else if is_file_tool {
-                let raw_path = call.input.get("path").and_then(Value::as_str).unwrap_or("");
-                let canonical_rel =
-                    crate::tools::canonical_rel_path_for_policy(&workspace_dir, raw_path);
-                Some(control.policy.evaluate_path(&canonical_rel))
-            } else {
-                None
-            };
-
-            let policy_action = policy_decision.as_ref().map(|d| d.action);
-            let policy_rule = policy_decision.as_ref().and_then(|d| d.rule_name.clone());
-            let started_at = Utc::now();
-
-            // Snapshot file before mutation so we capture before_sha256 & unified diff
-            let file_before: Option<(String, Option<Vec<u8>>)> = if is_file_tool {
-                call.input.get("path").and_then(Value::as_str).map(|rel| {
-                    let before_bytes = resolve_jailed_path(&workspace_dir, rel)
-                        .ok()
-                        .and_then(|p| std::fs::read(p).ok());
-                    (rel.to_string(), before_bytes)
-                })
-            } else {
-                None
-            };
-
-            let (output, is_error, approval_outcome) = if policy_action == Some(PolicyAction::Deny)
-            {
-                let reason = policy_decision
-                    .as_ref()
-                    .map(|d| d.reason.as_str())
-                    .unwrap_or("Blocked by policy");
-                let rule_label = policy_rule.as_deref().unwrap_or("policy");
-                let msg = format!(
-                    "Tool call '{}' blocked by policy rule '{}': {}",
-                    call.name, rule_label, reason
-                );
-                let _ = update_tx
-                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
-                        level: NoticeLevel::Warn,
-                        message: msg.clone(),
-                    }))
-                    .await;
+            if call.name == "update_plan" {
                 let _ = update_tx
                     .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
                         call_id: Some(call.id.clone()),
@@ -1003,208 +1199,135 @@ pub async fn run_native_job_with_mcp_and_env(
                         subagent: None,
                     }))
                     .await;
-                (msg, true, ApprovalOutcome::PolicyDenied)
-            } else {
-                let needs_approval = (control.require_approval
-                    && (is_file_tool || is_cmd_tool || is_fetch_tool || is_mcp_tool))
-                    || policy_action == Some(PolicyAction::RequireApproval);
-
-                if needs_approval {
-                    let title = if policy_action == Some(PolicyAction::RequireApproval) {
-                        format!(
-                            "Policy `{}` requires approval for `{}`",
-                            policy_rule.as_deref().unwrap_or("guardrail"),
-                            call.name
-                        )
-                    } else {
-                        format!("Approve `{}` tool call", call.name)
-                    };
-                    let decision = control
-                        .request_approval(
-                            call.id.clone(),
-                            call.name.clone(),
-                            title,
-                            call.input.clone(),
-                        )
-                        .await?;
-
-                    if !decision.approved {
-                        let note = decision
-                            .note
-                            .as_deref()
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|n| format!(" Reason: {n}"))
-                            .unwrap_or_default();
-                        (
-                            format!("Tool call '{}' was denied by user.{note}", call.name),
-                            true,
-                            ApprovalOutcome::Denied,
-                        )
-                    } else {
+                let (output, is_error) = match parse_plan_entries(&call.input) {
+                    Ok(entries) => {
+                        let count = entries.len();
                         let _ = update_tx
-                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
-                                call_id: Some(call.id.clone()),
-                                tool: call.name.clone(),
-                                input: call.input.clone(),
-                                subagent: None,
+                            .send(NativeRuntimeUpdate::Event(EventPayload::PlanUpdated {
+                                entries,
                             }))
                             .await;
-                        let (out, err) = tokio::select! {
-                            _ = control.cancel.cancelled() => {
-                                save_checkpoint(&update_tx, &checkpoint).await;
-                                return Err(BurlError::Agent("Native agent cancelled".to_string()));
-                            }
-                            res = async {
-                                if is_mcp_tool {
-                                    mcp_manager.call_tool(&call.name, &call.input).await
-                                } else {
-                                    execute_tool_with_env(&workspace_dir, &call.name, &call.input, &extra_env).await
-                                }
-                            } => res,
-                        };
-                        (out, err, ApprovalOutcome::Approved)
+                        (format!("Plan updated ({count} step(s))."), false)
                     }
-                } else {
-                    let _ = update_tx
-                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
-                            call_id: Some(call.id.clone()),
-                            tool: call.name.clone(),
-                            input: call.input.clone(),
-                            subagent: None,
-                        }))
-                        .await;
-                    let (out, err) = tokio::select! {
-                        _ = control.cancel.cancelled() => {
-                            save_checkpoint(&update_tx, &checkpoint).await;
-                            return Err(BurlError::Agent("Native agent cancelled".to_string()));
-                        }
-                        res = async {
-                            if is_mcp_tool {
-                                mcp_manager.call_tool(&call.name, &call.input).await
-                            } else {
-                                execute_tool_with_env(&workspace_dir, &call.name, &call.input, &extra_env).await
-                            }
-                        } => res,
-                    };
-                    (out, err, ApprovalOutcome::Auto)
-                }
-            };
-
-            let finished_at = Utc::now();
-            let duration_ms = (finished_at - started_at).num_milliseconds().max(0);
-
-            let _ = update_tx
-                .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
-                    call_id: Some(call.id.clone()),
-                    tool: Some(call.name.clone()),
-                    output: Some(output.clone()),
+                    Err(msg) => (msg, true),
+                };
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                        call_id: Some(call.id.clone()),
+                        tool: Some(call.name.clone()),
+                        output: Some(output.clone()),
+                        is_error,
+                        subagent: None,
+                    }))
+                    .await;
+                checkpoint.messages.push(NativeMessage::tool_result(
+                    call.id,
+                    call.name,
+                    output,
                     is_error,
-                    subagent: None,
-                }))
-                .await;
+                ));
+                continue;
+            }
 
-            // Emit structured audit trail captures
-            if is_cmd_tool || is_fetch_tool || is_mcp_tool {
-                let cmd_str = if is_cmd_tool {
-                    call.input
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                } else if is_fetch_tool {
-                    format!(
-                        "web_fetch {}",
-                        call.input.get("url").and_then(Value::as_str).unwrap_or("")
-                    )
-                } else if let Some(ref mdef) = mcp_tool_def {
-                    let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
-                    format!(
-                        "mcp:{}:{} {}",
-                        mdef.server_name,
-                        mdef.tool_name,
-                        truncate_excerpt(&compact_args, 512)
-                    )
-                } else {
-                    call.name.clone()
+            if call.name == "delegate_worker" && orchestrated {
+                let started_at = Utc::now();
+                let action_summary = summarize_tool_action(&call.name, &call.input);
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                        call_id: Some(call.id.clone()),
+                        tool: call.name.clone(),
+                        input: call.input.clone(),
+                        subagent: None,
+                    }))
+                    .await;
+                let remaining_cost_budget = max_cost_budget
+                    .map(|limit| (limit - checkpoint.estimated_cost_usd.unwrap_or(0.0)).max(0.0));
+                let mut worker_ctx = WorkerSubagentContext {
+                    client: &client,
+                    parent_routing: &routing,
+                    workspace_dir: &workspace_dir,
+                    control: &mut control,
+                    mcp_manager: &mcp_manager,
+                    extra_env: &extra_env,
+                    container_exec_enabled,
+                    project_instructions: project_instructions.as_ref(),
+                    update_tx: &update_tx,
+                    checkpoint: &mut checkpoint,
+                    parent_call_id: &call.id,
+                    remaining_cost_budget,
                 };
-                let exit_code = if matches!(
-                    approval_outcome,
-                    ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
-                ) {
-                    None
-                } else if is_cmd_tool {
-                    parse_tool_exit_code(&output).or(Some(if is_error { 1 } else { 0 }))
-                } else {
-                    Some(if is_error { 1 } else { 0 })
-                };
+                let (output, is_error, cancelled_err) =
+                    match run_worker_subagent(&mut worker_ctx, &call.input).await {
+                        Ok(report) => (report, false, None),
+                        Err(BurlError::Agent(msg)) if control.cancel.is_cancelled() => {
+                            (format!("Worker cancelled: {msg}"), true, Some(msg))
+                        }
+                        Err(e) => (format!("Worker error: {e}"), true, None),
+                    };
+                let finished_at = Utc::now();
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                        call_id: Some(call.id.clone()),
+                        tool: Some(call.name.clone()),
+                        output: Some(output.clone()),
+                        is_error,
+                        subagent: None,
+                    }))
+                    .await;
                 let _ = update_tx
                     .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
                         turn: checkpoint.turn,
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
-                        command: cmd_str,
+                        command: action_summary,
                         working_dir: workspace_dir.display().to_string(),
                         started_at,
                         finished_at,
-                        duration_ms,
-                        exit_code,
-                        output_excerpt: Some(truncate_excerpt(&output, 4096)),
-                        approval_outcome,
-                        policy_action,
-                        policy_rule: policy_rule.clone(),
+                        duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                        exit_code: Some(if cancelled_err.is_some() {
+                            130
+                        } else if is_error {
+                            1
+                        } else {
+                            0
+                        }),
+                        output_excerpt: Some(truncate_excerpt(&output, 1024)),
+                        approval_outcome: ApprovalOutcome::Auto,
+                        policy_action: None,
+                        policy_rule: None,
                     }))
                     .await;
-            } else if let Some((rel_path, before_bytes)) = file_before {
-                let was_blocked = matches!(
-                    approval_outcome,
-                    ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
-                );
-                if was_blocked || !is_error {
-                    let after_bytes = if was_blocked {
-                        before_bytes.clone()
-                    } else {
-                        resolve_jailed_path(&workspace_dir, &rel_path)
-                            .ok()
-                            .and_then(|p| std::fs::read(p).ok())
-                    };
-                    let change_kind = match (&before_bytes, &after_bytes) {
-                        (None, Some(_)) => FileChangeKind::Created,
-                        (Some(_), None) => FileChangeKind::Deleted,
-                        _ => FileChangeKind::Modified,
-                    };
-                    let before_sha256 = before_bytes.as_deref().map(sha256_hex);
-                    let after_sha256 = after_bytes.as_deref().map(sha256_hex);
-                    let (added_lines, removed_lines, diff_patch) = if was_blocked {
-                        (0, 0, None)
-                    } else {
-                        compute_simple_file_diff(
-                            &rel_path,
-                            before_bytes.as_deref(),
-                            after_bytes.as_deref(),
-                        )
-                    };
-                    let _ = update_tx
-                        .send(NativeRuntimeUpdate::AuditFileChange(
-                            AuditFileChangeCapture {
-                                turn: checkpoint.turn,
-                                tool_call_id: call.id.clone(),
-                                source: format!("tool:{}", call.name),
-                                change_kind,
-                                path: rel_path,
-                                before_sha256,
-                                after_sha256,
-                                added_lines,
-                                removed_lines,
-                                diff_patch,
-                                approval_outcome,
-                                policy_action,
-                                policy_rule: policy_rule.clone(),
-                                created_at: finished_at,
-                            },
-                        ))
-                        .await;
+                if let Some(msg) = cancelled_err {
+                    save_checkpoint(&update_tx, &checkpoint).await;
+                    return Err(BurlError::Agent(msg));
                 }
+                checkpoint.messages.push(NativeMessage::tool_result(
+                    call.id,
+                    call.name,
+                    output,
+                    is_error,
+                ));
+                continue;
             }
+
+            let (output, is_error) = match execute_gated_tool(
+                &workspace_dir,
+                &call,
+                checkpoint.turn,
+                &control,
+                &mcp_manager,
+                &extra_env,
+                &update_tx,
+                None,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    save_checkpoint(&update_tx, &checkpoint).await;
+                    return Err(e);
+                }
+            };
 
             checkpoint.messages.push(NativeMessage::tool_result(
                 call.id,
@@ -1300,35 +1423,55 @@ pub fn build_system_prompt(
         .trim()
         .to_lowercase();
 
-    let role_guidance = match profile.as_str() {
-        "reviewer" => {
-            "You are Burl, a meticulous code reviewer operating inside the workspace. \
-             Prioritize inspecting git_status, git_diff, and relevant source files to identify bugs, \
-             security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked. \
-             When recommending concrete follow-up fixes or tasks, end your final response with a \
-             `## Suggested Actions` Markdown section containing concise standalone bullet items \
-             (`- **Short title**: actionable details`) so each can be turned into a follow-up job."
-        }
-        "researcher" => {
-            "You are Burl, a codebase research and architecture analyst operating inside the workspace. \
-             Use find_files, grep_search, read_file, git_diff, and spawn_subagent to trace code paths \
-             thoroughly and deliver well-cited, accurate explanations. When there are concrete next steps \
-             or follow-up work worth doing in separate jobs, conclude with a `## Suggested Actions` \
-             Markdown section with concise standalone bullet items (`- **Short title**: actionable details`)."
-        }
-        "minimal" => {
-            "You are Burl, an autonomous software engineering agent. Be terse, accurate, and verify changes."
-        }
-        _ => {
-            "You are Burl, an autonomous software engineering agent working inside an isolated workspace. \
-             Use your jailed tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, \
-             write_file, edit_file, apply_patch, delete_file, run_command, web_fetch, spawn_subagent) \
-             to inspect the codebase, make clean minimal changes, and verify your work with tests/builds. \
-             Batch independent read-only lookups in parallel and delegate broad read-only exploration to \
-             spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown. \
-             When there are worthwhile follow-up improvements, fixes, or next steps outside the current scope, \
-             end with a `## Suggested Actions` section using concise standalone bullet items \
-             (`- **Short title**: actionable details`)."
+    let role_guidance = if routing.is_orchestrated() {
+        format!(
+            "You are Burl's Orchestrator — a senior software architect, planner, and code reviewer operating inside an isolated workspace, \
+             paired with a dedicated Worker coding model (`{}`). \
+             1. Explore and understand the codebase first using read-only tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, get_diagnostics) \
+             and parallel `spawn_subagent` calls when helpful. \
+             2. For multi-step work, publish and update a concise step-by-step plan via `update_plan` as milestones progress. \
+             3. Delegate all code writing, file edits, refactoring, and targeted test fixes to the Worker model using `delegate_worker` — provide a crisp, self-contained spec, exact target `files`, relevant `context`, and a `verify_command` when appropriate. \
+             4. After each `delegate_worker` call, independently review the worker's changes via `git_diff`, `get_diagnostics`, or `run_command` and delegate targeted follow-up fixes if anything is missing or broken. \
+             5. For purely read-only questions or code reviews that require no file edits, answer directly without calling `delegate_worker`. \
+             Be concise, factual, and report final results clearly in Markdown. \
+             When there are worthwhile follow-up improvements outside the current scope, end with a `## Suggested Actions` section using concise standalone bullet items (`- **Short title**: actionable details`).",
+            routing.primary.model
+        )
+    } else {
+        match profile.as_str() {
+            "reviewer" => {
+                "You are Burl, a meticulous code reviewer operating inside the workspace. \
+                 Prioritize inspecting git_status, git_diff, and relevant source files to identify bugs, \
+                 security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked. \
+                 When recommending concrete follow-up fixes or tasks, end your final response with a \
+                 `## Suggested Actions` Markdown section containing concise standalone bullet items \
+                 (`- **Short title**: actionable details`) so each can be turned into a follow-up job."
+                    .to_string()
+            }
+            "researcher" => {
+                "You are Burl, a codebase research and architecture analyst operating inside the workspace. \
+                 Use find_files, grep_search, read_file, git_diff, and spawn_subagent to trace code paths \
+                 thoroughly and deliver well-cited, accurate explanations. When there are concrete next steps \
+                 or follow-up work worth doing in separate jobs, conclude with a `## Suggested Actions` \
+                 Markdown section with concise standalone bullet items (`- **Short title**: actionable details`)."
+                    .to_string()
+            }
+            "minimal" => {
+                "You are Burl, an autonomous software engineering agent. Be terse, accurate, and verify changes."
+                    .to_string()
+            }
+            _ => {
+                "You are Burl, an autonomous software engineering agent working inside an isolated workspace. \
+                 Use your jailed tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, \
+                 write_file, edit_file, apply_patch, delete_file, run_command, web_fetch, spawn_subagent) \
+                 to inspect the codebase, make clean minimal changes, and verify your work with tests/builds. \
+                 Batch independent read-only lookups in parallel and delegate broad read-only exploration to \
+                 spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown. \
+                 When there are worthwhile follow-up improvements, fixes, or next steps outside the current scope, \
+                 end with a `## Suggested Actions` section using concise standalone bullet items \
+                 (`- **Short title**: actionable details`)."
+                    .to_string()
+            }
         }
     };
 
@@ -1464,6 +1607,18 @@ async fn maybe_compact_history(
                 checkpoint.estimated_cost_usd =
                     Some(checkpoint.estimated_cost_usd.unwrap_or(0.0) + c);
             }
+            if resp.input_tokens > 0 || resp.output_tokens > 0 {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::UsageUpdated {
+                        turn: checkpoint.turn,
+                        input_tokens: checkpoint.total_input_tokens,
+                        output_tokens: checkpoint.total_output_tokens,
+                        total_tokens: checkpoint.total_input_tokens
+                            + checkpoint.total_output_tokens,
+                        estimated_cost_usd: checkpoint.estimated_cost_usd,
+                    }))
+                    .await;
+            }
             resp.text
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| deterministic_compaction_summary(middle))
@@ -1531,9 +1686,16 @@ fn deterministic_compaction_summary(middle: &[NativeMessage]) -> String {
     }
 }
 
-/// Summarizes a sub-agent read-only tool invocation as a compact one-line action description
-/// for the audit trail (e.g. `read_file alpha.txt`, `grep_search "auth"`).
-fn summarize_subagent_tool_action(name: &str, input: &Value) -> String {
+struct PendingReadOnlyTool {
+    tool_call_id: String,
+    tool_name: String,
+    command_summary: String,
+    started_at: DateTime<Utc>,
+}
+
+/// Summarizes a read-only, diagnostic, or delegation tool invocation as a compact one-line
+/// action description for the audit trail (e.g. `read_file alpha.txt`, `grep_search "auth"`).
+fn summarize_tool_action(name: &str, input: &Value) -> String {
     fn str_field<'a>(input: &'a Value, key: &str) -> &'a str {
         input.get(key).and_then(Value::as_str).unwrap_or("").trim()
     }
@@ -1574,6 +1736,50 @@ fn summarize_subagent_tool_action(name: &str, input: &Value) -> String {
                 format!("git_diff {path}")
             }
         }
+        "get_diagnostics" => {
+            let path = str_field(input, "path");
+            let lang = str_field(input, "language");
+            match (path.is_empty(), lang.is_empty()) {
+                (true, true) => "get_diagnostics".to_string(),
+                (false, true) => format!("get_diagnostics {path}"),
+                (true, false) => format!("get_diagnostics ({lang})"),
+                (false, false) => format!("get_diagnostics {path} ({lang})"),
+            }
+        }
+        "spawn_subagent" => {
+            let task = str_field(input, "task");
+            if task.is_empty() {
+                "spawn_subagent".to_string()
+            } else {
+                format!("spawn_subagent \"{}\"", truncate_excerpt(task, 160))
+            }
+        }
+        "delegate_worker" => {
+            let task = str_field(input, "task");
+            let files: Vec<&str> = input
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if task.is_empty() {
+                "delegate_worker".to_string()
+            } else if files.is_empty() {
+                format!("delegate_worker \"{}\"", truncate_excerpt(task, 160))
+            } else {
+                format!(
+                    "delegate_worker \"{}\" [{}]",
+                    truncate_excerpt(task, 140),
+                    files.join(", ")
+                )
+            }
+        }
         _ => format!("{name} {}", truncate_excerpt(&input.to_string(), 256)),
     }
 }
@@ -1597,11 +1803,12 @@ struct SubagentRunContext<'a> {
 }
 
 /// Executes an isolated, read-only native sub-agent loop (depth-1, no writes/shell/recursion)
-/// and returns its final report plus rolled-up token/cost telemetry.
+/// and returns its final report (or error) plus all accumulated token/cost telemetry so tokens
+/// spent before a mid-run error or cancellation are never lost.
 async fn run_read_only_subagent(
     ctx: &SubagentRunContext<'_>,
     input: &Value,
-) -> Result<(String, SubagentUsage)> {
+) -> (Result<String>, SubagentUsage) {
     let client = ctx.client;
     let parent_routing = ctx.parent_routing;
     let workspace_dir = ctx.workspace_dir;
@@ -1610,12 +1817,23 @@ async fn run_read_only_subagent(
     let turn = ctx.turn;
     let parent_call_id = ctx.parent_call_id;
 
-    let task = input
+    let empty_usage = || SubagentUsage {
+        input_tokens: 0,
+        output_tokens: 0,
+        estimated_cost_usd: None,
+    };
+
+    let Some(task) = input
         .get("task")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| BurlError::InvalidRequest("spawn_subagent requires 'task'".into()))?;
+    else {
+        return (
+            Err(BurlError::InvalidRequest("spawn_subagent requires 'task'".into())),
+            empty_usage(),
+        );
+    };
     let extra_ctx = input
         .get("context")
         .and_then(Value::as_str)
@@ -1659,7 +1877,14 @@ async fn run_read_only_subagent(
 
     for _ in 0..max_turns {
         if cancel.is_cancelled() {
-            return Err(BurlError::Agent("Sub-agent cancelled".into()));
+            return (
+                Err(BurlError::Agent("Sub-agent cancelled".into())),
+                SubagentUsage {
+                    input_tokens: total_in,
+                    output_tokens: total_out,
+                    estimated_cost_usd: has_cost.then_some(total_cost),
+                },
+            );
         }
         if let Some(remaining) = ctx.remaining_cost_budget {
             if has_cost && total_cost >= remaining {
@@ -1673,7 +1898,7 @@ async fn run_read_only_subagent(
                 break;
             }
         }
-        let (resp, used_cfg) = call_llm_with_routing(
+        let (resp, used_cfg) = match call_llm_with_routing(
             client,
             &sub_routing,
             &sub_system,
@@ -1682,7 +1907,20 @@ async fn run_read_only_subagent(
             None,
             cancel,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    Err(e),
+                    SubagentUsage {
+                        input_tokens: total_in,
+                        output_tokens: total_out,
+                        estimated_cost_usd: has_cost.then_some(total_cost),
+                    },
+                );
+            }
+        };
 
         turns_used += 1;
         last_model = used_cfg.model.clone();
@@ -1691,6 +1929,18 @@ async fn run_read_only_subagent(
         if let Some(c) = estimate_cost_usd(&used_cfg.model, resp.input_tokens, resp.output_tokens) {
             total_cost += c;
             has_cost = true;
+        }
+        if let Some(thinking) = resp
+            .thinking
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
+                    text: format!("[Sub-agent] {thinking}"),
+                }))
+                .await;
         }
         if let Some(ref t) = resp.text {
             if !t.trim().is_empty() {
@@ -1710,13 +1960,7 @@ async fn run_read_only_subagent(
         // Execute sub-agent's read-only tools (rejecting any non-read-only name defensively).
         // Each tool call is surfaced in the job timeline and audit trail so the
         // sub-agent's work is visible to the parent agent and the user.
-        struct PendingSubTool {
-            tool_call_id: String,
-            tool_name: String,
-            command_summary: String,
-            started_at: DateTime<Utc>,
-        }
-        let mut pending_meta: Vec<PendingSubTool> = Vec::with_capacity(resp.tool_calls.len());
+        let mut pending_meta: Vec<PendingReadOnlyTool> = Vec::with_capacity(resp.tool_calls.len());
         let mut join_set: JoinSet<(usize, String, bool)> = JoinSet::new();
         for (offset, tc) in resp.tool_calls.iter().enumerate() {
             let ws = workspace_dir.to_path_buf();
@@ -1727,10 +1971,10 @@ async fn run_read_only_subagent(
             let update_tx_clone = update_tx.clone();
             let ws_display = workspace_display.clone();
             let started_at = Utc::now();
-            let action_summary = summarize_subagent_tool_action(&tc_clone.name, &tc_clone.input);
+            let action_summary = summarize_tool_action(&tc_clone.name, &tc_clone.input);
             let over_turn_limit = offset >= MAX_SUBAGENT_CALLS_PER_TURN;
 
-            pending_meta.push(PendingSubTool {
+            pending_meta.push(PendingReadOnlyTool {
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tc_clone.name.clone(),
                 command_summary: action_summary.clone(),
@@ -1894,7 +2138,14 @@ async fn run_read_only_subagent(
                                 .await;
                         }
                     }
-                    return Err(BurlError::Agent("Sub-agent cancelled".into()));
+                    return (
+                        Err(BurlError::Agent("Sub-agent cancelled".into())),
+                        SubagentUsage {
+                            input_tokens: total_in,
+                            output_tokens: total_out,
+                            estimated_cost_usd: has_cost.then_some(total_cost),
+                        },
+                    );
                 }
                 joined = join_set.join_next() => {
                     match joined {
@@ -1958,14 +2209,816 @@ async fn run_read_only_subagent(
         )
     };
 
-    Ok((
-        report,
+    (
+        Ok(report),
         SubagentUsage {
             input_tokens: total_in,
             output_tokens: total_out,
             estimated_cost_usd: has_cost.then_some(total_cost),
         },
-    ))
+    )
+}
+
+fn parse_plan_entries(input: &Value) -> std::result::Result<Vec<PlanEntry>, String> {
+    let raw_entries = input
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Error: update_plan requires an 'entries' array".to_string())?;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for item in raw_entries {
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Error: each plan entry requires non-empty 'content'".to_string())?
+            .to_string();
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "in_progress" | "in-progress" | "active" => PlanEntryStatus::InProgress,
+            "completed" | "done" => PlanEntryStatus::Completed,
+            _ => PlanEntryStatus::Pending,
+        };
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        entries.push(PlanEntry {
+            content,
+            status,
+            priority,
+        });
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_gated_tool(
+    workspace_dir: &Path,
+    call: &NativeToolCall,
+    turn: u32,
+    control: &AgentControl,
+    mcp_manager: &McpClientManager,
+    extra_env: &std::collections::HashMap<String, String>,
+    update_tx: &mpsc::Sender<NativeRuntimeUpdate>,
+    subagent_label: Option<&str>,
+) -> Result<(String, bool)> {
+    let is_cmd_tool = call.name == "run_command" || call.name == "run_in_container";
+    let is_fetch_tool = call.name == "web_fetch";
+    let is_diag_tool = call.name == "get_diagnostics";
+    let is_file_tool = is_file_mutating_tool(&call.name);
+    let mcp_tool_def = mcp_manager.lookup(&call.name).cloned();
+    let is_mcp_tool = mcp_tool_def.is_some();
+    let subagent_opt = subagent_label.map(ToString::to_string);
+
+    let policy_decision: Option<PolicyDecision> = if is_cmd_tool {
+        let cmd_str = call
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Some(control.policy.evaluate_command(cmd_str))
+    } else if is_fetch_tool {
+        let url_str = call.input.get("url").and_then(Value::as_str).unwrap_or("");
+        Some(
+            control
+                .policy
+                .evaluate_command(&format!("web_fetch {url_str}")),
+        )
+    } else if let Some(ref mdef) = mcp_tool_def {
+        let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
+        Some(control.policy.evaluate_command(&format!(
+            "mcp:{}:{} {}",
+            mdef.server_name, mdef.tool_name, compact_args
+        )))
+    } else if is_file_tool {
+        let raw_path = call.input.get("path").and_then(Value::as_str).unwrap_or("");
+        let canonical_rel = crate::tools::canonical_rel_path_for_policy(workspace_dir, raw_path);
+        Some(control.policy.evaluate_path(&canonical_rel))
+    } else {
+        None
+    };
+
+    let policy_action = policy_decision.as_ref().map(|d| d.action);
+    let policy_rule = policy_decision.as_ref().and_then(|d| d.rule_name.clone());
+    let started_at = Utc::now();
+
+    let file_before: Option<(String, Option<Vec<u8>>)> = if is_file_tool {
+        call.input.get("path").and_then(Value::as_str).map(|rel| {
+            let before_bytes = resolve_jailed_path(workspace_dir, rel)
+                .ok()
+                .and_then(|p| std::fs::read(p).ok());
+            let canonical_rel = crate::tools::canonical_rel_path_for_policy(workspace_dir, rel);
+            (canonical_rel, before_bytes)
+        })
+    } else {
+        None
+    };
+
+    let (output, is_error, approval_outcome) = if policy_action == Some(PolicyAction::Deny) {
+        let reason = policy_decision
+            .as_ref()
+            .map(|d| d.reason.as_str())
+            .unwrap_or("Blocked by policy");
+        let rule_label = policy_rule.as_deref().unwrap_or("policy");
+        let msg = format!(
+            "Tool call '{}' blocked by policy rule '{}': {}",
+            call.name, rule_label, reason
+        );
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                level: NoticeLevel::Warn,
+                message: msg.clone(),
+            }))
+            .await;
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                call_id: Some(call.id.clone()),
+                tool: call.name.clone(),
+                input: call.input.clone(),
+                subagent: subagent_opt.clone(),
+            }))
+            .await;
+        (msg, true, ApprovalOutcome::PolicyDenied)
+    } else {
+        let needs_approval = (control.require_approval
+            && (is_file_tool || is_cmd_tool || is_fetch_tool || is_mcp_tool))
+            || policy_action == Some(PolicyAction::RequireApproval);
+
+        if needs_approval {
+            let title = if policy_action == Some(PolicyAction::RequireApproval) {
+                format!(
+                    "Policy `{}` requires approval for `{}`",
+                    policy_rule.as_deref().unwrap_or("guardrail"),
+                    call.name
+                )
+            } else if let Some(lbl) = subagent_label {
+                format!("Approve `{}` ({lbl})", call.name)
+            } else {
+                format!("Approve `{}` tool call", call.name)
+            };
+            let decision = control
+                .request_approval(
+                    call.id.clone(),
+                    call.name.clone(),
+                    title,
+                    call.input.clone(),
+                )
+                .await?;
+
+            if !decision.approved {
+                let note = decision
+                    .note
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| format!(" Reason: {n}"))
+                    .unwrap_or_default();
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                        call_id: Some(call.id.clone()),
+                        tool: call.name.clone(),
+                        input: call.input.clone(),
+                        subagent: subagent_opt.clone(),
+                    }))
+                    .await;
+                (
+                    format!("Tool call '{}' was denied by user.{note}", call.name),
+                    true,
+                    ApprovalOutcome::Denied,
+                )
+            } else {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                        call_id: Some(call.id.clone()),
+                        tool: call.name.clone(),
+                        input: call.input.clone(),
+                        subagent: subagent_opt.clone(),
+                    }))
+                    .await;
+                let (out, err) = tokio::select! {
+                    _ = control.cancel.cancelled() => {
+                        return Err(BurlError::Agent("Native agent cancelled".to_string()));
+                    }
+                    res = async {
+                        if is_mcp_tool {
+                            mcp_manager.call_tool(&call.name, &call.input).await
+                        } else {
+                            execute_tool_with_env(workspace_dir, &call.name, &call.input, extra_env).await
+                        }
+                    } => res,
+                };
+                (out, err, ApprovalOutcome::Approved)
+            }
+        } else {
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                    call_id: Some(call.id.clone()),
+                    tool: call.name.clone(),
+                    input: call.input.clone(),
+                    subagent: subagent_opt.clone(),
+                }))
+                .await;
+            let (out, err) = tokio::select! {
+                _ = control.cancel.cancelled() => {
+                    return Err(BurlError::Agent("Native agent cancelled".to_string()));
+                }
+                res = async {
+                    if is_mcp_tool {
+                        mcp_manager.call_tool(&call.name, &call.input).await
+                    } else {
+                        execute_tool_with_env(workspace_dir, &call.name, &call.input, extra_env).await
+                    }
+                } => res,
+            };
+            (out, err, ApprovalOutcome::Auto)
+        }
+    };
+
+    let finished_at = Utc::now();
+    let duration_ms = (finished_at - started_at).num_milliseconds().max(0);
+
+    let _ = update_tx
+        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+            call_id: Some(call.id.clone()),
+            tool: Some(call.name.clone()),
+            output: Some(output.clone()),
+            is_error,
+            subagent: subagent_opt,
+        }))
+        .await;
+
+    let audit_tool_name = match subagent_label {
+        Some(_) => format!("worker:{}", call.name),
+        None => call.name.clone(),
+    };
+    let audit_source = match subagent_label {
+        Some(_) => format!("worker:tool:{}", call.name),
+        None => format!("tool:{}", call.name),
+    };
+
+    if is_cmd_tool || is_fetch_tool || is_mcp_tool || is_diag_tool {
+        let cmd_str = if is_cmd_tool {
+            call.input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else if is_fetch_tool {
+            format!(
+                "web_fetch {}",
+                call.input.get("url").and_then(Value::as_str).unwrap_or("")
+            )
+        } else if is_diag_tool {
+            summarize_tool_action("get_diagnostics", &call.input)
+        } else if let Some(ref mdef) = mcp_tool_def {
+            let compact_args = serde_json::to_string(&call.input).unwrap_or_default();
+            format!(
+                "mcp:{}:{} {}",
+                mdef.server_name,
+                mdef.tool_name,
+                truncate_excerpt(&compact_args, 512)
+            )
+        } else {
+            call.name.clone()
+        };
+        let exit_code = if matches!(
+            approval_outcome,
+            ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
+        ) {
+            None
+        } else if is_cmd_tool {
+            parse_tool_exit_code(&output).or(Some(if is_error { 1 } else { 0 }))
+        } else {
+            Some(if is_error { 1 } else { 0 })
+        };
+        let _ = update_tx
+            .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                turn,
+                tool_call_id: call.id.clone(),
+                tool_name: audit_tool_name,
+                command: cmd_str,
+                working_dir: workspace_dir.display().to_string(),
+                started_at,
+                finished_at,
+                duration_ms,
+                exit_code,
+                output_excerpt: Some(truncate_excerpt(&output, 4096)),
+                approval_outcome,
+                policy_action,
+                policy_rule: policy_rule.clone(),
+            }))
+            .await;
+    } else if let Some((rel_path, before_bytes)) = file_before {
+        let was_blocked = matches!(
+            approval_outcome,
+            ApprovalOutcome::Denied | ApprovalOutcome::PolicyDenied
+        );
+        if was_blocked || !is_error {
+            let after_bytes = if was_blocked {
+                before_bytes.clone()
+            } else {
+                resolve_jailed_path(workspace_dir, &rel_path)
+                    .ok()
+                    .and_then(|p| std::fs::read(p).ok())
+            };
+            let change_kind = match (&before_bytes, &after_bytes) {
+                (None, Some(_)) => FileChangeKind::Created,
+                (Some(_), None) => FileChangeKind::Deleted,
+                _ => FileChangeKind::Modified,
+            };
+            let before_sha256 = before_bytes.as_deref().map(sha256_hex);
+            let after_sha256 = after_bytes.as_deref().map(sha256_hex);
+            let (added_lines, removed_lines, diff_patch) = if was_blocked {
+                (0, 0, None)
+            } else {
+                compute_simple_file_diff(
+                    &rel_path,
+                    before_bytes.as_deref(),
+                    after_bytes.as_deref(),
+                )
+            };
+            let _ = update_tx
+                .send(NativeRuntimeUpdate::AuditFileChange(
+                    AuditFileChangeCapture {
+                        turn,
+                        tool_call_id: call.id.clone(),
+                        source: audit_source,
+                        change_kind,
+                        path: rel_path,
+                        before_sha256,
+                        after_sha256,
+                        added_lines,
+                        removed_lines,
+                        diff_patch,
+                        approval_outcome,
+                        policy_action,
+                        policy_rule: policy_rule.clone(),
+                        created_at: finished_at,
+                    },
+                ))
+                .await;
+        }
+    }
+
+    Ok((output, is_error))
+}
+
+struct WorkerSubagentContext<'a> {
+    client: &'a reqwest::Client,
+    parent_routing: &'a NativeRoutingConfig,
+    workspace_dir: &'a Path,
+    control: &'a mut AgentControl,
+    mcp_manager: &'a McpClientManager,
+    extra_env: &'a std::collections::HashMap<String, String>,
+    container_exec_enabled: bool,
+    project_instructions: Option<&'a (String, String)>,
+    update_tx: &'a mpsc::Sender<NativeRuntimeUpdate>,
+    checkpoint: &'a mut NativeCheckpoint,
+    parent_call_id: &'a str,
+    remaining_cost_budget: Option<f64>,
+}
+
+/// Executes a scoped read/write coding subtask on the Worker model (`parent_routing.for_worker()`),
+/// preserving full workspace policy guardrails, HITL approval gates, live token rollup,
+/// audit trails (for both read-only and mutating tools), and timeline visibility
+/// (`subagent: Some("worker: <task>")`).
+async fn run_worker_subagent(
+    ctx: &mut WorkerSubagentContext<'_>,
+    input: &Value,
+) -> Result<String> {
+    let task = input
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("delegate_worker requires 'task'".into()))?;
+    let extra_ctx = input
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let verify_cmd = input
+        .get("verify_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let files: Vec<String> = input
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let max_turns = input
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u32).clamp(1, MAX_WORKER_TURNS))
+        .unwrap_or(DEFAULT_WORKER_MAX_TURNS);
+
+    let task_label = format!(
+        "worker: {}",
+        truncate_utf8(task, MAX_SUBAGENT_TASK_LABEL_BYTES, "…")
+    );
+    let worker_routing = ctx.parent_routing.for_worker();
+
+    let mut worker_system = format!(
+        "You are a focused coding Worker agent operating inside '{}' on behalf of the Orchestrator. \
+         Execute the assigned subtask cleanly and minimally using your workspace tools \
+         (list_dir, find_files, read_file, grep_search, git_status, git_diff, get_diagnostics, \
+         write_file, edit_file, apply_patch, delete_file, run_command, web_fetch). \
+         Stay strictly within the requested scope, verify your changes with builds/tests, \
+         and return a concise summary of files modified, commands run, and any caveats.",
+        ctx.workspace_dir.display()
+    );
+    if ctx.container_exec_enabled {
+        worker_system.push_str(CONTAINER_EXEC_SYSTEM_HINT);
+    }
+    if let Some((source_file, body)) = ctx.project_instructions {
+        worker_system.push_str(&format!(
+            "\n\n## Project Instructions ({source_file})\n{body}"
+        ));
+    }
+    if let Some(custom) = worker_routing
+        .custom_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        worker_system.push_str(&format!("\n\n## Custom Instructions\n{custom}"));
+    }
+
+    let mut worker_tools = tool_definitions();
+    worker_tools.retain(|t| {
+        let name = t.get("name").and_then(Value::as_str);
+        name != Some("spawn_subagent")
+            && (ctx.container_exec_enabled || name != Some("run_in_container"))
+    });
+    worker_tools.extend(ctx.mcp_manager.tool_definitions());
+
+    let mut prompt_parts = vec![format!("Task:\n{task}")];
+    if !files.is_empty() {
+        prompt_parts.push(format!(
+            "Target files:\n{}",
+            files
+                .iter()
+                .map(|f| format!("- {f}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if let Some(c) = extra_ctx {
+        prompt_parts.push(format!("Context from Orchestrator:\n{c}"));
+    }
+    if let Some(cmd) = verify_cmd {
+        prompt_parts.push(format!(
+            "Verification command to run before finishing:\n`{cmd}`"
+        ));
+    }
+
+    let mut messages = vec![NativeMessage::user(prompt_parts.join("\n\n"))];
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut total_cost = 0.0f64;
+    let mut has_cost = false;
+    let mut final_text = String::new();
+    let mut turns_used = 0u32;
+    let mut last_model = worker_routing.primary.model.clone();
+    let mut worker_tool_seq = 0u32;
+
+    for _ in 0..max_turns {
+        ctx.control.wait_if_paused().await?;
+        if ctx.control.cancel.is_cancelled() {
+            return Err(BurlError::Agent("Worker cancelled".into()));
+        }
+        if let Some(remaining) = ctx.remaining_cost_budget {
+            if has_cost && total_cost >= remaining {
+                let _ = ctx
+                    .update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: "Worker stopped early: parent job cost budget reached."
+                            .to_string(),
+                    }))
+                    .await;
+                break;
+            }
+        }
+
+        let (resp, used_cfg) = call_llm_with_routing(
+            ctx.client,
+            &worker_routing,
+            &worker_system,
+            &messages,
+            &worker_tools,
+            None,
+            &ctx.control.cancel,
+        )
+        .await?;
+
+        turns_used += 1;
+        last_model = used_cfg.model.clone();
+        total_in += resp.input_tokens;
+        total_out += resp.output_tokens;
+        ctx.checkpoint.total_input_tokens += resp.input_tokens;
+        ctx.checkpoint.total_output_tokens += resp.output_tokens;
+        if let Some(c) = estimate_cost_usd(&used_cfg.model, resp.input_tokens, resp.output_tokens) {
+            total_cost += c;
+            has_cost = true;
+            ctx.checkpoint.estimated_cost_usd =
+                Some(ctx.checkpoint.estimated_cost_usd.unwrap_or(0.0) + c);
+        }
+        let _ = ctx
+            .update_tx
+            .send(NativeRuntimeUpdate::Event(EventPayload::UsageUpdated {
+                turn: ctx.checkpoint.turn,
+                input_tokens: ctx.checkpoint.total_input_tokens,
+                output_tokens: ctx.checkpoint.total_output_tokens,
+                total_tokens: ctx.checkpoint.total_input_tokens
+                    + ctx.checkpoint.total_output_tokens,
+                estimated_cost_usd: ctx.checkpoint.estimated_cost_usd,
+            }))
+            .await;
+        if let Some(thinking) = resp
+            .thinking
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = ctx
+                .update_tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
+                    text: format!("[Worker] {thinking}"),
+                }))
+                .await;
+        }
+        if let Some(ref t) = resp.text {
+            if !t.trim().is_empty() {
+                final_text = t.clone();
+            }
+        }
+
+        messages.push(NativeMessage::assistant(
+            resp.text.clone(),
+            resp.tool_calls.clone(),
+        ));
+
+        if resp.tool_calls.is_empty() {
+            break;
+        }
+
+        let parent_turn = ctx.checkpoint.turn;
+        let workspace_display = ctx.workspace_dir.display().to_string();
+        let mut idx = 0usize;
+        let total_calls = resp.tool_calls.len();
+        while idx < total_calls {
+            ctx.control.wait_if_paused().await?;
+            if ctx.control.cancel.is_cancelled() {
+                return Err(BurlError::Agent("Worker cancelled".into()));
+            }
+
+            if is_read_only_tool(&resp.tool_calls[idx].name) {
+                let batch_start = idx;
+                while idx < total_calls && is_read_only_tool(&resp.tool_calls[idx].name) {
+                    idx += 1;
+                }
+                let batch = &resp.tool_calls[batch_start..idx];
+                let mut pending_meta: Vec<PendingReadOnlyTool> = Vec::with_capacity(batch.len());
+                let mut join_set: JoinSet<(usize, String, bool)> = JoinSet::new();
+
+                for (offset, tc) in batch.iter().enumerate() {
+                    let ws = ctx.workspace_dir.to_path_buf();
+                    let ws_display = workspace_display.clone();
+                    let tc_clone = tc.clone();
+                    let tool_call_id = format!(
+                        "wrk-t{}-{}-{}",
+                        parent_turn, ctx.parent_call_id, worker_tool_seq
+                    );
+                    worker_tool_seq += 1;
+                    let started_at = Utc::now();
+                    let action_summary = summarize_tool_action(&tc_clone.name, &tc_clone.input);
+                    pending_meta.push(PendingReadOnlyTool {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tc_clone.name.clone(),
+                        command_summary: action_summary.clone(),
+                        started_at,
+                    });
+                    let label_owned = task_label.clone();
+                    let update_tx_clone = ctx.update_tx.clone();
+                    let _ = ctx
+                        .update_tx
+                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                            call_id: Some(tool_call_id.clone()),
+                            tool: tc_clone.name.clone(),
+                            input: truncate_json_for_event(&tc_clone.input, 4096),
+                            subagent: Some(label_owned.clone()),
+                        }))
+                        .await;
+                    join_set.spawn(async move {
+                        let (out, err) = execute_tool(&ws, &tc_clone.name, &tc_clone.input).await;
+                        let finished_at = Utc::now();
+                        let _ = update_tx_clone
+                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                call_id: Some(tool_call_id.clone()),
+                                tool: Some(tc_clone.name.clone()),
+                                output: Some(out.clone()),
+                                is_error: err,
+                                subagent: Some(label_owned),
+                            }))
+                            .await;
+                        let audit_excerpt = if err {
+                            Some(out.clone())
+                        } else {
+                            Some(format!("[{}: {} bytes]", tc_clone.name, out.len()))
+                        };
+                        let _ = update_tx_clone
+                            .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                turn: parent_turn,
+                                tool_call_id,
+                                tool_name: format!("worker:{}", tc_clone.name),
+                                command: action_summary,
+                                working_dir: ws_display,
+                                started_at,
+                                finished_at,
+                                duration_ms: (finished_at - started_at).num_milliseconds().max(0),
+                                exit_code: Some(if err { 1 } else { 0 }),
+                                output_excerpt: audit_excerpt,
+                                approval_outcome: ApprovalOutcome::Auto,
+                                policy_action: None,
+                                policy_rule: None,
+                            }))
+                            .await;
+                        (offset, out, err)
+                    });
+                }
+
+                let mut results: Vec<Option<(String, bool)>> = vec![None; batch.len()];
+                loop {
+                    tokio::select! {
+                        _ = ctx.control.cancel.cancelled() => {
+                            join_set.abort_all();
+                            let finished_at = Utc::now();
+                            for (pos, meta) in pending_meta.iter().enumerate() {
+                                if results[pos].is_none() {
+                                    let msg = "Worker tool cancelled".to_string();
+                                    let _ = ctx
+                                        .update_tx
+                                        .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                            call_id: Some(meta.tool_call_id.clone()),
+                                            tool: Some(meta.tool_name.clone()),
+                                            output: Some(msg.clone()),
+                                            is_error: true,
+                                            subagent: Some(task_label.clone()),
+                                        }))
+                                        .await;
+                                    let _ = ctx
+                                        .update_tx
+                                        .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                            turn: parent_turn,
+                                            tool_call_id: meta.tool_call_id.clone(),
+                                            tool_name: format!("worker:{}", meta.tool_name),
+                                            command: meta.command_summary.clone(),
+                                            working_dir: workspace_display.clone(),
+                                            started_at: meta.started_at,
+                                            finished_at,
+                                            duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                                            exit_code: Some(130),
+                                            output_excerpt: Some(msg),
+                                            approval_outcome: ApprovalOutcome::Auto,
+                                            policy_action: None,
+                                            policy_rule: None,
+                                        }))
+                                        .await;
+                                }
+                            }
+                            return Err(BurlError::Agent("Worker cancelled".into()));
+                        }
+                        joined = join_set.join_next() => {
+                            match joined {
+                                Some(Ok((offset, out, err))) => results[offset] = Some((out, err)),
+                                Some(Err(_)) => {}
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                let finished_at = Utc::now();
+                for (pos, meta) in pending_meta.iter().enumerate() {
+                    if results[pos].is_none() {
+                        let msg = "Tool task terminated unexpectedly".to_string();
+                        let _ = ctx
+                            .update_tx
+                            .send(NativeRuntimeUpdate::Event(EventPayload::ToolCallFinished {
+                                call_id: Some(meta.tool_call_id.clone()),
+                                tool: Some(meta.tool_name.clone()),
+                                output: Some(msg.clone()),
+                                is_error: true,
+                                subagent: Some(task_label.clone()),
+                            }))
+                            .await;
+                        let _ = ctx
+                            .update_tx
+                            .send(NativeRuntimeUpdate::AuditCommand(AuditCommandCapture {
+                                turn: parent_turn,
+                                tool_call_id: meta.tool_call_id.clone(),
+                                tool_name: format!("worker:{}", meta.tool_name),
+                                command: meta.command_summary.clone(),
+                                working_dir: workspace_display.clone(),
+                                started_at: meta.started_at,
+                                finished_at,
+                                duration_ms: (finished_at - meta.started_at).num_milliseconds().max(0),
+                                exit_code: Some(1),
+                                output_excerpt: Some(msg),
+                                approval_outcome: ApprovalOutcome::Auto,
+                                policy_action: None,
+                                policy_rule: None,
+                            }))
+                            .await;
+                    }
+                }
+                for (tc, res) in batch.iter().zip(results) {
+                    let (out, err) =
+                        res.unwrap_or_else(|| ("Tool task terminated unexpectedly".into(), true));
+                    messages.push(NativeMessage::tool_result(
+                        tc.id.clone(),
+                        tc.name.clone(),
+                        out,
+                        err,
+                    ));
+                }
+                continue;
+            }
+
+            let mut tc = resp.tool_calls[idx].clone();
+            idx += 1;
+            let orig_id = tc.id.clone();
+            tc.id = format!(
+                "wrk-t{}-{}-{}",
+                parent_turn, ctx.parent_call_id, worker_tool_seq
+            );
+            worker_tool_seq += 1;
+
+            if tc.name == "delegate_worker" || tc.name == "update_plan" {
+                messages.push(NativeMessage::tool_result(
+                    orig_id,
+                    tc.name,
+                    "Error: tool is reserved for the Orchestrator".into(),
+                    true,
+                ));
+                continue;
+            }
+
+            let (out, err) = execute_gated_tool(
+                ctx.workspace_dir,
+                &tc,
+                parent_turn,
+                ctx.control,
+                ctx.mcp_manager,
+                ctx.extra_env,
+                ctx.update_tx,
+                Some(&task_label),
+            )
+            .await?;
+
+            messages.push(NativeMessage::tool_result(orig_id, tc.name, out, err));
+        }
+    }
+
+    // Append concise workspace change overview so the Orchestrator immediately sees touched files
+    let (git_status_out, git_status_err) =
+        execute_tool(ctx.workspace_dir, "git_status", &json!({})).await;
+    let status_section = if !git_status_err && !git_status_out.trim().is_empty() {
+        format!(
+            "\n\nWorkspace git status:\n{}",
+            truncate_excerpt(git_status_out.trim(), 2048)
+        )
+    } else {
+        String::new()
+    };
+
+    let body = if final_text.trim().is_empty() {
+        "completed without final text.".to_string()
+    } else {
+        final_text
+    };
+    let report = format!(
+        "[Worker ({last_model}, {turns_used} turn(s), {} tok)]:\n{body}{status_section}",
+        total_in + total_out
+    );
+
+    Ok(report)
 }
 
 struct LlmTurnResponse {
@@ -1975,6 +3028,7 @@ struct LlmTurnResponse {
     input_tokens: u64,
     output_tokens: u64,
     streamed_text_deltas: bool,
+    emitted_thinking: bool,
 }
 
 enum LlmCallError {
@@ -2042,14 +3096,32 @@ async fn call_llm_with_routing<'a>(
             });
             let delta_target = stream_ctx.map(|(tx, _)| (tx, msg_id.as_deref().unwrap_or("")));
 
+            let thinking_budget = routing.thinking_token_budget.filter(|&b| b > 0);
             let call_fut = async {
                 match cfg.provider {
                     LlmProvider::Anthropic => {
-                        call_anthropic(client, cfg, system_prompt, messages, tools, delta_target)
-                            .await
+                        call_anthropic(
+                            client,
+                            cfg,
+                            system_prompt,
+                            messages,
+                            tools,
+                            thinking_budget,
+                            delta_target,
+                        )
+                        .await
                     }
                     LlmProvider::OpenAiCompatible => {
-                        call_openai(client, cfg, system_prompt, messages, tools, delta_target).await
+                        call_openai(
+                            client,
+                            cfg,
+                            system_prompt,
+                            messages,
+                            tools,
+                            thinking_budget,
+                            delta_target,
+                        )
+                        .await
                     }
                 }
             };
@@ -2133,6 +3205,7 @@ async fn call_anthropic(
     system_prompt: &str,
     messages: &[NativeMessage],
     tools: &[Value],
+    thinking_token_budget: Option<u32>,
     delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
 ) -> std::result::Result<LlmTurnResponse, LlmCallError> {
     let mut anthropic_messages: Vec<Value> = Vec::new();
@@ -2187,13 +3260,23 @@ async fn call_anthropic(
 
     let url = format!("{}/v1/messages", config.base_url.trim_end_matches('/'));
     let want_stream = delta_ctx.is_some();
+    let max_tokens = match thinking_token_budget.filter(|&b| b > 0) {
+        Some(budget) => 4096_u32.max(budget.saturating_add(4096)),
+        None => 4096,
+    };
     let mut body = json!({
         "model": config.model,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         "system": system_prompt,
         "messages": anthropic_messages,
         "stream": want_stream,
     });
+    if let Some(budget) = thinking_token_budget.filter(|&b| b > 0) {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
     }
@@ -2354,25 +3437,25 @@ async fn parse_anthropic_sse_stream(
 
         match ev.get("type").and_then(Value::as_str) {
             Some("message_start") => {
-                if let Some(u) = ev
-                    .pointer("/message/usage/input_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    input_tokens = input_tokens.max(u);
-                }
-                if let Some(u) = ev
-                    .pointer("/message/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    output_tokens = output_tokens.max(u);
+                if let Some(usage) = ev.pointer("/message/usage") {
+                    let total_in = extract_anthropic_input_tokens(usage);
+                    if total_in > 0 {
+                        input_tokens = input_tokens.max(total_in);
+                    }
+                    if let Some(u) = usage.get("output_tokens").and_then(json_u64) {
+                        output_tokens = output_tokens.max(u);
+                    }
                 }
             }
             Some("message_delta") => {
-                if let Some(u) = ev.pointer("/usage/output_tokens").and_then(Value::as_u64) {
-                    output_tokens = output_tokens.max(u);
-                }
-                if let Some(u) = ev.pointer("/usage/input_tokens").and_then(Value::as_u64) {
-                    input_tokens = input_tokens.max(u);
+                if let Some(usage) = ev.get("usage") {
+                    if let Some(u) = usage.get("output_tokens").and_then(json_u64) {
+                        output_tokens = output_tokens.max(u);
+                    }
+                    let total_in = extract_anthropic_input_tokens(usage);
+                    if total_in > 0 {
+                        input_tokens = input_tokens.max(total_in);
+                    }
                 }
             }
             Some("content_block_start") => {
@@ -2488,6 +3571,7 @@ async fn parse_anthropic_sse_stream(
         input_tokens,
         output_tokens,
         streamed_text_deltas,
+        emitted_thinking: false,
     })
 }
 
@@ -2531,12 +3615,12 @@ fn parse_anthropic_json_response(
     }
 
     let input_tokens = payload
-        .pointer("/usage/input_tokens")
-        .and_then(Value::as_u64)
+        .get("usage")
+        .map(extract_anthropic_input_tokens)
         .unwrap_or(0);
     let output_tokens = payload
         .pointer("/usage/output_tokens")
-        .and_then(Value::as_u64)
+        .and_then(json_u64)
         .unwrap_or(0);
 
     Ok(LlmTurnResponse {
@@ -2546,6 +3630,7 @@ fn parse_anthropic_json_response(
         input_tokens,
         output_tokens,
         streamed_text_deltas: false,
+        emitted_thinking: false,
     })
 }
 
@@ -2555,6 +3640,7 @@ async fn call_openai(
     system_prompt: &str,
     messages: &[NativeMessage],
     tools: &[Value],
+    thinking_token_budget: Option<u32>,
     delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
 ) -> std::result::Result<LlmTurnResponse, LlmCallError> {
     let mut oai_messages = vec![json!({
@@ -2631,6 +3717,9 @@ async fn call_openai(
     if !oai_tools.is_empty() {
         body["tools"] = Value::Array(oai_tools);
     }
+    if let Some(budget) = thinking_token_budget.filter(|&b| b > 0) {
+        body["thinking_token_budget"] = json!(budget);
+    }
 
     debug!(url = %url, model = %config.model, stream = want_stream, "calling OpenAI-compatible Chat API");
 
@@ -2640,15 +3729,339 @@ async fn call_openai(
     }
 
     let (resp, is_sse) = send_llm_request(req, "LLM", "OpenAI-compatible API error").await?;
-    if want_stream && is_sse {
-        return parse_openai_sse_stream(resp, delta_ctx).await;
+    let mut turn = if want_stream && is_sse {
+        parse_openai_sse_stream(resp, delta_ctx).await?
+    } else {
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| LlmCallError::NonRetryable(format!("LLM response parse failed: {e}")))?;
+        parse_openai_json_response(&payload)?
+    };
+
+    // Fallback token estimation when an OpenAI-compatible server (e.g. vLLM/llama.cpp/Ollama
+    // or a proxy) omits `usage` in streaming SSE or returns 0 for prompt/completion counts.
+    if turn.input_tokens == 0 {
+        turn.input_tokens = estimate_openai_request_tokens(&body);
+    }
+    if turn.output_tokens == 0 {
+        turn.output_tokens = estimate_turn_output_tokens(&turn);
+    }
+    Ok(turn)
+}
+
+fn json_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .or_else(|| {
+            val.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        })
+}
+
+fn extract_anthropic_input_tokens(usage: &Value) -> u64 {
+    let base = usage.get("input_tokens").and_then(json_u64).unwrap_or(0);
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(json_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(json_u64)
+        .unwrap_or(0);
+    base.saturating_add(cache_create).saturating_add(cache_read)
+}
+
+/// Extracts `(input_tokens, output_tokens)` from OpenAI-compatible SSE chunks and JSON responses,
+/// supporting standard OpenAI (`usage.prompt_tokens`/`completion_tokens`), proxy aliases
+/// (`usage.input_tokens`/`output_tokens`), `total_tokens` derivation, llama.cpp (`timings.prompt_n`
+/// / `predicted_n`), and Ollama (`prompt_eval_count` / `eval_count`).
+fn extract_openai_usage_from_value(ev: &Value) -> (u64, u64) {
+    let mut in_tok = 0u64;
+    let mut out_tok = 0u64;
+
+    for usage in [
+        ev.get("usage"),
+        ev.pointer("/x_groq/usage"),
+        ev.pointer("/choices/0/usage"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if usage.is_null() {
+            continue;
+        }
+        let mut p = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .or_else(|| usage.get("prompt_eval_count"))
+            .and_then(json_u64)
+            .unwrap_or(0);
+        let mut c = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .or_else(|| usage.get("eval_count"))
+            .and_then(json_u64)
+            .unwrap_or(0);
+        if c == 0 {
+            c = usage
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
+                .and_then(json_u64)
+                .unwrap_or(0);
+        }
+        if let Some(total) = usage.get("total_tokens").and_then(json_u64) {
+            if p > 0 && c == 0 && total >= p {
+                c = total.saturating_sub(p);
+            } else if c > 0 && p == 0 && total >= c {
+                p = total.saturating_sub(c);
+            }
+        }
+        in_tok = in_tok.max(p);
+        out_tok = out_tok.max(c);
     }
 
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| LlmCallError::NonRetryable(format!("LLM response parse failed: {e}")))?;
-    parse_openai_json_response(&payload)
+    // llama.cpp (`llama-server`) reports exact counts under `timings`
+    if let Some(timings) = ev.get("timings") {
+        if let Some(p) = timings.get("prompt_n").and_then(json_u64) {
+            in_tok = in_tok.max(p);
+        }
+        if let Some(c) = timings.get("predicted_n").and_then(json_u64) {
+            out_tok = out_tok.max(c);
+        }
+    }
+
+    // Ollama native fields if forwarded
+    if let Some(p) = ev.get("prompt_eval_count").and_then(json_u64) {
+        in_tok = in_tok.max(p);
+    }
+    if let Some(c) = ev.get("eval_count").and_then(json_u64) {
+        out_tok = out_tok.max(c);
+    }
+
+    (in_tok, out_tok)
+}
+
+fn estimate_bytes_tokens(bytes: usize) -> u64 {
+    if bytes == 0 {
+        0
+    } else {
+        (bytes as u64).div_ceil(4)
+    }
+}
+
+fn estimate_openai_request_tokens(body: &Value) -> u64 {
+    let mut bytes = 0usize;
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            bytes += m.to_string().len();
+        }
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for t in tools {
+            bytes += t.to_string().len();
+        }
+    }
+    estimate_bytes_tokens(bytes)
+}
+
+fn estimate_turn_output_tokens(resp: &LlmTurnResponse) -> u64 {
+    let mut bytes = 0usize;
+    if let Some(ref th) = resp.thinking {
+        bytes += th.len();
+    }
+    if let Some(ref txt) = resp.text {
+        bytes += txt.len();
+    }
+    for tc in &resp.tool_calls {
+        bytes += tc.name.len() + tc.input.to_string().len();
+    }
+    estimate_bytes_tokens(bytes)
+}
+
+#[derive(Default)]
+struct ThinkStreamSplitter {
+    in_think: bool,
+    close_tag: &'static str,
+    pending: String,
+    saw_unopened_close: bool,
+}
+
+impl ThinkStreamSplitter {
+    fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() || h.len() < n.len() {
+            return None;
+        }
+        for i in 0..=(h.len() - n.len()) {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn trailing_partial_tag_len(s: &str, tags: &[&str]) -> usize {
+        let b = s.as_bytes();
+        let max_len = tags.iter().map(|t| t.len().saturating_sub(1)).max().unwrap_or(0);
+        let check_max = max_len.min(b.len());
+        for len in (1..=check_max).rev() {
+            let start = b.len() - len;
+            if !s.is_char_boundary(start) {
+                continue;
+            }
+            let suffix = &b[start..];
+            if tags
+                .iter()
+                .any(|tag| tag.len() > len && tag.as_bytes()[..len].eq_ignore_ascii_case(suffix))
+            {
+                return len;
+            }
+        }
+        0
+    }
+
+    /// Feeds a streamed `content` delta, splitting inline `<think>...</think>`, `<thought>...</thought>`,
+    /// and template-prefilled unopened `...</think>` sections into `thinking_buf` while returning
+    /// only visible non-thinking text in `visible_delta`.
+    fn push(
+        &mut self,
+        chunk: &str,
+        text_buf: &mut String,
+        thinking_buf: &mut String,
+        visible_delta: &mut String,
+    ) {
+        self.pending.push_str(chunk);
+
+        loop {
+            if self.in_think {
+                if let Some(pos) = Self::find_ascii_ci(&self.pending, self.close_tag) {
+                    thinking_buf.push_str(&self.pending[..pos]);
+                    let after = pos + self.close_tag.len();
+                    self.pending.drain(..after);
+                    self.in_think = false;
+                    // Trim a single leading newline immediately after `</think>`
+                    if self.pending.starts_with("\r\n") {
+                        self.pending.drain(..2);
+                    } else if self.pending.starts_with('\n') {
+                        self.pending.drain(..1);
+                    }
+                    continue;
+                }
+                let keep = Self::trailing_partial_tag_len(&self.pending, &[self.close_tag]);
+                let flush_end = self.pending.len() - keep;
+                if flush_end > 0 {
+                    thinking_buf.push_str(&self.pending[..flush_end]);
+                    self.pending.drain(..flush_end);
+                }
+                break;
+            } else {
+                const TAGS: &[&str] = &["<think>", "<thought>", "</think>", "</thought>"];
+                let earliest = TAGS
+                    .iter()
+                    .filter_map(|&t| Self::find_ascii_ci(&self.pending, t).map(|pos| (pos, t)))
+                    .min_by_key(|(pos, _)| *pos);
+
+                if let Some((pos, tag)) = earliest {
+                    if tag == "<think>" || tag == "<thought>" {
+                        if pos > 0 {
+                            let pre = &self.pending[..pos];
+                            text_buf.push_str(pre);
+                            visible_delta.push_str(pre);
+                        }
+                        self.pending.drain(..pos + tag.len());
+                        self.in_think = true;
+                        self.close_tag = if tag == "<think>" {
+                            "</think>"
+                        } else {
+                            "</thought>"
+                        };
+                        continue;
+                    } else {
+                        // Unopened `</think>` / `</thought>`: the model's chat template pre-filled `<think>`
+                        // in the prompt, so everything emitted so far belongs to thinking.
+                        if !text_buf.is_empty() {
+                            thinking_buf.push_str(text_buf);
+                            text_buf.clear();
+                        }
+                        if pos > 0 {
+                            thinking_buf.push_str(&self.pending[..pos]);
+                        }
+                        visible_delta.clear();
+                        self.pending.drain(..pos + tag.len());
+                        self.saw_unopened_close = true;
+                        if self.pending.starts_with("\r\n") {
+                            self.pending.drain(..2);
+                        } else if self.pending.starts_with('\n') {
+                            self.pending.drain(..1);
+                        }
+                        continue;
+                    }
+                }
+
+                let keep = Self::trailing_partial_tag_len(&self.pending, TAGS);
+                let flush_end = self.pending.len() - keep;
+                if flush_end > 0 {
+                    let piece = &self.pending[..flush_end];
+                    text_buf.push_str(piece);
+                    visible_delta.push_str(piece);
+                    self.pending.drain(..flush_end);
+                }
+                break;
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        text_buf: &mut String,
+        thinking_buf: &mut String,
+        visible_delta: &mut String,
+    ) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if self.in_think {
+            thinking_buf.push_str(&self.pending);
+        } else {
+            text_buf.push_str(&self.pending);
+            visible_delta.push_str(&self.pending);
+        }
+        self.pending.clear();
+    }
+}
+
+/// Splits inline `<think>...</think>` / `<thought>...</thought>` (and unopened `...</think>`)
+/// from a complete assistant response string, merging any extracted reasoning with `existing_thinking`.
+fn split_inline_think_tags(
+    raw_text: Option<String>,
+    existing_thinking: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let mut thinking_buf = existing_thinking.unwrap_or_default();
+    let Some(content) = raw_text else {
+        let th = (!thinking_buf.trim().is_empty()).then(|| thinking_buf.trim().to_string());
+        return (None, th);
+    };
+    let mut text_buf = String::new();
+    let mut inline_thinking = String::new();
+    let mut scratch = String::new();
+    let mut splitter = ThinkStreamSplitter::default();
+    splitter.push(&content, &mut text_buf, &mut inline_thinking, &mut scratch);
+    splitter.finish(&mut text_buf, &mut inline_thinking, &mut scratch);
+
+    if !inline_thinking.trim().is_empty() {
+        if !thinking_buf.trim().is_empty() {
+            thinking_buf.push('\n');
+        }
+        thinking_buf.push_str(inline_thinking.trim());
+    }
+
+    let final_text = (!text_buf.trim().is_empty()).then(|| text_buf.trim().to_string());
+    let final_thinking =
+        (!thinking_buf.trim().is_empty()).then(|| thinking_buf.trim().to_string());
+    (final_text, final_thinking)
 }
 
 async fn parse_openai_sse_stream(
@@ -2658,41 +4071,61 @@ async fn parse_openai_sse_stream(
     let mut text_buf = String::new();
     let mut thinking_buf = String::new();
     let mut streamed_text_deltas = false;
+    let mut emitted_thinking = false;
+    let mut think_splitter = ThinkStreamSplitter::default();
     let mut tool_builders: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
 
     consume_sse_json(resp, "LLM", |ev| {
         let mut delta_to_emit: Option<String> = None;
+        let mut thinking_to_emit: Option<String> = None;
 
-        if let Some(usage) = ev.get("usage") {
-            if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-                input_tokens = input_tokens.max(p);
-            }
-            if let Some(c) = usage.get("completion_tokens").and_then(Value::as_u64) {
-                output_tokens = output_tokens.max(c);
-            }
+        let (in_tok, out_tok) = extract_openai_usage_from_value(&ev);
+        if in_tok > 0 {
+            input_tokens = input_tokens.max(in_tok);
+        }
+        if out_tok > 0 {
+            output_tokens = output_tokens.max(out_tok);
         }
 
         if let Some(delta) = ev.pointer("/choices/0/delta") {
-            if let Some(content) = delta
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                text_buf.push_str(content);
-                delta_to_emit = Some(content.to_string());
-            }
-
             if let Some(r) = delta
                 .get("reasoning_content")
                 .or_else(|| delta.get("reasoning"))
+                .or_else(|| delta.get("thinking"))
                 .and_then(Value::as_str)
             {
                 thinking_buf.push_str(r);
             }
 
+            if let Some(content) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let mut visible = String::new();
+                think_splitter.push(content, &mut text_buf, &mut thinking_buf, &mut visible);
+                if !visible.is_empty() {
+                    // Flush completed thinking card right before the first visible answer token
+                    // so Thinking appears above the assistant response in Timeline and Chat.
+                    if !emitted_thinking && !thinking_buf.trim().is_empty() && delta_ctx.is_some() {
+                        thinking_to_emit = Some(thinking_buf.trim().to_string());
+                        emitted_thinking = true;
+                    }
+                    delta_to_emit = Some(visible);
+                }
+            }
+
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                if !tcs.is_empty()
+                    && !emitted_thinking
+                    && !thinking_buf.trim().is_empty()
+                    && delta_ctx.is_some()
+                {
+                    thinking_to_emit = Some(thinking_buf.trim().to_string());
+                    emitted_thinking = true;
+                }
                 for (pos, tc) in tcs.iter().enumerate() {
                     let index = tc
                         .get("index")
@@ -2726,11 +4159,25 @@ async fn parse_openai_sse_stream(
         if delta_to_emit.is_some() && delta_ctx.is_some() {
             streamed_text_deltas = true;
         }
+        let effective_msg_id = delta_ctx.map(|(_, id)| {
+            if think_splitter.saw_unopened_close {
+                format!("{id}-post")
+            } else {
+                id.to_string()
+            }
+        });
         async move {
-            if let (Some(piece), Some((tx, msg_id))) = (delta_to_emit, delta_ctx) {
+            if let (Some(th), Some((tx, _))) = (thinking_to_emit, delta_ctx) {
+                let _ = tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
+                        text: th,
+                    }))
+                    .await;
+            }
+            if let (Some(piece), Some((tx, _))) = (delta_to_emit, delta_ctx) {
                 let _ = tx
                     .send(NativeRuntimeUpdate::Event(EventPayload::AgentMessageDelta {
-                        message_id: Some(msg_id.to_string()),
+                        message_id: effective_msg_id,
                         role: "assistant".to_string(),
                         delta: piece,
                     }))
@@ -2741,13 +4188,38 @@ async fn parse_openai_sse_stream(
     })
     .await?;
 
+    let mut trailing_visible = String::new();
+    think_splitter.finish(&mut text_buf, &mut thinking_buf, &mut trailing_visible);
+    if !trailing_visible.is_empty() {
+        if let Some((tx, msg_id)) = delta_ctx {
+            if !emitted_thinking && !thinking_buf.trim().is_empty() {
+                let _ = tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::Thinking {
+                        text: thinking_buf.trim().to_string(),
+                    }))
+                    .await;
+                emitted_thinking = true;
+            }
+            let _ = tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::AgentMessageDelta {
+                    message_id: Some(msg_id.to_string()),
+                    role: "assistant".to_string(),
+                    delta: trailing_visible,
+                }))
+                .await;
+            streamed_text_deltas = true;
+        }
+    }
+
+    let trimmed_thinking = thinking_buf.trim();
     Ok(LlmTurnResponse {
-        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+        thinking: (!trimmed_thinking.is_empty()).then(|| trimmed_thinking.to_string()),
         text: (!text_buf.is_empty()).then_some(text_buf),
         tool_calls: finalize_tool_builders(tool_builders),
         input_tokens,
         output_tokens,
         streamed_text_deltas,
+        emitted_thinking,
     })
 }
 
@@ -2758,25 +4230,29 @@ fn parse_openai_json_response(
         LlmCallError::NonRetryable("LLM response missing choices[0].message".into())
     })?;
 
-    let text = msg_obj
+    let raw_text = msg_obj
         .get("content")
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    let thinking = msg_obj
+    let raw_thinking = msg_obj
         .get("reasoning_content")
         .or_else(|| msg_obj.get("reasoning"))
+        .or_else(|| msg_obj.get("thinking"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
+    let (text, thinking) = split_inline_think_tags(raw_text, raw_thinking);
+
     let mut tool_calls = Vec::new();
     if let Some(arr) = msg_obj.get("tool_calls").and_then(Value::as_array) {
-        for tc in arr {
+        for (idx, tc) in arr.iter().enumerate() {
             let id = tc
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or("call")
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("call_{idx}"));
             let name = tc
                 .pointer("/function/name")
                 .and_then(Value::as_str)
@@ -2792,14 +4268,7 @@ fn parse_openai_json_response(
         }
     }
 
-    let input_tokens = payload
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = payload
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let (input_tokens, output_tokens) = extract_openai_usage_from_value(payload);
 
     Ok(LlmTurnResponse {
         thinking,
@@ -2808,6 +4277,7 @@ fn parse_openai_json_response(
         input_tokens,
         output_tokens,
         streamed_text_deltas: false,
+        emitted_thinking: false,
     })
 }
 
@@ -2987,6 +4457,9 @@ mod tests {
             require_approval: false,
             max_turns: Some(8),
             max_cost_usd: None,
+            thinking_token_budget: None,
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
@@ -3128,6 +4601,9 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: Some("default".into()),
             custom_system_prompt: None,
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         };
 
         let (tx, mut rx) = mpsc::channel(128);
@@ -3236,6 +4712,9 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: Some("default".into()),
             custom_system_prompt: None,
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         };
 
         let (tx, mut rx) = mpsc::channel(128);
@@ -3332,6 +4811,9 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: None,
             custom_system_prompt: None,
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         };
 
         let (tx, mut rx) = mpsc::channel(128);
@@ -3508,6 +4990,9 @@ mod tests {
             compact_threshold_tokens: Some(1_000_000),
             system_prompt_profile: None,
             custom_system_prompt: None,
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         };
 
         let mut job = test_job("Run 33 turns");
@@ -3538,6 +5023,9 @@ mod tests {
             compact_threshold_tokens: Some(1_000_000),
             system_prompt_profile: None,
             custom_system_prompt: None,
+            thinking_token_budget: None,
+            orchestrator_provider: None,
+            orchestrator_thinking_token_budget: None,
         };
         let mut lim_job = test_job("Run limited turns");
         lim_job.max_turns = Some(2);
@@ -3596,5 +5084,688 @@ mod tests {
                 "expected pricing estimate for {model}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn native_agent_forwards_thinking_token_budget_to_openai_and_anthropic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_capture_server(response_body: &'static str) -> (String, tokio::sync::oneshot::Receiver<Value>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|end| &buf[end..buf.len().min(end + content_len)])
+                        .unwrap_or(&[]);
+                    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                    let _ = tx.send(parsed);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}"), rx)
+        }
+
+        let ws = std::env::temp_dir().join(format!("burl-native-think-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1. OpenAI-compatible (e.g. vLLM) receives `thinking_token_budget`
+        let oai_resp = r#"{"choices":[{"message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        let (oai_url, oai_body_rx) = spawn_capture_server(oai_resp).await;
+        let mut oai_job = test_job("Think briefly");
+        oai_job.thinking_token_budget = Some(4096);
+        let oai_routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: oai_url,
+            api_key: "test".into(),
+            model: "nemochonk".into(),
+        });
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let (ctrl, _app_rx) = test_control();
+        run_native_job_with_routing(&oai_job, ws.clone(), None, None, Some(oai_routing), tx, ctrl)
+            .await
+            .unwrap();
+        let _ = drain.await;
+        let oai_body = oai_body_rx.await.unwrap();
+        assert_eq!(oai_body["thinking_token_budget"], json!(4096));
+
+        // 2. Anthropic Messages API receives `thinking: { type: "enabled", budget_tokens }` and raised `max_tokens`
+        let anth_resp = r#"{"content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let (anth_url, anth_body_rx) = spawn_capture_server(anth_resp).await;
+        let mut anth_job = test_job("Think briefly");
+        anth_job.thinking_token_budget = Some(6000);
+        let anth_routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::Anthropic,
+            base_url: anth_url,
+            api_key: "test".into(),
+            model: "claude-sonnet-4-20250514".into(),
+        });
+        let (tx2, mut rx2) = mpsc::channel(64);
+        let drain2 = tokio::spawn(async move { while rx2.recv().await.is_some() {} });
+        let (ctrl2, _app_rx2) = test_control();
+        run_native_job_with_routing(&anth_job, ws.clone(), None, None, Some(anth_routing), tx2, ctrl2)
+            .await
+            .unwrap();
+        let _ = drain2.await;
+        let anth_body = anth_body_rx.await.unwrap();
+        assert_eq!(
+            anth_body["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 6000 })
+        );
+        assert_eq!(anth_body["max_tokens"], json!(10096));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_updates_plan_delegates_to_worker_and_audits_file_edits() {
+        let ws = std::env::temp_dir().join(format!("burl-native-orch-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Orchestrator Turn 1: publishes plan via `update_plan` and delegates edit via `delegate_worker`
+        let orch_turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Planning and delegating to worker.",
+                    "tool_calls": [
+                        {
+                            "id": "orch_c1",
+                            "type": "function",
+                            "function": {
+                                "name": "update_plan",
+                                "arguments": json!({
+                                    "entries": [
+                                        { "content": "Create hello.txt", "status": "in_progress" },
+                                        { "content": "Review changes", "status": "pending" }
+                                    ]
+                                }).to_string()
+                            }
+                        },
+                        {
+                            "id": "orch_c2",
+                            "type": "function",
+                            "function": {
+                                "name": "delegate_worker",
+                                "arguments": json!({
+                                    "task": "Create hello.txt with greeting",
+                                    "files": ["hello.txt"]
+                                }).to_string()
+                            }
+                        }
+                    ]
+                }
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 40 }
+        })
+        .to_string();
+        // Orchestrator Turn 2: marks plan complete and finishes
+        let orch_turn2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Worker created hello.txt and everything looks good."
+                }
+            }],
+            "usage": { "prompt_tokens": 180, "completion_tokens": 20 }
+        })
+        .to_string();
+
+        // Worker Turn 1: writes hello.txt
+        let worker_turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "wrk_c1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json!({
+                                "path": "hello.txt",
+                                "content": "hello from worker\n"
+                            }).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 80, "completion_tokens": 30 }
+        })
+        .to_string();
+        // Worker Turn 2: reports completion back to orchestrator
+        let worker_turn2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Created hello.txt successfully."
+                }
+            }],
+            "usage": { "prompt_tokens": 90, "completion_tokens": 15 }
+        })
+        .to_string();
+
+        let (orch_url, orch_hits) = spawn_mock_http(vec![
+            (200, "application/json", orch_turn1),
+            (200, "application/json", orch_turn2),
+        ])
+        .await;
+        let (worker_url, worker_hits) = spawn_mock_http(vec![
+            (200, "application/json", worker_turn1),
+            (200, "application/json", worker_turn2),
+        ])
+        .await;
+
+        let mut routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: worker_url,
+            api_key: "test".into(),
+            model: "worker-local-7b".into(),
+        });
+        routing.orchestrator_provider = Some(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: orch_url,
+            api_key: "test".into(),
+            model: "orchestrator-pro".into(),
+        });
+        routing.thinking_token_budget = Some(4096);
+        routing.orchestrator_thinking_token_budget = Some(16384);
+
+        // Verify per-role routing helper budgets
+        assert_eq!(routing.for_orchestrator().thinking_token_budget, Some(16384));
+        assert_eq!(routing.for_worker().thinking_token_budget, Some(4096));
+
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Create hello.txt");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        assert_eq!(orch_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(worker_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("hello.txt")).unwrap(),
+            "hello from worker\n"
+        );
+
+        let mut saw_plan = false;
+        let mut saw_worker_tool = false;
+        let mut saw_worker_audit = false;
+        let mut last_total_tokens = 0u64;
+        while let Ok(upd) = rx.try_recv() {
+            match upd {
+                NativeRuntimeUpdate::Event(EventPayload::PlanUpdated { entries })
+                    if entries.len() == 2 && entries[0].content == "Create hello.txt" =>
+                {
+                    saw_plan = true;
+                }
+                NativeRuntimeUpdate::Event(EventPayload::ToolCallStarted {
+                    tool,
+                    subagent: Some(label),
+                    ..
+                }) if tool == "write_file" && label.starts_with("worker:") => {
+                    saw_worker_tool = true;
+                }
+                NativeRuntimeUpdate::Event(EventPayload::UsageUpdated { total_tokens, .. }) => {
+                    last_total_tokens = total_tokens;
+                }
+                NativeRuntimeUpdate::AuditFileChange(fc)
+                    if fc.path == "hello.txt" && fc.source == "worker:tool:write_file" =>
+                {
+                    saw_worker_audit = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_plan, "expected PlanUpdated event from orchestrator");
+        assert!(saw_worker_tool, "expected worker write_file timeline event");
+        assert!(saw_worker_audit, "expected worker AuditFileChange event");
+        // (120+40) + (80+30) + (90+15) + (180+20) = 575
+        assert_eq!(last_total_tokens, 575);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn audits_top_level_read_only_tools_diagnostics_and_normalizes_file_paths() {
+        let ws = std::env::temp_dir().join(format!("burl-native-audit-ro-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("notes.txt"), "secret-ish body line\n").unwrap();
+
+        let turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "ro_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json!({ "path": "notes.txt" }).to_string()
+                            }
+                        },
+                        {
+                            "id": "wr_1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json!({
+                                    "path": "./nested/out.txt",
+                                    "content": "hello normalized\n"
+                                }).to_string()
+                            }
+                        },
+                        {
+                            "id": "dg_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_diagnostics",
+                                "arguments": json!({ "path": "nested" }).to_string()
+                            }
+                        }
+                    ]
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 40 }
+        })
+        .to_string();
+        let turn2 = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "Done." } }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 10 }
+        })
+        .to_string();
+
+        let (base_url, _) = spawn_mock_http(vec![
+            (200, "application/json", turn1),
+            (200, "application/json", turn2),
+        ])
+        .await;
+        let routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url,
+            api_key: "test".into(),
+            model: "nemochonk".into(),
+        });
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Inspect, edit, and run diagnostics");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut saw_read_audit = false;
+        let mut saw_diag_audit = false;
+        let mut saw_normalized_file_audit = false;
+        while let Ok(upd) = rx.try_recv() {
+            match upd {
+                NativeRuntimeUpdate::AuditCommand(cmd) if cmd.tool_name == "read_file" => {
+                    assert_eq!(cmd.command, "read_file notes.txt");
+                    assert_eq!(cmd.exit_code, Some(0));
+                    // Raw file body must not be dumped into the audit ledger excerpt
+                    assert!(
+                        cmd.output_excerpt
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("[read_file:") && !e.contains("secret-ish")),
+                        "unexpected read_file audit excerpt: {:?}",
+                        cmd.output_excerpt
+                    );
+                    saw_read_audit = true;
+                }
+                NativeRuntimeUpdate::AuditCommand(cmd) if cmd.tool_name == "get_diagnostics" => {
+                    assert_eq!(cmd.command, "get_diagnostics nested");
+                    saw_diag_audit = true;
+                }
+                NativeRuntimeUpdate::AuditFileChange(fc)
+                    if fc.source == "tool:write_file" && fc.path == "nested/out.txt" =>
+                {
+                    saw_normalized_file_audit = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_read_audit, "expected top-level read_file AuditCommand");
+        assert!(saw_diag_audit, "expected get_diagnostics AuditCommand");
+        assert!(
+            saw_normalized_file_audit,
+            "expected normalized repo-relative path 'nested/out.txt' in AuditFileChange"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn audits_worker_read_only_tools_delegate_worker_and_preserves_partial_worker_tokens() {
+        let ws = std::env::temp_dir().join(format!("burl-native-wrk-audit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("src.txt"), "initial\n").unwrap();
+
+        let orch_turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Delegating.",
+                    "tool_calls": [{
+                        "id": "orch_1",
+                        "type": "function",
+                        "function": {
+                            "name": "delegate_worker",
+                            "arguments": json!({
+                                "task": "Inspect src.txt",
+                                "files": ["src.txt"]
+                            }).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        })
+        .to_string();
+        let orch_turn2 = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "Handled worker error." } }],
+            "usage": { "prompt_tokens": 150, "completion_tokens": 15 }
+        })
+        .to_string();
+
+        // Worker turn 1 calls read_file, then turn 2 fails with a non-retryable 400.
+        // Turn 1's tokens (75+25=100) must still be rolled up into UsageUpdated!
+        let worker_turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "w_ro_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json!({ "path": "src.txt" }).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 75, "completion_tokens": 25 }
+        })
+        .to_string();
+
+        let (orch_url, _) = spawn_mock_http(vec![
+            (200, "application/json", orch_turn1),
+            (200, "application/json", orch_turn2),
+        ])
+        .await;
+        let (worker_url, _) = spawn_mock_http(vec![
+            (200, "application/json", worker_turn1),
+            (400, "application/json", r#"{"error":{"message":"bad request"}}"#.into()),
+        ])
+        .await;
+
+        let mut routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: worker_url,
+            api_key: "test".into(),
+            model: "nemochonk".into(),
+        });
+        routing.max_retries = 0;
+        routing.orchestrator_provider = Some(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: orch_url,
+            api_key: "test".into(),
+            model: "orchestrator-pro".into(),
+        });
+
+        let (tx, mut rx) = mpsc::channel(128);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Inspect src.txt");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut saw_worker_read_audit = false;
+        let mut saw_delegate_audit = false;
+        let mut usage_totals = Vec::new();
+        while let Ok(upd) = rx.try_recv() {
+            match upd {
+                NativeRuntimeUpdate::AuditCommand(cmd) if cmd.tool_name == "worker:read_file" => {
+                    assert_eq!(cmd.command, "read_file src.txt");
+                    saw_worker_read_audit = true;
+                }
+                NativeRuntimeUpdate::AuditCommand(cmd) if cmd.tool_name == "delegate_worker" => {
+                    assert!(cmd.command.contains("Inspect src.txt"));
+                    assert_eq!(cmd.exit_code, Some(1));
+                    saw_delegate_audit = true;
+                }
+                NativeRuntimeUpdate::Event(EventPayload::UsageUpdated { total_tokens, .. }) => {
+                    usage_totals.push(total_tokens);
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_worker_read_audit, "expected worker:read_file AuditCommand");
+        assert!(saw_delegate_audit, "expected delegate_worker AuditCommand");
+        // Orch T1 (120) -> Worker T1 live (220) -> Orch T2 (385), preserving Worker T1 despite T2 error
+        assert_eq!(usage_totals, vec![120, 220, 385]);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn counts_tokens_across_openai_usage_variants_and_sse_without_usage() {
+        // 1. Unit tests for OpenAI-compatible usage extractor variants
+        assert_eq!(
+            extract_openai_usage_from_value(&json!({
+                "usage": { "input_tokens": 300, "output_tokens": 75 }
+            })),
+            (300, 75)
+        );
+        assert_eq!(
+            extract_openai_usage_from_value(&json!({
+                "usage": { "prompt_tokens": 200, "total_tokens": 260 }
+            })),
+            (200, 60)
+        );
+        assert_eq!(
+            extract_openai_usage_from_value(&json!({
+                "timings": { "prompt_n": 412, "predicted_n": 88 }
+            })),
+            (412, 88)
+        );
+        assert_eq!(
+            extract_openai_usage_from_value(&json!({
+                "prompt_eval_count": 510.0,
+                "eval_count": 90.0
+            })),
+            (510, 90)
+        );
+
+        // 2. End-to-end streaming SSE without any `usage` field (e.g. local vLLM/llama.cpp/Ollama
+        // ignoring `stream_options.include_usage`) falls back to non-zero token estimation.
+        let ws = std::env::temp_dir().join(format!("burl-native-sse-nousage-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse_no_usage = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking through the problem carefully...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Here is the final answer from nemochonk.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        let (base_url, _) =
+            spawn_mock_http(vec![(200, "text/event-stream", sse_no_usage)]).await;
+        let routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url,
+            api_key: "test".into(),
+            model: "nemochonk".into(),
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Explain how the audit trail works");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut seen_usage: Option<(u64, u64, u64)> = None;
+        while let Ok(upd) = rx.try_recv() {
+            if let NativeRuntimeUpdate::Event(EventPayload::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                ..
+            }) = upd
+            {
+                seen_usage = Some((input_tokens, output_tokens, total_tokens));
+            }
+        }
+
+        let (in_tok, out_tok, total_tok) =
+            seen_usage.expect("expected UsageUpdated even when SSE omits usage");
+        assert!(in_tok > 0, "expected estimated input_tokens > 0, got {in_tok}");
+        assert!(out_tok > 0, "expected estimated output_tokens > 0, got {out_tok}");
+        assert_eq!(total_tok, in_tok + out_tok);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn extracts_inline_think_tags_in_sse_json_and_worker_turns() {
+        // 1. Complete JSON helper handles <think>...</think>, <thought>...</thought>, and unopened </think>
+        let (txt, th) = split_inline_think_tags(
+            Some("<think>Plan step 1\nPlan step 2</think>\nFinal answer.".into()),
+            None,
+        );
+        assert_eq!(th.as_deref(), Some("Plan step 1\nPlan step 2"));
+        assert_eq!(txt.as_deref(), Some("Final answer."));
+
+        let (txt2, th2) = split_inline_think_tags(
+            Some("Template-prefilled reasoning\n</think>\nVisible reply.".into()),
+            None,
+        );
+        assert_eq!(th2.as_deref(), Some("Template-prefilled reasoning"));
+        assert_eq!(txt2.as_deref(), Some("Visible reply."));
+
+        // 2. Streaming SSE splits `<think>...</think>` even when tags cross chunk boundaries,
+        // emitting Thinking BEFORE the streamed assistant answer deltas without leaking `<think>` text!
+        let ws = std::env::temp_dir().join(format!("burl-native-think-tags-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let chunked_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"nk>Checking audit \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"trail</thi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"nk>\\nHere is \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"the answer.\"}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":30}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        let (base_url, _) =
+            spawn_mock_http(vec![(200, "text/event-stream", chunked_sse)]).await;
+        let routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url,
+            api_key: "test".into(),
+            model: "nemochonk".into(),
+        });
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (control, _app_rx) = test_control();
+        let job = test_job("Summarize findings");
+
+        run_native_job_with_routing(&job, ws.clone(), None, None, Some(routing), tx, control)
+            .await
+            .unwrap();
+
+        let mut order: Vec<&'static str> = Vec::new();
+        let mut thinking_texts = Vec::new();
+        let mut streamed_answer = String::new();
+        while let Ok(upd) = rx.try_recv() {
+            match upd {
+                NativeRuntimeUpdate::Event(EventPayload::Thinking { text }) => {
+                    order.push("thinking");
+                    thinking_texts.push(text);
+                }
+                NativeRuntimeUpdate::Event(EventPayload::AgentMessageDelta { delta, .. }) => {
+                    order.push("delta");
+                    streamed_answer.push_str(&delta);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(thinking_texts, vec!["Checking audit trail"]);
+        assert_eq!(streamed_answer, "Here is the answer.");
+        assert_eq!(
+            order.first().copied(),
+            Some("thinking"),
+            "expected Thinking event to precede streamed answer deltas: {order:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn resolves_llm_read_timeout_from_env_and_supports_disable() {
+        let mut env = std::collections::HashMap::new();
+        assert_eq!(
+            resolve_llm_read_timeout(&env),
+            Some(Duration::from_secs(DEFAULT_LLM_READ_TIMEOUT_SECS))
+        );
+
+        env.insert("BURL_LLM_TIMEOUT_SECS".into(), "900".into());
+        assert_eq!(resolve_llm_read_timeout(&env), Some(Duration::from_secs(900)));
+
+        env.insert("BURL_LLM_READ_TIMEOUT_SECS".into(), "0".into());
+        assert_eq!(resolve_llm_read_timeout(&env), None);
+
+        env.insert("BURL_LLM_READ_TIMEOUT_SECS".into(), "3".into());
+        assert_eq!(resolve_llm_read_timeout(&env), Some(Duration::from_secs(10)));
     }
 }

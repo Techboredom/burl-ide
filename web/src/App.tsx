@@ -212,6 +212,9 @@ function serverTemplateToLocal(t: UserJobTemplate): JobTemplate {
     model: t.model,
     max_turns: t.max_turns,
     max_cost_usd: t.max_cost_usd,
+    thinking_token_budget: t.thinking_token_budget,
+    orchestrator_model: t.orchestrator_model,
+    orchestrator_thinking_token_budget: t.orchestrator_thinking_token_budget,
     require_approval: t.require_approval,
     visibility: t.visibility,
   };
@@ -934,6 +937,9 @@ export function App() {
         model: tpl.model,
         max_turns: tpl.max_turns,
         max_cost_usd: tpl.max_cost_usd,
+        thinking_token_budget: tpl.thinking_token_budget,
+        orchestrator_model: tpl.orchestrator_model,
+        orchestrator_thinking_token_budget: tpl.orchestrator_thinking_token_budget,
         require_approval: tpl.require_approval,
         visibility: tpl.visibility ?? "shared",
       })
@@ -1050,6 +1056,9 @@ export function App() {
       visibility: job.visibility ?? "shared",
       maxTurns: job.max_turns ?? null,
       maxCostUsd: job.max_cost_usd ?? null,
+      thinkingTokenBudget: job.thinking_token_budget ?? null,
+      orchestratorModel: job.orchestrator_model ?? null,
+      orchestratorThinkingTokenBudget: job.orchestrator_thinking_token_budget ?? null,
       runnerTags: job.runner_tags ?? null,
       queueName: job.queue ?? null,
     });
@@ -2621,7 +2630,21 @@ export function App() {
                           Approval Gate
                         </span>
                       )}
-                      {(selectedJob.max_turns || selectedJob.max_cost_usd) && (
+                      {selectedJob.orchestrator_model &&
+                        !["off", "none"].includes(
+                          selectedJob.orchestrator_model.trim().toLowerCase()
+                        ) && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-200"
+                            title="Native Orchestrator-Worker mode active"
+                          >
+                            orch {selectedJob.orchestrator_model}
+                          </span>
+                        )}
+                      {(selectedJob.max_turns ||
+                        selectedJob.max_cost_usd ||
+                        selectedJob.thinking_token_budget ||
+                        selectedJob.orchestrator_thinking_token_budget) && (
                         <span
                           className="inline-flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-800/70 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
                           title="Configured job guardrails"
@@ -2631,6 +2654,12 @@ export function App() {
                             selectedJob.max_turns ? `${selectedJob.max_turns}t` : null,
                             selectedJob.max_cost_usd
                               ? `$${selectedJob.max_cost_usd.toFixed(2)}`
+                              : null,
+                            selectedJob.thinking_token_budget
+                              ? `${selectedJob.thinking_token_budget} think`
+                              : null,
+                            selectedJob.orchestrator_thinking_token_budget
+                              ? `${selectedJob.orchestrator_thinking_token_budget} orch-think`
                               : null,
                           ]
                             .filter(Boolean)

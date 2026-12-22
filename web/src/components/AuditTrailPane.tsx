@@ -159,18 +159,63 @@ function InlineUnifiedDiff({ diff }: { diff: string }) {
 }
 
 function SubAgentToolLabel({ toolName }: { toolName: string }) {
-  // Sub-agent inspection calls are recorded with a `subagent:<tool>` tool_name prefix.
-  if (!toolName.startsWith("subagent:")) {
-    return <span className="font-mono text-zinc-400">{toolName}</span>;
-  }
-  const bare = toolName.slice("subagent:".length);
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1.5">
-      <span className="inline-flex items-center gap-1 rounded border border-amber-700/60 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
-        <Bot className="h-2.5 w-2.5" />
-        sub-agent
+  // Sub-agent and worker calls are recorded with `subagent:<tool>` / `worker:<tool>` prefixes.
+  if (toolName.startsWith("subagent:")) {
+    const bare = toolName.slice("subagent:".length);
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 rounded border border-amber-700/60 bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+          <Bot className="h-2.5 w-2.5" />
+          sub-agent
+        </span>
+        <span className="font-mono text-zinc-300">{bare}</span>
       </span>
-      <span className="font-mono text-zinc-300">{bare}</span>
+    );
+  }
+  if (toolName.startsWith("worker:")) {
+    const bare = toolName.slice("worker:".length);
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 rounded border border-violet-700/60 bg-violet-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+          <Bot className="h-2.5 w-2.5" />
+          worker
+        </span>
+        <span className="font-mono text-zinc-300">{bare}</span>
+      </span>
+    );
+  }
+  if (toolName === "delegate_worker" || toolName === "spawn_subagent") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 rounded border border-sky-700/60 bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+          <Bot className="h-2.5 w-2.5" />
+          orchestrator
+        </span>
+        <span className="font-mono text-zinc-300">{toolName}</span>
+      </span>
+    );
+  }
+  return <span className="font-mono text-zinc-400">{toolName}</span>;
+}
+
+function FileSourceLabel({ source }: { source: string }) {
+  if (source.startsWith("worker:")) {
+    const bare = source.slice("worker:".length);
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 rounded border border-violet-700/60 bg-violet-950/60 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+          <Bot className="h-2.5 w-2.5" />
+          worker
+        </span>
+        <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+          {bare}
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+      {source}
     </span>
   );
 }
@@ -372,9 +417,7 @@ function FileChangeRow({
           </div>
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
-            <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-              {change.source}
-            </span>
+            <FileSourceLabel source={change.source} />
             {change.turn != null && <span className="font-mono">T{change.turn}</span>}
             {change.actor_name && (
               <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">

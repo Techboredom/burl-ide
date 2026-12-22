@@ -1782,6 +1782,17 @@ impl JobManager {
             }
             None => None,
         };
+        let orchestrator_model = match req
+            .orchestrator_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(m) => {
+                validate_model_name(&m)?;
+                Some(m)
+            }
+            None => None,
+        };
 
         let effective_default = self.effective_default_repo_path().await;
         let mut repo_path = req
@@ -1873,6 +1884,9 @@ impl JobManager {
             .max_cost_usd
             .filter(|&c| c > 0.0)
             .or(self.default_max_cost_usd);
+        let thinking_token_budget = req.thinking_token_budget.filter(|&b| b > 0);
+        let orchestrator_thinking_token_budget =
+            req.orchestrator_thinking_token_budget.filter(|&b| b > 0);
 
         let job = Job {
             id: Uuid::new_v4(),
@@ -1901,6 +1915,9 @@ impl JobManager {
             require_approval: req.require_approval,
             max_turns,
             max_cost_usd,
+            thinking_token_budget,
+            orchestrator_model,
+            orchestrator_thinking_token_budget,
             created_by: actor.user_id,
             created_by_name: Some(actor.display_name.clone()),
             visibility: req.visibility,
@@ -2242,6 +2259,9 @@ impl JobManager {
                 require_approval: req.require_approval,
                 max_turns: req.max_turns,
                 max_cost_usd: req.max_cost_usd,
+                thinking_token_budget: req.thinking_token_budget,
+                orchestrator_model: req.orchestrator_model.clone(),
+                orchestrator_thinking_token_budget: req.orchestrator_thinking_token_budget,
                 visibility: req.visibility,
                 project_id: req.project_id,
                 task_id: None,
@@ -3647,7 +3667,7 @@ impl JobManager {
 
         let routing_override = self
             .settings
-            .resolve_native_routing(job.model.as_deref())
+            .resolve_native_routing(job.model.as_deref(), job.orchestrator_model.as_deref())
             .await;
         let mcp_servers = self
             .settings
@@ -4886,6 +4906,9 @@ impl JobManager {
             require_approval: existing.require_approval,
             max_turns: existing.max_turns,
             max_cost_usd: existing.max_cost_usd,
+            thinking_token_budget: existing.thinking_token_budget,
+            orchestrator_model: existing.orchestrator_model,
+            orchestrator_thinking_token_budget: existing.orchestrator_thinking_token_budget,
             visibility: existing.visibility,
             project_id: existing.project_id,
             task_id: existing.task_id,

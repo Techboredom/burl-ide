@@ -1352,7 +1352,13 @@ function summarizeToolInput(input: unknown): string | undefined {
 
 function ThinkingCard({ text, time, seq }: { text: string; time: string; seq: number }) {
   const [open, setOpen] = useState(false);
-  const firstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "Reasoning…";
+  const rawFirstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "Reasoning…";
+  const cleaned = rawFirstLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*>]\s+/, "")
+    .replace(/^\*\*(.+?)\*\*:?\s*/, "$1")
+    .trim();
+  const firstLine = cleaned || rawFirstLine;
   const preview = firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine;
 
   return (

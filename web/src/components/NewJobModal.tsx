@@ -86,6 +86,10 @@ export function NewJobModal({
   const [commandOverride, setCommandOverride] = useState("");
   const [maxTurns, setMaxTurns] = useState("");
   const [maxCostUsd, setMaxCostUsd] = useState("");
+  const [thinkingTokenBudget, setThinkingTokenBudget] = useState("");
+  const [orchestratorModel, setOrchestratorModel] = useState("");
+  const [orchestratorThinkingBudget, setOrchestratorThinkingBudget] = useState("");
+  const [customOrchestratorOpen, setCustomOrchestratorOpen] = useState(false);
   const [requireApproval, setRequireApproval] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>("shared");
   const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
@@ -99,6 +103,8 @@ export function NewJobModal({
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
   const [nativeDefaultModel, setNativeDefaultModel] = useState<string | null>(null);
+  const [nativeDefaultOrchestratorModel, setNativeDefaultOrchestratorModel] = useState<string | null>(null);
+  const [nativeDefaultOrchestratorThinking, setNativeDefaultOrchestratorThinking] = useState<number | null>(null);
   const [customModelOpen, setCustomModelOpen] = useState(false);
   const [gitCreds, setGitCreds] = useState<GitCredentialPublic[]>([]);
   const [cloneOpen, setCloneOpen] = useState(false);
@@ -124,6 +130,14 @@ export function NewJobModal({
     setCustomModelOpen(false);
     setMaxTurns(tpl.max_turns ? String(tpl.max_turns) : "");
     setMaxCostUsd(tpl.max_cost_usd ? String(tpl.max_cost_usd) : "");
+    setThinkingTokenBudget(tpl.thinking_token_budget ? String(tpl.thinking_token_budget) : "");
+    setOrchestratorModel(tpl.orchestrator_model ?? "");
+    setCustomOrchestratorOpen(false);
+    setOrchestratorThinkingBudget(
+      tpl.orchestrator_thinking_token_budget
+        ? String(tpl.orchestrator_thinking_token_budget)
+        : ""
+    );
     setRequireApproval(Boolean(tpl.require_approval));
     setVisibility(tpl.visibility ?? "shared");
   };
@@ -169,6 +183,10 @@ export function NewJobModal({
       setCommandOverride("");
       setMaxTurns("");
       setMaxCostUsd("");
+      setThinkingTokenBudget("");
+      setOrchestratorModel("");
+      setCustomOrchestratorOpen(false);
+      setOrchestratorThinkingBudget("");
       setRequireApproval(false);
       setVisibility("shared");
       setRunnerTagsRaw("");
@@ -238,6 +256,19 @@ export function NewJobModal({
           ? String(initialDraft.maxCostUsd)
           : ""
       );
+      setThinkingTokenBudget(
+        initialDraft.thinkingTokenBudget !== undefined && initialDraft.thinkingTokenBudget !== null
+          ? String(initialDraft.thinkingTokenBudget)
+          : ""
+      );
+      setOrchestratorModel(initialDraft.orchestratorModel ?? "");
+      setCustomOrchestratorOpen(false);
+      setOrchestratorThinkingBudget(
+        initialDraft.orchestratorThinkingTokenBudget !== undefined &&
+          initialDraft.orchestratorThinkingTokenBudget !== null
+          ? String(initialDraft.orchestratorThinkingTokenBudget)
+          : ""
+      );
       setRunnerTagsRaw((initialDraft.runnerTags ?? []).join(", "));
       setQueueName(initialDraft.queueName ?? "");
       setError(null);
@@ -290,6 +321,10 @@ export function NewJobModal({
       setRunnerNodes(nodeList);
       const nativeRuntime = runtimeList.find((r) => r.kind === "native");
       setNativeDefaultModel(nativeRuntime?.default_model?.trim() || null);
+      setNativeDefaultOrchestratorModel(nativeRuntime?.orchestrator_model?.trim() || null);
+      setNativeDefaultOrchestratorThinking(
+        nativeRuntime?.orchestrator_thinking_token_budget ?? null
+      );
     });
     return () => {
       cancelled = true;
@@ -362,6 +397,12 @@ export function NewJobModal({
     const name = title.trim() || prompt.trim().split("\n")[0].slice(0, 40);
     const parsedTurns = maxTurns.trim() ? Number.parseInt(maxTurns.trim(), 10) : undefined;
     const parsedCost = maxCostUsd.trim() ? Number.parseFloat(maxCostUsd.trim()) : undefined;
+    const parsedThinking = thinkingTokenBudget.trim()
+      ? Number.parseInt(thinkingTokenBudget.trim(), 10)
+      : undefined;
+    const parsedOrchThinking = orchestratorThinkingBudget.trim()
+      ? Number.parseInt(orchestratorThinkingBudget.trim(), 10)
+      : undefined;
     onSaveTemplate({
       name,
       agent,
@@ -369,6 +410,13 @@ export function NewJobModal({
       model: model.trim() || undefined,
       max_turns: parsedTurns && parsedTurns > 0 ? parsedTurns : undefined,
       max_cost_usd: parsedCost && parsedCost > 0 ? parsedCost : undefined,
+      thinking_token_budget: parsedThinking && parsedThinking > 0 ? parsedThinking : undefined,
+      orchestrator_model:
+        agent === "native" && orchestratorModel.trim() ? orchestratorModel.trim() : undefined,
+      orchestrator_thinking_token_budget:
+        agent === "native" && parsedOrchThinking && parsedOrchThinking > 0
+          ? parsedOrchThinking
+          : undefined,
       require_approval: supportsHitl ? requireApproval : false,
       visibility,
     });
@@ -394,6 +442,29 @@ export function NewJobModal({
     const parsedCost = maxCostUsd.trim() ? Number.parseFloat(maxCostUsd.trim()) : undefined;
     if (parsedCost !== undefined && (!Number.isFinite(parsedCost) || parsedCost <= 0)) {
       setError("Max Cost must be a positive USD amount.");
+      return;
+    }
+
+    const parsedThinking = thinkingTokenBudget.trim()
+      ? Number.parseInt(thinkingTokenBudget.trim(), 10)
+      : undefined;
+    if (
+      parsedThinking !== undefined &&
+      (!Number.isFinite(parsedThinking) || parsedThinking <= 0)
+    ) {
+      setError("Thinking Token Budget must be a positive integer.");
+      return;
+    }
+
+    const parsedOrchThinking = orchestratorThinkingBudget.trim()
+      ? Number.parseInt(orchestratorThinkingBudget.trim(), 10)
+      : undefined;
+    if (
+      agent === "native" &&
+      parsedOrchThinking !== undefined &&
+      (!Number.isFinite(parsedOrchThinking) || parsedOrchThinking <= 0)
+    ) {
+      setError("Orchestrator Thinking Token Budget must be a positive integer.");
       return;
     }
 
@@ -423,6 +494,11 @@ export function NewJobModal({
         require_approval: supportsHitl ? requireApproval : false,
         max_turns: parsedTurns,
         max_cost_usd: parsedCost,
+        thinking_token_budget: parsedThinking,
+        orchestrator_model:
+          agent === "native" && orchestratorModel.trim() ? orchestratorModel.trim() : undefined,
+        orchestrator_thinking_token_budget:
+          agent === "native" ? parsedOrchThinking : undefined,
         visibility,
         project_id: projectId || undefined,
         task_id: projectId && taskId ? taskId : undefined,
@@ -434,6 +510,10 @@ export function NewJobModal({
       setCommandOverride("");
       setMaxTurns("");
       setMaxCostUsd("");
+      setThinkingTokenBudget("");
+      setOrchestratorModel("");
+      setCustomOrchestratorOpen(false);
+      setOrchestratorThinkingBudget("");
       setRunnerTagsRaw("");
       setQueueName("");
       setRequireApproval(false);
@@ -501,6 +581,44 @@ export function NewJobModal({
     agent === "native"
       ? discoveredModels[0]?.qualified_id ?? "ollama/qwen2.5-coder or claude-sonnet-4"
       : "default";
+
+  const orchDisabled =
+    orchestratorModel.trim().toLowerCase() === "off" ||
+    orchestratorModel.trim().toLowerCase() === "none";
+  const orchInList = discoveredModels.some((m) => m.qualified_id === orchestratorModel);
+  const orchMatchesDefault =
+    nativeDefaultOrchestratorModel !== null &&
+    orchestratorModel === nativeDefaultOrchestratorModel;
+  const customOrchActive =
+    customOrchestratorOpen ||
+    (!!orchestratorModel && !orchDisabled && !orchInList && !orchMatchesDefault);
+  const orchSelectValue = customOrchActive
+    ? "__custom__"
+    : orchestratorModel === ""
+      ? "__auto__"
+      : orchDisabled
+        ? "off"
+        : orchestratorModel;
+  const orchestratorActive =
+    agent === "native" &&
+    !orchDisabled &&
+    (orchestratorModel.trim() !== "" || nativeDefaultOrchestratorModel !== null);
+
+  const handleOrchestratorSelect = (value: string) => {
+    if (value === "__auto__") {
+      setOrchestratorModel("");
+      setCustomOrchestratorOpen(false);
+    } else if (value === "off") {
+      setOrchestratorModel("off");
+      setCustomOrchestratorOpen(false);
+    } else if (value === "__custom__") {
+      if (orchDisabled) setOrchestratorModel("");
+      setCustomOrchestratorOpen(true);
+    } else {
+      setCustomOrchestratorOpen(false);
+      setOrchestratorModel(value);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
@@ -842,7 +960,7 @@ export function NewJobModal({
                   htmlFor="new-job-model"
                   className="mb-1 block text-xs font-medium text-zinc-400"
                 >
-                  Model{" "}
+                  {orchestratorActive ? "Worker Model" : "Model"}{" "}
                   {agent === "native" ? (
                     <span className="text-zinc-600">
                       ({discoveredModels.length > 0 ? `${discoveredModels.length} live` : "optional"}
@@ -925,11 +1043,91 @@ export function NewJobModal({
             )}
           </div>
 
-          {/* Turn & Cost Budgets */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {/* Native Orchestrator-Worker Mode (optional) */}
+          {agent === "native" && (
+            <div className="rounded-lg border border-violet-500/25 bg-violet-950/15 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="new-job-orchestrator"
+                  className="text-xs font-medium text-violet-200"
+                >
+                  Orchestrator Model{" "}
+                  <span className="font-normal text-zinc-400">
+                    (optional · plans, delegates coding to worker &amp; reviews diffs)
+                  </span>
+                </label>
+                {orchestratorActive && (
+                  <span className="rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-200">
+                    Orchestrator → Worker
+                  </span>
+                )}
+              </div>
+              <div
+                className={`grid grid-cols-1 gap-3 ${
+                  orchestratorActive ? "sm:grid-cols-3" : ""
+                }`}
+              >
+                <div className={orchestratorActive ? "sm:col-span-2" : ""}>
+                  <select
+                    id="new-job-orchestrator"
+                    value={orchSelectValue}
+                    onChange={(e) => handleOrchestratorSelect(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-violet-500/70 focus:outline-none"
+                  >
+                    {nativeDefaultOrchestratorModel ? (
+                      <>
+                        <option value="__auto__">
+                          {"● "}Server default · {nativeDefaultOrchestratorModel}
+                        </option>
+                        <option value="off">Off (single-model mode)</option>
+                      </>
+                    ) : (
+                      <option value="__auto__">Off (single-model mode)</option>
+                    )}
+                    {discoveredModels.map((m) => (
+                      <option key={`orch-${m.provider_id}-${m.id}`} value={m.qualified_id}>
+                        {m.provider_name} · {m.id}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom orchestrator model…</option>
+                  </select>
+                  {customOrchActive && (
+                    <input
+                      type="text"
+                      value={orchestratorModel}
+                      onChange={(e) => setOrchestratorModel(e.target.value)}
+                      placeholder="e.g. anthropic/claude-opus-4 or vllm/..."
+                      className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-violet-500/70 focus:outline-none"
+                    />
+                  )}
+                </div>
+                {orchestratorActive && (
+                  <div>
+                    <input
+                      type="number"
+                      min={1}
+                      step={256}
+                      value={orchestratorThinkingBudget}
+                      onChange={(e) => setOrchestratorThinkingBudget(e.target.value)}
+                      placeholder={
+                        nativeDefaultOrchestratorThinking
+                          ? `Orch think: ${nativeDefaultOrchestratorThinking}`
+                          : "Orch think tok (optional)"
+                      }
+                      title="Optional per-turn thinking token budget for the Orchestrator model (inherits Worker Thinking Tokens if blank)"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-violet-500/70 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Turn, Cost & Thinking Budgets */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-zinc-400">
-                Max Turns <span className="text-zinc-600">(optional guardrail)</span>
+                Max Turns <span className="text-zinc-600">(optional)</span>
               </label>
               <input
                 type="number"
@@ -938,14 +1136,14 @@ export function NewJobModal({
                 value={maxTurns}
                 onChange={(e) => setMaxTurns(e.target.value)}
                 placeholder={
-                  defaultMaxTurns ? `Server default: ${defaultMaxTurns}` : "Unlimited (optional)"
+                  defaultMaxTurns ? `Server default: ${defaultMaxTurns}` : "Unlimited"
                 }
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-zinc-400">
-                Max Cost USD <span className="text-zinc-600">(optional guardrail)</span>
+                Max Cost USD <span className="text-zinc-600">(optional)</span>
               </label>
               <input
                 type="number"
@@ -956,6 +1154,23 @@ export function NewJobModal({
                 placeholder={
                   defaultMaxCostUsd ? `Server default: $${defaultMaxCostUsd.toFixed(2)}` : "e.g. 2.00"
                 }
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label
+                className="mb-1 block text-xs font-medium text-zinc-400"
+                title="Per-turn reasoning/thinking token cap sent to vLLM / Anthropic / Claude Code"
+              >
+                Thinking Tokens <span className="text-zinc-600">(optional)</span>
+              </label>
+              <input
+                type="number"
+                min={1}
+                step={256}
+                value={thinkingTokenBudget}
+                onChange={(e) => setThinkingTokenBudget(e.target.value)}
+                placeholder="Uncapped (e.g. 8192)"
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
               />
             </div>

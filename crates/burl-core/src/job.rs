@@ -233,6 +233,12 @@ pub struct Job {
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_name: Option<String>,
@@ -271,6 +277,12 @@ pub struct CreateJobRequest {
     pub max_turns: Option<u32>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     pub visibility: JobVisibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +373,12 @@ pub struct CreateComparisonRequest {
     pub max_turns: Option<u32>,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     pub visibility: JobVisibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]

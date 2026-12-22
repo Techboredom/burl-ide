@@ -761,6 +761,9 @@ export const api = {
     require_approval?: boolean;
     max_turns?: number | null;
     max_cost_usd?: number | null;
+    thinking_token_budget?: number | null;
+    orchestrator_model?: string | null;
+    orchestrator_thinking_token_budget?: number | null;
     visibility?: "shared" | "private";
   }): Promise<UserJobTemplate> => {
     const res = await apiFetch<{ template: UserJobTemplate }>("/api/v1/me/templates", {

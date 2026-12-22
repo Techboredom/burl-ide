@@ -42,6 +42,12 @@ export interface SuggestedJobDraft {
   maxTurns?: number | null;
   /** Carried over when re-running a failed/edited job (max USD). */
   maxCostUsd?: number | null;
+  /** Carried over when re-running a failed/edited job (per-turn thinking token budget). */
+  thinkingTokenBudget?: number | null;
+  /** Carried over when re-running a failed/edited job (Native orchestrator model). */
+  orchestratorModel?: string | null;
+  /** Carried over when re-running a failed/edited job (orchestrator thinking token budget). */
+  orchestratorThinkingTokenBudget?: number | null;
   /** Carried over when re-running a failed/edited job (runner tags). */
   runnerTags?: string[] | null;
   /** Carried over when re-running a failed/edited job (queue name). */
@@ -166,6 +172,9 @@ export function SuggestedActionsPanel({
       model: job.model ?? null,
       requireApproval: job.require_approval,
       visibility: job.visibility ?? "shared",
+      thinkingTokenBudget: job.thinking_token_budget ?? null,
+      orchestratorModel: job.orchestrator_model ?? null,
+      orchestratorThinkingTokenBudget: job.orchestrator_thinking_token_budget ?? null,
     };
   };
 
@@ -198,6 +207,9 @@ export function SuggestedActionsPanel({
           prompt: draft.prompt,
           base_branch: draft.baseBranch ?? undefined,
           require_approval: draft.requireApproval,
+          thinking_token_budget: draft.thinkingTokenBudget ?? undefined,
+          orchestrator_model: draft.orchestratorModel ?? undefined,
+          orchestrator_thinking_token_budget: draft.orchestratorThinkingTokenBudget ?? undefined,
           visibility: draft.visibility,
         });
         createdJob = res.job;
@@ -213,6 +225,9 @@ export function SuggestedActionsPanel({
           base_branch: draft.baseBranch ?? undefined,
           project_id: selectedProject ? selectedProject.id : undefined,
           require_approval: draft.requireApproval,
+          thinking_token_budget: draft.thinkingTokenBudget ?? undefined,
+          orchestrator_model: draft.orchestratorModel ?? undefined,
+          orchestrator_thinking_token_budget: draft.orchestratorThinkingTokenBudget ?? undefined,
           visibility: draft.visibility,
         };
         createdJob = await api.createJob(req);

@@ -339,7 +339,8 @@ impl PostgresStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval, max_turns, max_cost_usd,
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             ) VALUES (
@@ -347,9 +348,9 @@ impl PostgresStore {
                 $7, $8, $9, $10,
                 $11, $12, $13, $14, $15,
                 $16, $17, $18, $19, $20,
-                $21, $22, $23, $24,
-                $25, $26, $27, $28, $29,
-                $30, $31, $32, $33, $34, $35
+                $21, $22, $23, $24, $25,
+                $26, $27, $28, $29, $30,
+                $31, $32, $33, $34, $35, $36, $37, $38
             )
             "#,
         )
@@ -377,6 +378,9 @@ impl PostgresStore {
         .bind(job.require_approval)
         .bind(job.max_turns.map(|v| v as i32))
         .bind(job.max_cost_usd)
+        .bind(job.thinking_token_budget.map(|v| v as i32))
+        .bind(&job.orchestrator_model)
+        .bind(job.orchestrator_thinking_token_budget.map(|v| v as i32))
         .bind(job.created_by.map(|u| u.to_string()))
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
@@ -406,7 +410,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -430,7 +435,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -453,7 +459,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -478,7 +485,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -503,7 +511,8 @@ impl PostgresStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1046,6 +1055,18 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
     let has_checkpoint: bool = row.get("has_checkpoint");
     let require_approval: bool = row.get("require_approval");
     let max_turns: Option<i32> = row.get("max_turns");
+    let thinking_token_budget: Option<i32> = row
+        .try_get::<Option<i32>, _>("thinking_token_budget")
+        .ok()
+        .flatten();
+    let orchestrator_model: Option<String> = row
+        .try_get::<Option<String>, _>("orchestrator_model")
+        .ok()
+        .flatten();
+    let orchestrator_thinking_token_budget: Option<i32> = row
+        .try_get::<Option<i32>, _>("orchestrator_thinking_token_budget")
+        .ok()
+        .flatten();
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -1078,6 +1099,10 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
         require_approval,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        thinking_token_budget: thinking_token_budget.and_then(|v| u32::try_from(v).ok()),
+        orchestrator_model,
+        orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
+            .and_then(|v| u32::try_from(v).ok()),
         created_by: row
             .try_get::<Option<String>, _>("created_by")
             .ok()

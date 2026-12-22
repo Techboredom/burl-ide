@@ -820,6 +820,9 @@ pub(super) struct UpsertTemplateRequest {
     require_approval: bool,
     max_turns: Option<u32>,
     max_cost_usd: Option<f64>,
+    thinking_token_budget: Option<u32>,
+    orchestrator_model: Option<String>,
+    orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     visibility: JobVisibility,
 }
@@ -869,6 +872,16 @@ pub(super) async fn upsert_my_template(
         require_approval: req.require_approval,
         max_turns: req.max_turns,
         max_cost_usd: req.max_cost_usd,
+        thinking_token_budget: req.thinking_token_budget.filter(|&b| b > 0),
+        orchestrator_model: req
+            .orchestrator_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        orchestrator_thinking_token_budget: req
+            .orchestrator_thinking_token_budget
+            .filter(|&b| b > 0),
         visibility: req.visibility,
         created_at: now,
         updated_at: now,

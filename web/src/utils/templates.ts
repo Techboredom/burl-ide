@@ -9,6 +9,9 @@ export interface JobTemplate {
   model?: string | null;
   max_turns?: number | null;
   max_cost_usd?: number | null;
+  thinking_token_budget?: number | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   require_approval?: boolean;
   visibility?: JobVisibility;
 }

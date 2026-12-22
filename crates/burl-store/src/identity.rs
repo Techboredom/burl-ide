@@ -196,6 +196,18 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
     let visibility_str: String = row.get("visibility");
     let require_approval: i64 = row.get("require_approval");
     let max_turns: Option<i64> = row.get("max_turns");
+    let thinking_token_budget: Option<i64> = row
+        .try_get::<Option<i64>, _>("thinking_token_budget")
+        .ok()
+        .flatten();
+    let orchestrator_model: Option<String> = row
+        .try_get::<Option<String>, _>("orchestrator_model")
+        .ok()
+        .flatten();
+    let orchestrator_thinking_token_budget: Option<i64> = row
+        .try_get::<Option<i64>, _>("orchestrator_thinking_token_budget")
+        .ok()
+        .flatten();
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -209,6 +221,10 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
         require_approval: require_approval != 0,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        thinking_token_budget: thinking_token_budget.and_then(|v| u32::try_from(v).ok()),
+        orchestrator_model,
+        orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
+            .and_then(|v| u32::try_from(v).ok()),
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -221,6 +237,18 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
     let visibility_str: String = row.get("visibility");
     let require_approval: bool = row.get("require_approval");
     let max_turns: Option<i32> = row.get("max_turns");
+    let thinking_token_budget: Option<i32> = row
+        .try_get::<Option<i32>, _>("thinking_token_budget")
+        .ok()
+        .flatten();
+    let orchestrator_model: Option<String> = row
+        .try_get::<Option<String>, _>("orchestrator_model")
+        .ok()
+        .flatten();
+    let orchestrator_thinking_token_budget: Option<i32> = row
+        .try_get::<Option<i32>, _>("orchestrator_thinking_token_budget")
+        .ok()
+        .flatten();
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -234,6 +262,10 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
         require_approval,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        thinking_token_budget: thinking_token_budget.and_then(|v| u32::try_from(v).ok()),
+        orchestrator_model,
+        orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
+            .and_then(|v| u32::try_from(v).ok()),
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -1080,8 +1112,9 @@ pub async fn sqlite_upsert_user_template(
         r#"
         INSERT INTO user_templates (
             id, user_id, name, description, agent, prompt, model,
-            require_approval, max_turns, max_cost_usd, visibility, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            require_approval, max_turns, max_cost_usd, thinking_token_budget,
+            orchestrator_model, orchestrator_thinking_token_budget, visibility, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
         ON CONFLICT(user_id, id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
@@ -1091,6 +1124,9 @@ pub async fn sqlite_upsert_user_template(
             require_approval = excluded.require_approval,
             max_turns = excluded.max_turns,
             max_cost_usd = excluded.max_cost_usd,
+            thinking_token_budget = excluded.thinking_token_budget,
+            orchestrator_model = excluded.orchestrator_model,
+            orchestrator_thinking_token_budget = excluded.orchestrator_thinking_token_budget,
             visibility = excluded.visibility,
             updated_at = excluded.updated_at
         "#,
@@ -1105,6 +1141,9 @@ pub async fn sqlite_upsert_user_template(
     .bind(if tpl.require_approval { 1_i64 } else { 0_i64 })
     .bind(tpl.max_turns.map(|v| v as i64))
     .bind(tpl.max_cost_usd)
+    .bind(tpl.thinking_token_budget.map(|v| v as i64))
+    .bind(&tpl.orchestrator_model)
+    .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i64))
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())
@@ -1977,8 +2016,9 @@ pub async fn pg_upsert_user_template(
         r#"
         INSERT INTO user_templates (
             id, user_id, name, description, agent, prompt, model,
-            require_approval, max_turns, max_cost_usd, visibility, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            require_approval, max_turns, max_cost_usd, thinking_token_budget,
+            orchestrator_model, orchestrator_thinking_token_budget, visibility, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         ON CONFLICT (user_id, id) DO UPDATE SET
             name = EXCLUDED.name,
             description = EXCLUDED.description,
@@ -1988,6 +2028,9 @@ pub async fn pg_upsert_user_template(
             require_approval = EXCLUDED.require_approval,
             max_turns = EXCLUDED.max_turns,
             max_cost_usd = EXCLUDED.max_cost_usd,
+            thinking_token_budget = EXCLUDED.thinking_token_budget,
+            orchestrator_model = EXCLUDED.orchestrator_model,
+            orchestrator_thinking_token_budget = EXCLUDED.orchestrator_thinking_token_budget,
             visibility = EXCLUDED.visibility,
             updated_at = EXCLUDED.updated_at
         "#,
@@ -2002,6 +2045,9 @@ pub async fn pg_upsert_user_template(
     .bind(tpl.require_approval)
     .bind(tpl.max_turns.map(|v| v as i32))
     .bind(tpl.max_cost_usd)
+    .bind(tpl.thinking_token_budget.map(|v| v as i32))
+    .bind(&tpl.orchestrator_model)
+    .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i32))
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())

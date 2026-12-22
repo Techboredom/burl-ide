@@ -1413,7 +1413,8 @@ impl SqliteStore {
                 worktree_branch, workspace_path, command_override, model,
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
-                estimated_cost_usd, require_approval, max_turns, max_cost_usd,
+                estimated_cost_usd, require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             ) VALUES (
@@ -1421,9 +1422,9 @@ impl SqliteStore {
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29,
-                ?30, ?31, ?32, ?33, ?34, ?35
+                ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30,
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
             )
             "#,
         )
@@ -1451,6 +1452,9 @@ impl SqliteStore {
         .bind(if job.require_approval { 1_i64 } else { 0_i64 })
         .bind(job.max_turns.map(|v| v as i64))
         .bind(job.max_cost_usd)
+        .bind(job.thinking_token_budget.map(|v| v as i64))
+        .bind(&job.orchestrator_model)
+        .bind(job.orchestrator_thinking_token_budget.map(|v| v as i64))
         .bind(job.created_by.map(|u| u.to_string()))
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
@@ -1478,7 +1482,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1502,7 +1507,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1525,7 +1531,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1550,7 +1557,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1575,7 +1583,8 @@ impl SqliteStore {
                 status, exit_code, error_message, created_at, started_at,
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
-                require_approval, max_turns, max_cost_usd,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -2103,6 +2112,18 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
     let has_checkpoint: i64 = row.get("has_checkpoint");
     let require_approval: i64 = row.get("require_approval");
     let max_turns: Option<i64> = row.get("max_turns");
+    let thinking_token_budget: Option<i64> = row
+        .try_get::<Option<i64>, _>("thinking_token_budget")
+        .ok()
+        .flatten();
+    let orchestrator_model: Option<String> = row
+        .try_get::<Option<String>, _>("orchestrator_model")
+        .ok()
+        .flatten();
+    let orchestrator_thinking_token_budget: Option<i64> = row
+        .try_get::<Option<i64>, _>("orchestrator_thinking_token_budget")
+        .ok()
+        .flatten();
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -2135,6 +2156,10 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         require_approval: require_approval != 0,
         max_turns: max_turns.and_then(|v| u32::try_from(v).ok()),
         max_cost_usd: row.get("max_cost_usd"),
+        thinking_token_budget: thinking_token_budget.and_then(|v| u32::try_from(v).ok()),
+        orchestrator_model,
+        orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
+            .and_then(|v| u32::try_from(v).ok()),
         created_by: row
             .try_get::<Option<String>, _>("created_by")
             .ok()
@@ -2256,6 +2281,9 @@ mod tests {
             require_approval: false,
             max_turns: None,
             max_cost_usd: None,
+            thinking_token_budget: None,
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
@@ -2665,6 +2693,9 @@ mod tests {
             require_approval: true,
             max_turns: Some(15),
             max_cost_usd: Some(2.0),
+            thinking_token_budget: Some(8196),
+            orchestrator_model: Some("anthropic/claude-opus-4".into()),
+            orchestrator_thinking_token_budget: Some(16384),
             visibility: JobVisibility::Private,
             created_at: now,
             updated_at: now,
@@ -2673,6 +2704,12 @@ mod tests {
         let tpls = store.list_user_templates(alice.id).await.unwrap();
         assert_eq!(tpls.len(), 1);
         assert_eq!(tpls[0].visibility, JobVisibility::Private);
+        assert_eq!(tpls[0].thinking_token_budget, Some(8196));
+        assert_eq!(
+            tpls[0].orchestrator_model.as_deref(),
+            Some("anthropic/claude-opus-4")
+        );
+        assert_eq!(tpls[0].orchestrator_thinking_token_budget, Some(16384));
         assert!(store.delete_user_template(alice.id, "tpl-1").await.unwrap());
         assert!(store.list_user_templates(alice.id).await.unwrap().is_empty());
 
@@ -3241,6 +3278,9 @@ steps:
         let mut job = make_job(JobStatus::Queued, Utc::now(), None);
         job.runner_tags = vec!["gpu".into(), "linux".into()];
         job.queue = Some("gpu".into());
+        job.thinking_token_budget = Some(8192);
+        job.orchestrator_model = Some("anthropic/claude-opus-4".into());
+        job.orchestrator_thinking_token_budget = Some(16384);
         store.create_job(&job).await.unwrap();
         store
             .set_job_assigned_node(job.id, Some(node_id), Some("gpu-box-01"))
@@ -3249,6 +3289,12 @@ steps:
         let loaded = store.get_job(job.id).await.unwrap().unwrap();
         assert_eq!(loaded.runner_tags, vec!["gpu", "linux"]);
         assert_eq!(loaded.queue.as_deref(), Some("gpu"));
+        assert_eq!(loaded.thinking_token_budget, Some(8192));
+        assert_eq!(
+            loaded.orchestrator_model.as_deref(),
+            Some("anthropic/claude-opus-4")
+        );
+        assert_eq!(loaded.orchestrator_thinking_token_budget, Some(16384));
         assert_eq!(loaded.assigned_node_id, Some(node_id));
         assert_eq!(loaded.assigned_node_name.as_deref(), Some("gpu-box-01"));
 

@@ -210,6 +210,8 @@ export function SettingsDrawer({
   const [selectedRuntime, setSelectedRuntime] = useState<AgentKind>("opencode");
   const [rtBinary, setRtBinary] = useState("");
   const [rtModel, setRtModel] = useState("");
+  const [rtOrchestratorModel, setRtOrchestratorModel] = useState("");
+  const [rtOrchestratorThinking, setRtOrchestratorThinking] = useState("");
   const [rtArgs, setRtArgs] = useState("");
   const [rtEnvText, setRtEnvText] = useState("");
   const [rtNewSecretsText, setRtNewSecretsText] = useState("");
@@ -262,6 +264,12 @@ export function SettingsDrawer({
       const cfg = list.find((r) => r.kind === kind);
       setRtBinary(cfg?.binary_path ?? "");
       setRtModel(cfg?.default_model ?? "");
+      setRtOrchestratorModel(cfg?.orchestrator_model ?? "");
+      setRtOrchestratorThinking(
+        cfg?.orchestrator_thinking_token_budget
+          ? String(cfg.orchestrator_thinking_token_budget)
+          : ""
+      );
       setRtArgs((cfg?.extra_args ?? []).join(" "));
       setRtEnvText(formatKeyValueLines(cfg?.env_vars ?? {}));
       setRtSecretKeys(cfg?.secret_env_keys ?? []);
@@ -506,9 +514,25 @@ export function SettingsDrawer({
     setRtErr(null);
     setRtMsg(null);
     try {
+      const parsedOrchThinking = rtOrchestratorThinking.trim()
+        ? Number.parseInt(rtOrchestratorThinking.trim(), 10)
+        : null;
+      if (
+        selectedRuntime === "native" &&
+        parsedOrchThinking !== null &&
+        (!Number.isFinite(parsedOrchThinking) || parsedOrchThinking <= 0)
+      ) {
+        setRtErr("Orchestrator Thinking Tokens must be a positive integer.");
+        setRtSaving(false);
+        return;
+      }
       await api.upsertRuntime(selectedRuntime, {
         binary_path: rtBinary.trim() || null,
         default_model: rtModel.trim() || null,
+        orchestrator_model:
+          selectedRuntime === "native" ? rtOrchestratorModel.trim() || null : null,
+        orchestrator_thinking_token_budget:
+          selectedRuntime === "native" ? parsedOrchThinking : null,
         extra_args: parseExtraArgs(rtArgs),
         env_vars: parseKeyValueLines(rtEnvText),
         secret_env_vars: parseKeyValueLines(rtNewSecretsText),
@@ -1093,6 +1117,14 @@ export function SettingsDrawer({
                               <span className="text-amber-300/90">{tpl.agent}</span>
                               {tpl.max_turns && <span>· {tpl.max_turns}t</span>}
                               {tpl.max_cost_usd && <span>· ${tpl.max_cost_usd.toFixed(2)}</span>}
+                              {tpl.thinking_token_budget && (
+                                <span>· {tpl.thinking_token_budget} think</span>
+                              )}
+                              {tpl.orchestrator_model && (
+                                <span className="text-violet-300">
+                                  · orch: {tpl.orchestrator_model}
+                                </span>
+                              )}
                               {tpl.require_approval && <span>· approval gate</span>}
                             </div>
                           </div>
@@ -1490,6 +1522,7 @@ export function SettingsDrawer({
                         r.kind === kind &&
                         (r.binary_path ||
                           r.default_model ||
+                          r.orchestrator_model ||
                           r.extra_args.length > 0 ||
                           Object.keys(r.env_vars).length > 0 ||
                           r.secret_env_keys.length > 0)
@@ -1528,7 +1561,9 @@ export function SettingsDrawer({
                       />
                     </label>
                     <label className="block space-y-1">
-                      <span className="text-[11px] text-zinc-400">Default Model</span>
+                      <span className="text-[11px] text-zinc-400">
+                        {selectedRuntime === "native" ? "Default Worker / Primary Model" : "Default Model"}
+                      </span>
                       <input
                         type="text"
                         value={rtModel}
@@ -1538,6 +1573,49 @@ export function SettingsDrawer({
                       />
                     </label>
                   </div>
+
+                  {selectedRuntime === "native" && (
+                    <div className="rounded-lg border border-violet-500/25 bg-violet-950/15 p-3 space-y-2">
+                      <div>
+                        <div className="text-[11px] font-semibold text-violet-200">
+                          Orchestrator-Worker Mode (Optional)
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-zinc-400">
+                          When set, the orchestrator plans, updates the live plan, delegates coding
+                          subtasks (<code className="text-zinc-300">delegate_worker</code>) to the
+                          worker model above, and reviews diffs/tests before finishing.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-zinc-400">
+                            Default Orchestrator Model
+                          </span>
+                          <input
+                            type="text"
+                            value={rtOrchestratorModel}
+                            onChange={(e) => setRtOrchestratorModel(e.target.value)}
+                            placeholder="Disabled (e.g. anthropic/claude-opus-4)"
+                            className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-violet-500/70 focus:outline-none"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-zinc-400">
+                            Orchestrator Thinking Tokens
+                          </span>
+                          <input
+                            type="number"
+                            min={1}
+                            step={256}
+                            value={rtOrchestratorThinking}
+                            onChange={(e) => setRtOrchestratorThinking(e.target.value)}
+                            placeholder="Uncapped / inherit (e.g. 16384)"
+                            className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-violet-500/70 focus:outline-none"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
 
                   <label className="block space-y-1">
                     <span className="text-[11px] text-zinc-400">
@@ -1562,6 +1640,7 @@ export function SettingsDrawer({
                         <code className="text-zinc-300">BURL_LLM_FALLBACK_MODELS</code>,{" "}
                         <code className="text-zinc-300">BURL_LLM_FAST_MODEL</code> (sub-agents &amp;
                         compaction),{" "}
+                        <code className="text-zinc-300">BURL_LLM_ORCHESTRATOR_MODEL</code>,{" "}
                         <code className="text-zinc-300">BURL_AGENT_PROFILE</code>{" "}
                         (default/reviewer/researcher/minimal), and{" "}
                         <code className="text-zinc-300">BURL_NATIVE_COMPACT_TOKENS</code>.

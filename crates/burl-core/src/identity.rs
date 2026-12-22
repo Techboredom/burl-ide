@@ -330,6 +330,12 @@ pub struct UserJobTemplate {
     pub max_turns: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     pub visibility: JobVisibility,
     pub created_at: DateTime<Utc>,

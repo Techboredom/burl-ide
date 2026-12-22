@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 15;
+pub const LATEST_SCHEMA_VERSION: i64 = 17;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -1035,6 +1035,109 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         );
     }
 
+    if !applied.contains(&16) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 16 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("thinking_token_budget") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN thinking_token_budget INTEGER")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 16 (jobs.thinking_token_budget) failed: {e}"
+                    ))
+                })?;
+        }
+        let tpl_cols = sqlite_table_columns(&mut tx, "user_templates").await?;
+        if !tpl_cols.contains("thinking_token_budget") {
+            sqlx::query("ALTER TABLE user_templates ADD COLUMN thinking_token_budget INTEGER")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 16 (user_templates.thinking_token_budget) failed: {e}"
+                    ))
+                })?;
+        }
+
+        record_sqlite_migration(&mut tx, 16, "0016_thinking_token_budget").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 16 failed: {e}")))?;
+        info!(
+            version = 16,
+            name = "0016_thinking_token_budget",
+            "applied SQLite schema migration"
+        );
+    }
+
+    if !applied.contains(&17) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 17 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("orchestrator_model") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN orchestrator_model TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 17 (jobs.orchestrator_model) failed: {e}"
+                    ))
+                })?;
+        }
+        if !job_cols.contains("orchestrator_thinking_token_budget") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN orchestrator_thinking_token_budget INTEGER")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 17 (jobs.orchestrator_thinking_token_budget) failed: {e}"
+                    ))
+                })?;
+        }
+
+        let tpl_cols = sqlite_table_columns(&mut tx, "user_templates").await?;
+        if !tpl_cols.contains("orchestrator_model") {
+            sqlx::query("ALTER TABLE user_templates ADD COLUMN orchestrator_model TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 17 (user_templates.orchestrator_model) failed: {e}"
+                    ))
+                })?;
+        }
+        if !tpl_cols.contains("orchestrator_thinking_token_budget") {
+            sqlx::query(
+                "ALTER TABLE user_templates ADD COLUMN orchestrator_thinking_token_budget INTEGER",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 17 (user_templates.orchestrator_thinking_token_budget) failed: {e}"
+                ))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 17, "0017_orchestrator_model").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 17 failed: {e}")))?;
+        info!(
+            version = 17,
+            name = "0017_orchestrator_model",
+            "applied SQLite schema migration"
+        );
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1696,6 +1799,42 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         info!(
             version = 15,
             name = "0015_node_user_queue_assignments",
+            "applied PostgreSQL schema migration"
+        );
+    }
+
+    if !applied.contains(&16) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS thinking_token_budget INTEGER",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS thinking_token_budget INTEGER",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 16 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 16, "0016_thinking_token_budget").await?;
+        info!(
+            version = 16,
+            name = "0016_thinking_token_budget",
+            "applied PostgreSQL schema migration"
+        );
+    }
+
+    if !applied.contains(&17) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS orchestrator_model TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS orchestrator_thinking_token_budget INTEGER",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS orchestrator_model TEXT",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS orchestrator_thinking_token_budget INTEGER",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 17 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 17, "0017_orchestrator_model").await?;
+        info!(
+            version = 17,
+            name = "0017_orchestrator_model",
             "applied PostgreSQL schema migration"
         );
     }

@@ -687,6 +687,7 @@ export function RuntimePluginsTab({ canManageSystem, onConfigChanged }: Props) {
                 <code className="font-mono text-zinc-300">{"{{model}}"}</code>,{" "}
                 <code className="font-mono text-zinc-300">{"{{workspace}}"}</code>,{" "}
                 <code className="font-mono text-zinc-300">{"{{max_turns}}"}</code>,{" "}
+                <code className="font-mono text-zinc-300">{"{{thinking_token_budget}}"}</code>,{" "}
                 <code className="font-mono text-zinc-300">{"{{branch}}"}</code>)
               </span>
               <textarea

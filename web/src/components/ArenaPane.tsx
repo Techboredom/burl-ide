@@ -204,6 +204,7 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
   const [projectId, setProjectId] = useState<string>("");
   const [maxTurns, setMaxTurns] = useState("");
   const [maxCostUsd, setMaxCostUsd] = useState("");
+  const [thinkingTokenBudget, setThinkingTokenBudget] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>("shared");
   const [variants, setVariants] = useState<DraftVariant[]>(() => makeDefaultVariants([]));
@@ -427,6 +428,9 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
         require_approval: requireApproval,
         max_turns: maxTurns.trim() ? Number(maxTurns) : undefined,
         max_cost_usd: maxCostUsd.trim() ? Number(maxCostUsd) : undefined,
+        thinking_token_budget: thinkingTokenBudget.trim()
+          ? Number.parseInt(thinkingTokenBudget.trim(), 10)
+          : undefined,
         visibility,
         project_id: projectId || undefined,
         variants: specs,
@@ -737,7 +741,7 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-400">
                       Max Turns
@@ -762,6 +766,23 @@ export function ArenaPane({ me, serverInfo, agents, projects = [], onOpenJob }: 
                       value={maxCostUsd}
                       onChange={(e) => setMaxCostUsd(e.target.value)}
                       placeholder="Default"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      className="mb-1 block text-xs font-medium text-zinc-400"
+                      title="Per-turn reasoning/thinking token cap sent to vLLM / Anthropic / Claude Code"
+                    >
+                      Thinking Tokens
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      step={256}
+                      value={thinkingTokenBudget}
+                      onChange={(e) => setThinkingTokenBudget(e.target.value)}
+                      placeholder="Uncapped"
                       className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-amber-500/60 focus:outline-none"
                     />
                   </div>

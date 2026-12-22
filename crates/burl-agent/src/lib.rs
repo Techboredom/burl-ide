@@ -263,6 +263,12 @@ pub fn build_launch_spec_with_resolution(
     env_vars.insert("BURL_AGENT".to_string(), job.agent.as_str().to_string());
     env_vars.insert("TERM".to_string(), "dumb".to_string());
     env_vars.insert("NO_COLOR".to_string(), "1".to_string());
+    if let Some(budget) = job.thinking_token_budget.filter(|&b| b > 0) {
+        env_vars.insert("BURL_THINKING_TOKEN_BUDGET".to_string(), budget.to_string());
+        if job.agent == AgentKind::ClaudeCode {
+            env_vars.insert("MAX_THINKING_TOKENS".to_string(), budget.to_string());
+        }
+    }
 
     if job.agent == AgentKind::CustomShell {
         let script = job
@@ -976,6 +982,9 @@ mod tests {
             require_approval: false,
             max_turns: Some(12),
             max_cost_usd: None,
+            thinking_token_budget: None,
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
             created_by: None,
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,
@@ -1189,6 +1198,9 @@ mod tests {
                 require_approval: false,
                 max_turns: None,
                 max_cost_usd: None,
+                thinking_token_budget: None,
+                orchestrator_model: None,
+                orchestrator_thinking_token_budget: None,
                 created_by: None,
                 created_by_name: None,
                 visibility: burl_core::JobVisibility::Shared,
@@ -1221,5 +1233,82 @@ mod tests {
                 "did not expect --dangerously-skip-permissions for {kind:?} when require_approval=true"
             );
         }
+    }
+
+    #[test]
+    fn cli_launch_spec_forwards_thinking_token_budget_env() {
+        let mut job = Job {
+            id: Uuid::new_v4(),
+            title: "think test".to_string(),
+            prompt: "Solve puzzle".to_string(),
+            agent: AgentKind::ClaudeCode,
+            runtime_plugin_id: None,
+            repo_path: "https://example.com/repo.git".to_string(),
+            base_branch: None,
+            worktree_branch: None,
+            workspace_path: None,
+            command_override: None,
+            model: None,
+            status: burl_core::JobStatus::Queued,
+            exit_code: None,
+            error_message: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            last_seq: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: None,
+            has_checkpoint: false,
+            require_approval: false,
+            max_turns: None,
+            max_cost_usd: None,
+            thinking_token_budget: Some(4096),
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
+            created_by: None,
+            created_by_name: None,
+            visibility: burl_core::JobVisibility::Shared,
+            comparison_id: None,
+            project_id: None,
+            task_id: None,
+            runner_tags: Vec::new(),
+            queue: None,
+            assigned_node_id: None,
+            assigned_node_name: None,
+        };
+
+        let spec =
+            build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false).unwrap();
+        assert!(spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "BURL_THINKING_TOKEN_BUDGET" && v == "4096"));
+        assert!(spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "MAX_THINKING_TOKENS" && v == "4096"));
+
+        job.agent = AgentKind::Antigravity;
+        let non_claude_spec =
+            build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false).unwrap();
+        assert!(non_claude_spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "BURL_THINKING_TOKEN_BUDGET" && v == "4096"));
+        assert!(!non_claude_spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "MAX_THINKING_TOKENS"));
+
+        job.thinking_token_budget = None;
+        job.agent = AgentKind::ClaudeCode;
+        let uncapped_spec =
+            build_launch_spec_with_resolution(&job, PathBuf::from("/workspace"), false).unwrap();
+        assert!(!uncapped_spec
+            .env
+            .iter()
+            .any(|(k, _)| k == "BURL_THINKING_TOKEN_BUDGET" || k == "MAX_THINKING_TOKENS"));
     }
 }

@@ -82,7 +82,7 @@ pub struct RuntimePluginDef {
     pub protocol: RuntimePluginProtocol,
     pub binary: String,
     /// Argv template tokens passed directly to the process (never shell-interpolated).
-    /// Supports `{{prompt}}`, `{{model}}`, `{{workspace}}`, `{{max_turns}}`, `{{branch}}`.
+    /// Supports `{{prompt}}`, `{{model}}`, `{{workspace}}`, `{{max_turns}}`, `{{thinking_token_budget}}`, `{{branch}}`.
     #[serde(default)]
     pub args_template: Vec<String>,
     /// Optional flag used to pass `job.model` when `{{model}}` is not in `args_template` (e.g. `"--model"`).

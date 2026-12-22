@@ -427,6 +427,119 @@ pub fn tool_definitions() -> Vec<Value> {
     defs
 }
 
+/// JSON Schema definitions for the Orchestrator model when Orchestrator-Worker mode is active.
+/// Exposes read-only inspection, verification, planning (`update_plan`), read-only research
+/// (`spawn_subagent`), and read/write coding delegation (`delegate_worker`), while withholding
+/// direct file-editing tools so code changes are delegated to the Worker model and reviewed.
+pub fn orchestrator_tool_definitions() -> Vec<Value> {
+    let mut defs = read_only_tool_definitions();
+    defs.extend(vec![
+        json!({
+            "name": "get_diagnostics",
+            "description": "Run the project's language compiler/typechecker (Cargo check for Rust, tsc for TypeScript, go vet for Go) and return structured file:line:col diagnostics.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional workspace-relative subdirectory or file to scope diagnostics (default workspace root)" }
+                }
+            }
+        }),
+        json!({
+            "name": "web_fetch",
+            "description": "Fetch a public HTTP/HTTPS URL (docs, release notes, specs) and return cleaned plain text.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// URL to fetch" },
+                    "max_chars": { "type": "integer", "description": "Optional max returned characters (default 20000, max 40000)" }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "run_command",
+            "description": "Run a shell command inside the workspace directory for independent verification (tests, linters, builds, git inspection).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to execute" }
+                },
+                "required": ["command"]
+            }
+        }),
+        json!({
+            "name": "run_in_container",
+            "description": "Spawn an ephemeral build/test container (or Kubernetes Pod) mounted on the current /workspace with a specific toolchain image for independent verification.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "image": { "type": "string", "description": "Toolchain preset ('rust', 'python', 'gcc', 'node', 'go') or full OCI image reference" },
+                    "command": { "type": "string", "description": "Shell command to run inside the ephemeral build/test container" },
+                    "workdir": { "type": "string", "description": "Optional workspace-relative subdirectory to run in" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 600, max 1800)" }
+                },
+                "required": ["image", "command"]
+            }
+        }),
+        json!({
+            "name": "update_plan",
+            "description": "Publish or update the live step-by-step execution plan shown to the user as milestones progress.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "entries": {
+                        "type": "array",
+                        "description": "Ordered list of plan steps with current status",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string", "description": "Short imperative step description" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                "priority": { "type": "string", "description": "Optional priority label (e.g. high, medium, low)" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["entries"]
+            }
+        }),
+        json!({
+            "name": "spawn_subagent",
+            "description": "Delegate a focused read-only research or codebase exploration task to an isolated sub-agent. Safe to call in parallel.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Clear, specific read-only research or verification question/task" },
+                    "context": { "type": "string", "description": "Optional background hints, file paths, or constraints" },
+                    "max_turns": { "type": "integer", "description": "Maximum sub-agent turns (default 8, max 12)" }
+                },
+                "required": ["task"]
+            }
+        }),
+        json!({
+            "name": "delegate_worker",
+            "description": "Delegate a scoped coding, file-editing, refactoring, or testing subtask to the Worker coding model. The worker has full read/write workspace tools, executes inside the same workspace with policy/approval guardrails, and returns a summary plus a git diff overview for you to review.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Detailed, self-contained specification of what to implement, edit, or fix, including exact acceptance criteria" },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of target workspace-relative file paths the worker should focus on"
+                    },
+                    "context": { "type": "string", "description": "Optional architectural context, code snippets, interfaces, or constraints gathered during planning" },
+                    "verify_command": { "type": "string", "description": "Optional test or build command the worker should run to verify its changes before returning" },
+                    "max_turns": { "type": "integer", "description": "Maximum worker turns for this subtask (default 16, max 32)" }
+                },
+                "required": ["task"]
+            }
+        }),
+    ]);
+    defs
+}
+
 pub async fn execute_tool(workspace_root: &Path, tool_name: &str, input: &Value) -> (String, bool) {
     static EMPTY_ENV: std::sync::OnceLock<std::collections::HashMap<String, String>> =
         std::sync::OnceLock::new();

@@ -49,6 +49,10 @@ pub fn render_acp_plugin_args(
         .unwrap_or("");
     let workspace = workspace_dir.display().to_string();
     let max_turns = job.max_turns.filter(|&t| t > 0).map(|t| t.to_string());
+    let thinking_budget = job
+        .thinking_token_budget
+        .filter(|&b| b > 0)
+        .map(|b| b.to_string());
 
     let mut args = Vec::new();
     for token in &plugin.args_template {
@@ -61,6 +65,7 @@ pub fn render_acp_plugin_args(
             effective_model.as_deref(),
             &workspace,
             max_turns.as_deref(),
+            thinking_budget.as_deref(),
             branch,
         ) {
             args.push(rendered);
@@ -93,6 +98,9 @@ pub fn build_plugin_launch_spec(
     env_vars.insert("BURL_RUNTIME_PLUGIN".to_string(), plugin.id.clone());
     env_vars.insert("TERM".to_string(), "dumb".to_string());
     env_vars.insert("NO_COLOR".to_string(), "1".to_string());
+    if let Some(budget) = job.thinking_token_budget.filter(|&b| b > 0) {
+        env_vars.insert("BURL_THINKING_TOKEN_BUDGET".to_string(), budget.to_string());
+    }
 
     for (k, v) in &plugin.env_vars {
         let key = k.trim();
@@ -139,6 +147,10 @@ pub fn build_plugin_launch_spec(
     let prompt_arg = safe_cli_prompt_arg(&job.prompt);
     let workspace = workspace_dir.display().to_string();
     let max_turns = job.max_turns.filter(|&t| t > 0).map(|t| t.to_string());
+    let thinking_budget = job
+        .thinking_token_budget
+        .filter(|&b| b > 0)
+        .map(|b| b.to_string());
     let branch = job
         .worktree_branch
         .as_deref()
@@ -162,6 +174,7 @@ pub fn build_plugin_launch_spec(
             effective_model.as_deref(),
             &workspace,
             max_turns.as_deref(),
+            thinking_budget.as_deref(),
             branch,
         ) {
             args.push(rendered);
@@ -234,12 +247,16 @@ fn render_token(
     model: Option<&str>,
     workspace: &str,
     max_turns: Option<&str>,
+    thinking_token_budget: Option<&str>,
     branch: &str,
 ) -> Option<String> {
     if token.contains("{{model}}") && model.is_none() {
         return None;
     }
     if token.contains("{{max_turns}}") && max_turns.is_none() {
+        return None;
+    }
+    if token.contains("{{thinking_token_budget}}") && thinking_token_budget.is_none() {
         return None;
     }
     if token == "{{branch}}" && branch.is_empty() {
@@ -253,6 +270,7 @@ fn render_token(
         .replace("{{model}}", model.unwrap_or(""))
         .replace("{{workspace}}", workspace)
         .replace("{{max_turns}}", max_turns.unwrap_or(""))
+        .replace("{{thinking_token_budget}}", thinking_token_budget.unwrap_or(""))
         .replace("{{branch}}", branch);
     if out.is_empty() {
         None
@@ -567,6 +585,9 @@ mod tests {
             require_approval: false,
             max_turns: Some(5),
             max_cost_usd: None,
+            thinking_token_budget: None,
+            orchestrator_model: None,
+            orchestrator_thinking_token_budget: None,
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,

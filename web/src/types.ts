@@ -58,6 +58,9 @@ export interface Job {
   require_approval: boolean;
   max_turns: number | null;
   max_cost_usd: number | null;
+  thinking_token_budget?: number | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   created_by?: string | null;
   created_by_name?: string | null;
   visibility?: JobVisibility;
@@ -109,6 +112,9 @@ export interface CreateJobRequest {
   require_approval?: boolean;
   max_turns?: number;
   max_cost_usd?: number;
+  thinking_token_budget?: number;
+  orchestrator_model?: string;
+  orchestrator_thinking_token_budget?: number;
   visibility?: JobVisibility;
   project_id?: string;
   task_id?: string;
@@ -473,6 +479,8 @@ export interface RuntimeConfigPublic {
   kind: AgentKind;
   binary_path: string | null;
   default_model: string | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   extra_args: string[];
   env_vars: Record<string, string>;
   secret_env_keys: string[];
@@ -482,6 +490,8 @@ export interface RuntimeConfigPublic {
 export interface UpsertRuntimeConfigRequest {
   binary_path?: string | null;
   default_model?: string | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   extra_args: string[];
   env_vars: Record<string, string>;
   secret_env_vars: Record<string, string>;
@@ -813,6 +823,9 @@ export interface UserJobTemplate {
   require_approval: boolean;
   max_turns?: number | null;
   max_cost_usd?: number | null;
+  thinking_token_budget?: number | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   visibility: JobVisibility;
   created_at: string;
   updated_at: string;
@@ -859,6 +872,9 @@ export interface PipelineStepDef {
   require_approval: boolean;
   max_turns?: number | null;
   max_cost_usd?: number | null;
+  thinking_token_budget?: number | null;
+  orchestrator_model?: string | null;
+  orchestrator_thinking_token_budget?: number | null;
   max_retries: number;
   container_image?: string | null;
   resources?: StepResources | null;
@@ -1216,6 +1232,9 @@ export interface CreateComparisonRequest {
   require_approval?: boolean;
   max_turns?: number;
   max_cost_usd?: number;
+  thinking_token_budget?: number;
+  orchestrator_model?: string;
+  orchestrator_thinking_token_budget?: number;
   visibility?: JobVisibility;
   project_id?: string;
   variants: ComparisonVariantSpec[];
@@ -1663,6 +1682,9 @@ export interface LaunchTaskJobRequest {
   require_approval?: boolean;
   max_turns?: number;
   max_cost_usd?: number;
+  thinking_token_budget?: number;
+  orchestrator_model?: string;
+  orchestrator_thinking_token_budget?: number;
   visibility?: JobVisibility;
 }
 

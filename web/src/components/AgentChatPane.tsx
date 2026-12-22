@@ -2,8 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   Send,
   ShieldAlert,
@@ -80,6 +83,51 @@ function ChatBubbleAgent({
   );
 }
 
+function cleanThinkingPreview(text: string): string {
+  const firstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "Reasoning…";
+  const cleaned = firstLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*>]\s+/, "")
+    .replace(/^\*\*(.+?)\*\*:?\s*/, "$1")
+    .trim();
+  const preview = cleaned || firstLine;
+  return preview.length > 72 ? `${preview.slice(0, 71)}…` : preview;
+}
+
+function ChatThinkingCard({ text, time, seq }: { text: string; time: string; seq: number }) {
+  const [open, setOpen] = useState(false);
+  const preview = cleanThinkingPreview(text);
+
+  return (
+    <div className="rounded-md border border-violet-500/25 bg-violet-950/20">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-sans text-xs text-violet-200 hover:bg-violet-500/10"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+          )}
+          <Brain className="h-3.5 w-3.5 shrink-0 text-violet-400" />
+          <span className="font-medium">Thinking</span>
+          {!open && <span className="truncate text-violet-300/70">— {preview}</span>}
+        </span>
+        <span className="shrink-0 font-mono text-[10px] text-violet-400/70">
+          {time} · #{seq}
+        </span>
+      </button>
+      {open && (
+        <div className="border-t border-violet-500/20 px-3 py-2 font-sans text-xs leading-relaxed text-violet-100/90 whitespace-pre-wrap">
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChatBubbleUser({ text, time, seq }: { text: string; time: string; seq: number }) {
   return (
     <div className="flex items-start justify-end gap-2.5">
@@ -138,6 +186,7 @@ export function AgentChatPane({
           messageId: string | null;
           isStreaming: boolean;
         }
+      | { kind: "thinking"; text: string; ts: string; seq: number }
       | { kind: "steering"; text: string; actorName?: string; ts: string; seq: number }
       | { kind: "approval"; requestId: string; tool: string; title: string; ts: string; seq: number }
       | { kind: "tool"; label: string; ok: boolean; ts: string; seq: number }
@@ -218,6 +267,17 @@ export function AgentChatPane({
             seq: ev.seq,
             messageId: null,
             isStreaming: false,
+          });
+          break;
+        }
+        case "thinking": {
+          if (!payload.text.trim()) break;
+          closeActiveDelta();
+          out.push({
+            kind: "thinking",
+            text: payload.text,
+            ts: ev.ts,
+            seq: ev.seq,
           });
           break;
         }
@@ -443,6 +503,15 @@ export function AgentChatPane({
                       time={formatTimeShort(item.ts)}
                       seq={item.seq}
                       isStreaming={item.isStreaming}
+                    />
+                  );
+                case "thinking":
+                  return (
+                    <ChatThinkingCard
+                      key={`th-${item.seq}-${idx}`}
+                      text={item.text}
+                      time={formatTimeShort(item.ts)}
+                      seq={item.seq}
                     />
                   );
                 case "steering":

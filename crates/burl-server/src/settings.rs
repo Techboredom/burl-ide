@@ -414,6 +414,10 @@ struct RuntimeConfigStored {
     kind: AgentKind,
     binary_path: Option<String>,
     default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     extra_args: Vec<String>,
     #[serde(default)]
@@ -428,6 +432,10 @@ pub struct RuntimeConfigPublic {
     pub kind: AgentKind,
     pub binary_path: Option<String>,
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_thinking_token_budget: Option<u32>,
     pub extra_args: Vec<String>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_env_keys: Vec<String>,
@@ -438,6 +446,10 @@ pub struct RuntimeConfigPublic {
 pub struct UpsertRuntimeConfigRequest {
     pub binary_path: Option<String>,
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub orchestrator_model: Option<String>,
+    #[serde(default)]
+    pub orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
@@ -452,6 +464,8 @@ pub struct UpsertRuntimeConfigRequest {
 pub struct ResolvedRuntimeConfig {
     pub binary_path: Option<String>,
     pub default_model: Option<String>,
+    pub orchestrator_model: Option<String>,
+    pub orchestrator_thinking_token_budget: Option<u32>,
     pub extra_args: Vec<String>,
     pub env_vars: BTreeMap<String, String>,
 }
@@ -1562,6 +1576,7 @@ impl SettingsService {
     pub async fn resolve_native_routing(
         &self,
         requested_model: Option<&str>,
+        requested_orchestrator: Option<&str>,
     ) -> Option<NativeRoutingConfig> {
         let native_rt = self.resolve_runtime_config(AgentKind::Native).await;
         let effective_model = requested_model
@@ -1629,6 +1644,39 @@ impl SettingsService {
             cfg.fast_provider = self.resolve_native_provider(Some(&fast_spec)).await;
         }
 
+        // 3b. Optional Orchestrator model (per-job override or Native runtime default / env)
+        let explicit_orch = requested_orchestrator
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let orchestrator_disabled = explicit_orch
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "none" | "off"));
+        if !orchestrator_disabled {
+            let orch_spec = explicit_orch
+                .map(ToString::to_string)
+                .or_else(|| {
+                    native_rt
+                        .as_ref()
+                        .and_then(|rt| rt.orchestrator_model.clone())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| rt_env("BURL_LLM_ORCHESTRATOR_MODEL"));
+            if let Some(spec) = orch_spec {
+                if !matches!(spec.to_ascii_lowercase().as_str(), "none" | "off") {
+                    cfg.orchestrator_provider = self.resolve_native_provider(Some(&spec)).await;
+                }
+            }
+        }
+        cfg.orchestrator_thinking_token_budget = native_rt
+            .as_ref()
+            .and_then(|rt| rt.orchestrator_thinking_token_budget)
+            .filter(|&b| b > 0)
+            .or_else(|| {
+                rt_env("BURL_LLM_ORCHESTRATOR_THINKING_BUDGET")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&b| b > 0)
+            });
+
         // 4. Optional compaction threshold & system prompt overrides
         if let Some(tok_str) = rt_env("BURL_NATIVE_COMPACT_TOKENS") {
             if let Ok(v) = tok_str.parse::<u64>() {
@@ -1673,6 +1721,8 @@ impl SettingsService {
                     kind,
                     binary_path: rec.binary_path,
                     default_model: rec.default_model,
+                    orchestrator_model: rec.orchestrator_model,
+                    orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
                     extra_args: rec.extra_args,
                     env_vars: rec.env_vars,
                     secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
@@ -1683,6 +1733,8 @@ impl SettingsService {
                     kind,
                     binary_path: None,
                     default_model: None,
+                    orchestrator_model: None,
+                    orchestrator_thinking_token_budget: None,
                     extra_args: Vec::new(),
                     env_vars: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
@@ -1748,6 +1800,15 @@ impl SettingsService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            orchestrator_model: req
+                .orchestrator_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            orchestrator_thinking_token_budget: req
+                .orchestrator_thinking_token_budget
+                .filter(|&b| b > 0),
             extra_args: req
                 .extra_args
                 .into_iter()
@@ -1769,6 +1830,8 @@ impl SettingsService {
             kind,
             binary_path: rec.binary_path,
             default_model: rec.default_model,
+            orchestrator_model: rec.orchestrator_model,
+            orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
             extra_args: rec.extra_args,
             env_vars: rec.env_vars,
             secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
@@ -1798,6 +1861,8 @@ impl SettingsService {
         Some(ResolvedRuntimeConfig {
             binary_path: rec.binary_path,
             default_model: rec.default_model,
+            orchestrator_model: rec.orchestrator_model,
+            orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
             extra_args: rec.extra_args,
             env_vars,
         })
