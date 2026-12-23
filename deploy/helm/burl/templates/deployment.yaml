@@ -98,6 +98,26 @@ spec:
             - name: BURL_CORS_ALLOWED_ORIGINS
               value: {{ .Values.config.corsAllowedOrigins | quote }}
             {{- end }}
+            {{- if .Values.config.ephemeralJobHome }}
+            - name: BURL_EPHEMERAL_JOB_HOME
+              value: "true"
+            {{- end }}
+            {{- if .Values.config.defaultVisibility }}
+            - name: BURL_DEFAULT_VISIBILITY
+              value: {{ .Values.config.defaultVisibility | quote }}
+            {{- end }}
+            {{- if .Values.config.disableHostLsp }}
+            - name: BURL_DISABLE_HOST_LSP
+              value: "true"
+            {{- end }}
+            {{- if .Values.config.projectsDir }}
+            - name: BURL_PROJECTS_DIR
+              value: {{ .Values.config.projectsDir | quote }}
+            {{- end }}
+            {{- if .Values.config.reposDir }}
+            - name: BURL_REPOS_DIR
+              value: {{ .Values.config.reposDir | quote }}
+            {{- end }}
             {{- if .Values.config.maxConcurrentJobsPerUser }}
             - name: BURL_MAX_CONCURRENT_JOBS_PER_USER
               value: {{ .Values.config.maxConcurrentJobsPerUser | quote }}
@@ -142,9 +162,12 @@ spec:
             - name: BURL_K8S_AUTH_PVC_NAME
               value: {{ .Values.config.k8s.authPvcName | quote }}
             {{- if .Values.config.k8s.mountPvcOnServer }}
-            - name: BURL_AUTH_STORE_DIR
-              value: "/var/lib/burl/provider-auth"
+            - name: BURL_HOME_DRIVES_DIR
+              value: {{ default "/var/lib/burl/homes" .Values.config.homeDrivesDir | quote }}
             {{- end }}
+            {{- else if .Values.config.homeDrivesDir }}
+            - name: BURL_HOME_DRIVES_DIR
+              value: {{ .Values.config.homeDrivesDir | quote }}
             {{- end }}
           envFrom:
             - secretRef:
@@ -160,8 +183,8 @@ spec:
             {{- end }}
             {{- if .Values.config.k8s.authPvcName }}
             - name: provider-auth
-              mountPath: /var/lib/burl/provider-auth
-              subPath: provider-auth
+              mountPath: {{ default "/var/lib/burl/homes" .Values.config.homeDrivesDir | quote }}
+              subPath: homes
             {{- end }}
           {{- end }}
           livenessProbe:

@@ -429,7 +429,9 @@ fn build_pod_spec(
     };
 
     let mut extra_volumes: Vec<Volume> = Vec::new();
+    let mut mounted_home_burl = false;
     if let Some(raw_home_subpath) = launch.env.get("BURL_USER_HOME_SUBPATH") {
+        mounted_home_burl = true;
         let subpath = validate_auth_subpath(raw_home_subpath)?;
         let pvc_subpath = format!("homes/{subpath}");
         let effective_home_pvc = config
@@ -486,7 +488,9 @@ fn build_pod_spec(
             }
         }
     }
+    let mut mounted_auth_burl = false;
     if let Some(raw_auth_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
+        mounted_auth_burl = true;
         let subpath = validate_auth_subpath(raw_auth_subpath)?;
         let pvc_subpath = format!("homes/{subpath}");
         let effective_auth_pvc = config
@@ -542,6 +546,24 @@ fn build_pod_spec(
                     ..Default::default()
                 });
             }
+        }
+    }
+
+    if !env_vars.iter().any(|e| e.name == "HOME") {
+        if mounted_home_burl {
+            env_vars.push(EnvVar {
+                name: "HOME".to_string(),
+                value: Some("/home/burl".to_string()),
+                ..Default::default()
+            });
+            env_vars.sort_by(|a, b| a.name.cmp(&b.name));
+        } else if mounted_auth_burl {
+            env_vars.push(EnvVar {
+                name: "HOME".to_string(),
+                value: Some("/burl-auth".to_string()),
+                ..Default::default()
+            });
+            env_vars.sort_by(|a, b| a.name.cmp(&b.name));
         }
     }
 
@@ -2228,6 +2250,30 @@ mod tests {
                     .as_ref()
                     .map(|p| p.claim_name.as_str())
                     == Some("burl-auth-rwx")
+        }));
+
+        // 2b. Personal virtual home + shared provider auth fallback sets HOME=/home/burl
+        let mut mixed_launch = launch.clone();
+        mixed_launch
+            .env
+            .insert("BURL_USER_HOME_SUBPATH".to_string(), format!("users/{uid}"));
+        mixed_launch
+            .env
+            .insert("BURL_AUTH_SUBPATH".to_string(), "shared".to_string());
+        let pod_mixed = build_pod_spec(&shared_cfg, &handle, &mixed_launch).unwrap();
+        let cm = &pod_mixed.spec.as_ref().unwrap().containers[0];
+        assert!(cm
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "HOME" && e.value.as_deref() == Some("/home/burl")));
+        let m_mounts = cm.volume_mounts.as_ref().unwrap();
+        assert!(m_mounts.iter().any(|m| {
+            m.mount_path == "/home/burl" && m.sub_path.as_deref() == Some(&format!("homes/users/{uid}"))
+        }));
+        assert!(m_mounts.iter().any(|m| {
+            m.mount_path == "/burl-auth" && m.sub_path.as_deref() == Some("homes/shared")
         }));
 
         // 3. Auth login pod builder requires PVC and mounts provider-auth/shared

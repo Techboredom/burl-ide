@@ -597,6 +597,7 @@ pub fn build_container_run_invocation(
         }
     }
 
+    let mut mounted_auth_burl = false;
     if let Some(ref auth_root) = config.auth_store_dir {
         if let Some(raw_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
             let subpath = validate_auth_subpath(raw_subpath)?;
@@ -606,6 +607,7 @@ pub fn build_container_run_invocation(
             let auth_relabel = relabel.map(|_| "z");
             args.push("-v".to_string());
             args.push(format_bind_mount(&host_auth_dir, "/burl-auth", auth_relabel)?);
+            mounted_auth_burl = true;
         }
     }
 
@@ -674,10 +676,16 @@ pub fn build_container_run_invocation(
         child_env.insert(key.clone(), val);
     }
 
-    if mounted_home_burl && !child_env.contains_key("HOME") {
-        args.push("-e".to_string());
-        args.push("HOME".to_string());
-        child_env.insert("HOME".to_string(), "/home/burl".to_string());
+    if !child_env.contains_key("HOME") {
+        if mounted_home_burl {
+            args.push("-e".to_string());
+            args.push("HOME".to_string());
+            child_env.insert("HOME".to_string(), "/home/burl".to_string());
+        } else if mounted_auth_burl {
+            args.push("-e".to_string());
+            args.push("HOME".to_string());
+            child_env.insert("HOME".to_string(), "/burl-auth".to_string());
+        }
     }
 
     args.push(image.to_string());

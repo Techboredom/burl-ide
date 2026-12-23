@@ -2133,8 +2133,19 @@ impl ProviderAuthService {
 
         if is_containerized {
             env_vars.insert("BURL_AUTH_SUBPATH".to_string(), subpath.clone());
-            for (k, v) in build_auth_env_vars("/burl-auth", true) {
+            // Do NOT force `HOME=/burl-auth`: the container/K8s runner sets `HOME=/home/burl`
+            // when the user's persistent virtual home drive is mounted (falling back to `/burl-auth`
+            // when `--ephemeral-job-home` is enabled). That way a user falling back to `shared` team
+            // provider credentials keeps their own isolated `/home/burl` as `$HOME`.
+            for (k, v) in build_auth_env_vars("/burl-auth", false) {
                 env_vars.insert(k, v);
+            }
+            if created_by.is_some() && subpath == "shared" {
+                env_vars.insert("XDG_CACHE_HOME".to_string(), "/home/burl/.cache".to_string());
+                env_vars.insert(
+                    "XDG_STATE_HOME".to_string(),
+                    "/home/burl/.local/state".to_string(),
+                );
             }
         } else if let Ok(dir) = self.scope_dir(&subpath) {
             let root_str = dir.display().to_string();
@@ -2737,7 +2748,7 @@ mod tests {
             Some("sk-ant-oat01-shared-secret-token-123456")
         );
 
-        // Containerized mode sets BURL_AUTH_SUBPATH and HOME=/burl-auth
+        // Containerized mode sets BURL_AUTH_SUBPATH and tool-specific vars without clobbering HOME
         let k8s_env = svc
             .prepare_job_auth(AgentKind::Plugin, Some("codex"), Some(dev_uid), true)
             .await;
@@ -2746,8 +2757,36 @@ mod tests {
             Some(format!("users/{dev_uid}").as_str())
         );
         assert_eq!(
-            k8s_env.env_vars.get("HOME").map(String::as_str),
-            Some("/burl-auth")
+            k8s_env.env_vars.get("CODEX_HOME").map(String::as_str),
+            Some("/burl-auth/.codex")
+        );
+        assert!(!k8s_env.env_vars.contains_key("HOME"));
+
+        // Containerized fallback to shared team auth preserves user-private XDG cache/state paths
+        let k8s_shared_fallback = svc
+            .prepare_job_auth(AgentKind::ClaudeCode, None, Some(dev_uid), true)
+            .await;
+        assert_eq!(
+            k8s_shared_fallback
+                .env_vars
+                .get("BURL_AUTH_SUBPATH")
+                .map(String::as_str),
+            Some("shared")
+        );
+        assert!(!k8s_shared_fallback.env_vars.contains_key("HOME"));
+        assert_eq!(
+            k8s_shared_fallback
+                .env_vars
+                .get("XDG_CACHE_HOME")
+                .map(String::as_str),
+            Some("/home/burl/.cache")
+        );
+        assert_eq!(
+            k8s_shared_fallback
+                .env_vars
+                .get("XDG_STATE_HOME")
+                .map(String::as_str),
+            Some("/home/burl/.local/state")
         );
 
         // Deleting personal Codex account removes file from shared storage

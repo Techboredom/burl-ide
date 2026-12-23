@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.6.6"
+  tag: "1.6.7"
 
 serviceAccount:
   create: true
@@ -67,6 +67,20 @@ config:
   # Optional comma-separated allowed cross-origin browser Origins
   corsAllowedOrigins: ""
 
+  # Multi-user storage & isolation options
+  # Explicit root for virtual user home drives (defaults to <pvc-mount>/homes or <data-dir>/homes)
+  homeDrivesDir: ""
+  # Explicit root for managed projects (defaults to <pvc-mount>/projects or <data-dir>/projects)
+  projectsDir: ""
+  # Explicit root for managed cloned repositories (defaults to <pvc-mount>/repos or <data-dir>/repos)
+  reposDir: ""
+  # Use a fresh ephemeral per-job HOME instead of persistent per-user virtual home drives
+  ephemeralJobHome: false
+  # Default visibility for new jobs/projects: "auto" ("private" in multi-user mode), "private", or "shared"
+  defaultVisibility: "auto"
+  # Disable unsandboxed host LSP servers
+  disableHostLsp: false
+
   # Concurrency & cost/turn guardrails
   maxConcurrentJobs: 4
   maxConcurrentJobsPerUser: ""
@@ -89,13 +103,13 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.6.6
+    image: ghcr.io/burl-dev/burl-agent:1.6.7
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""
     # Optional RWX PVC mounted at /workspace (with per-job subPath); emptyDir is used if omitted
     pvcName: ""
-    # Optional dedicated RWX PVC for shared provider CLI subscription tokens (defaults to pvcName when empty)
+    # Optional dedicated RWX PVC for virtual home drives & provider CLI credentials (defaults to pvcName when empty)
     authPvcName: ""
     # Also mount the shared RWX PVC onto the burl-server Deployment at /var/lib/burl/workspaces
     # so file browsing, editing, git diffs, and shared provider auth storage remain available across Pods
