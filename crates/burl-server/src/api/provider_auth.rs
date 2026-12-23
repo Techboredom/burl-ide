@@ -328,7 +328,15 @@ pub(super) async fn cli_login_ws(
 
     let terminal = match state.manager.runner().open_auth_terminal(remote_spec).await? {
         Some(remote) => remote,
-        None => spawn_local_auth_pty(&plan, query.cols, query.rows)?,
+        None => {
+            let sandbox_exec = state.manager.wrap_home_only_command(
+                &plan.scope_dir,
+                &plan.program,
+                &plan.args,
+                true,
+            )?;
+            spawn_local_auth_pty(&plan, query.cols, query.rows, sandbox_exec)?
+        }
     };
 
     let provider_auth = Arc::clone(&state.provider_auth);
@@ -343,6 +351,7 @@ fn spawn_local_auth_pty(
     plan: &crate::provider_auth::CliLoginPlan,
     cols: u16,
     rows: u16,
+    sandbox_exec: Option<(String, Vec<String>)>,
 ) -> Result<RemoteTerminal, BurlError> {
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -354,7 +363,20 @@ fn spawn_local_auth_pty(
         })
         .map_err(|e| BurlError::Runner(format!("failed to open local auth PTY: {e}")))?;
 
-    let mut cmd = CommandBuilder::new(&plan.program);
+    let is_sandboxed = sandbox_exec.is_some();
+    let mut cmd = if let Some((wrap_bin, wrap_args)) = sandbox_exec {
+        let mut c = CommandBuilder::new(&wrap_bin);
+        for arg in &wrap_args {
+            c.arg(arg);
+        }
+        c
+    } else {
+        let mut c = CommandBuilder::new(&plan.program);
+        for arg in &plan.args {
+            c.arg(arg);
+        }
+        c
+    };
     for secret in CONTROL_PLANE_SECRET_ENVS {
         cmd.env_remove(secret);
     }
@@ -365,15 +387,22 @@ fn spawn_local_auth_pty(
             }
         }
     }
-    cmd.cwd(&plan.scope_dir);
-    cmd.args(&plan.args);
+    if !is_sandboxed {
+        cmd.cwd(&plan.scope_dir);
+    }
+    let scope_prefix = plan.scope_dir.display().to_string();
     for (k, v) in &plan.env {
         if validate_env_key(k).is_ok()
             && !is_control_plane_secret_env(k)
             && !is_blocked_child_env(k)
             && !v.contains('\0')
         {
-            cmd.env(k, v);
+            let effective_val = if is_sandboxed && v.starts_with(&scope_prefix) {
+                v.replacen(&scope_prefix, "/home/burl", 1)
+            } else {
+                v.clone()
+            };
+            cmd.env(k, effective_val);
         }
     }
     cmd.env("TERM", "xterm-256color");

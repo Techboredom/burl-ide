@@ -16,14 +16,12 @@ use burl_agent::native::{detect_native_routing, NativeRuntimeUpdate};
 use burl_agent::worker_protocol::ServerToWorker;
 use burl_core::{
     constant_time_eq, sha256_hex, utc_month_start, validate_git_ref_name, validate_model_name,
-    ActorContext,
-    AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, ComparisonDetail,
+    ActorContext, AgentKind, ApprovalDecisionRequest, ApprovalOutcome, BurlError, ComparisonDetail,
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
-    DashboardEvent, EventPayload, Job, JobComparison, JobEvent, JobQueueLimitsConfig,
-    JobQueueStatus, JobRunner, JobStatus, LaunchSpec,
+    DashboardEvent, DataLayout, EventPayload, Job, JobComparison, JobEvent, JobQueueLimitsConfig,
+    JobQueueStatus, JobRunner, JobStatus, JobVisibility, LaunchSpec, ManagedPathOwner,
     MonthlySpendStatus, NewCommandRun, NewFileChange, NoticeLevel, PolicyAction, PolicyDecision,
-    PolicyEngine,
-    PromoteWinnerRequest, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest,
+    PolicyEngine, PromoteWinnerRequest, RecoveredJobState, RemoteTerminal, Result, ResumeJobRequest,
     RewindJobRequest, RunSpec, RunningProcess, RuntimePluginProtocol, SteerJobRequest,
     TurnCheckpointInfo, WorkspaceHandle,
 };
@@ -63,6 +61,11 @@ pub struct JobManagerConfig {
     pub default_repo_path: PathBuf,
     pub repos_dir: PathBuf,
     pub projects_dir: PathBuf,
+    pub layout: Arc<DataLayout>,
+    pub multi_user_mode: bool,
+    pub default_visibility: JobVisibility,
+    pub ephemeral_job_home: bool,
+    pub disable_host_lsp: bool,
     pub allowed_repo_roots: Vec<PathBuf>,
     pub settings: Arc<SettingsService>,
     pub provider_auth: Arc<ProviderAuthService>,
@@ -127,6 +130,11 @@ pub struct JobManager {
     default_repo_path: PathBuf,
     repos_dir: PathBuf,
     projects_dir: PathBuf,
+    layout: Arc<DataLayout>,
+    multi_user_mode: bool,
+    default_visibility: JobVisibility,
+    ephemeral_job_home: bool,
+    disable_host_lsp: bool,
     allowed_repo_roots: Vec<PathBuf>,
     settings: Arc<SettingsService>,
     provider_auth: Arc<ProviderAuthService>,
@@ -188,6 +196,11 @@ impl JobManager {
             default_repo_path: config.default_repo_path,
             repos_dir: config.repos_dir,
             projects_dir: config.projects_dir,
+            layout: config.layout,
+            multi_user_mode: config.multi_user_mode,
+            default_visibility: config.default_visibility,
+            ephemeral_job_home: config.ephemeral_job_home,
+            disable_host_lsp: config.disable_host_lsp,
             allowed_repo_roots,
             settings: config.settings,
             provider_auth: config.provider_auth,
@@ -742,6 +755,97 @@ impl JobManager {
         }
     }
 
+    /// Ensures and returns the virtual home directory for `user_id` (or `shared/home` when `None`).
+    pub fn resolve_user_home_dir(&self, user_id: Option<Uuid>) -> Result<PathBuf> {
+        match user_id {
+            Some(uid) => self.layout.ensure_user_home(uid),
+            None => {
+                let d = self.layout.shared_home_dir();
+                burl_core::ensure_private_dir(&d)?;
+                burl_core::prepare_home_subdirs(&d)?;
+                Ok(d)
+            }
+        }
+    }
+
+    /// Populates runner-internal virtual home env directives when persistent homes are enabled.
+    pub fn inject_user_home_env(&self, user_id: Option<Uuid>, env: &mut HashMap<String, String>) {
+        if self.ephemeral_job_home {
+            return;
+        }
+        if let Ok(home_dir) = self.resolve_user_home_dir(user_id) {
+            env.insert(
+                "BURL_USER_HOME_DIR".to_string(),
+                home_dir.display().to_string(),
+            );
+            env.insert(
+                "BURL_USER_HOME_SUBPATH".to_string(),
+                DataLayout::home_subpath_for_user(user_id),
+            );
+        }
+    }
+
+    /// Prepares an optional `bwrap` sandbox wrapper for an LSP language server.
+    /// In multi-user mode (or when `--disable-host-lsp` is set), refuses unsandboxed host LSP spawns.
+    pub fn prepare_sandboxed_lsp(
+        &self,
+        actor: &ActorContext,
+        workspace_dir: &Path,
+        cmd_spec: &crate::lsp::ResolvedLspCommand,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if self.local_sandbox_active() {
+            if let Some(ref lr) = self.local_runner {
+                let home_dir = if self.ephemeral_job_home {
+                    let eph = self
+                        .layout
+                        .worktrees_dir()
+                        .join(".sandbox-homes")
+                        .join(format!("lsp-{}", Uuid::new_v4()));
+                    burl_core::ensure_private_dir(&eph)?;
+                    eph
+                } else {
+                    self.resolve_user_home_dir(actor.user_id)?
+                };
+                let launch = LaunchSpec {
+                    program: cmd_spec.program.display().to_string(),
+                    args: cmd_spec.args.clone(),
+                    env: HashMap::new(),
+                    cwd: workspace_dir.to_path_buf(),
+                };
+                if let Some(wrapped) =
+                    lr.wrap_workspace_command(workspace_dir, &home_dir, &launch, false)?
+                {
+                    return Ok(Some(wrapped));
+                }
+            }
+        }
+        if self.disable_host_lsp || self.multi_user_mode {
+            return Err(BurlError::Forbidden(
+                "unsandboxed host LSP servers are disabled in multi-user mode; enable local Bubblewrap (`bwrap`) sandboxing to use LSP"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Wraps a home-only command (such as an interactive provider CLI login PTY) inside `bwrap`
+    /// when local sandboxing is active.
+    pub fn wrap_home_only_command(
+        &self,
+        home_dir: &Path,
+        program: &str,
+        args: &[String],
+        interactive_pty: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if !self.local_sandbox_active() {
+            return Ok(None);
+        }
+        let Some(ref lr) = self.local_runner else {
+            return Ok(None);
+        };
+        lr.wrap_home_only_command(home_dir, program, args, interactive_pty)
+    }
+
     /// If local Bubblewrap sandboxing is active, returns `(bwrap_bin, bwrap_args)` wrapping an
     /// interactive shell for `job_id` so the Web IDE Terminal tab runs inside the job's namespace.
     pub async fn sandbox_wrap_shell_for_job(
@@ -755,36 +859,33 @@ impl JobManager {
         let Some(ref lr) = self.local_runner else {
             return Ok(None);
         };
+        let job = self.store.get_job(job_id).await?;
         let handle = {
             let ws_map = self.workspaces.read().await;
             ws_map.get(&job_id).cloned()
         };
         let handle = match handle {
             Some(h) => h,
-            None => {
-                let job = self.store.get_job(job_id).await?;
-                WorkspaceHandle {
-                    job_id,
-                    path: cwd.to_path_buf(),
-                    repo_root: job.as_ref().map(|j| PathBuf::from(&j.repo_path)),
-                    base_branch: job.as_ref().and_then(|j| j.base_branch.clone()),
-                    branch: job.as_ref().and_then(|j| j.worktree_branch.clone()),
-                    is_worktree: job
-                        .as_ref()
-                        .and_then(|j| j.worktree_branch.as_ref())
-                        .is_some(),
-                    note: None,
-                }
-            }
+            None => WorkspaceHandle {
+                job_id,
+                path: cwd.to_path_buf(),
+                repo_root: job.as_ref().map(|j| PathBuf::from(&j.repo_path)),
+                base_branch: job.as_ref().and_then(|j| j.base_branch.clone()),
+                branch: job.as_ref().and_then(|j| j.worktree_branch.clone()),
+                is_worktree: cwd.join(".git").is_file(),
+                note: None,
+            },
         };
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string());
+        let mut env = HashMap::new();
+        self.inject_user_home_env(job.as_ref().and_then(|j| j.created_by), &mut env);
         let launch = LaunchSpec {
             program: shell,
             args: Vec::new(),
-            env: HashMap::new(),
+            env,
             cwd: cwd.to_path_buf(),
         };
         lr.wrap_command_for_job(&handle, &launch, true)
@@ -1154,15 +1255,20 @@ impl JobManager {
     }
 
     fn verify_allowed_repo_path(&self, candidate: &Path) -> Result<()> {
-        if self.allowed_repo_roots.is_empty() {
-            return Ok(());
-        }
         let canonical = std::fs::canonicalize(candidate).map_err(|_| {
             BurlError::InvalidRequest(format!(
                 "repository path does not exist or is inaccessible: {}",
                 candidate.display()
             ))
         })?;
+        if self.layout.owner_of_path(&canonical) == ManagedPathOwner::System {
+            return Err(BurlError::Forbidden(
+                "cannot access Burl control-plane system directory as a repository".to_string(),
+            ));
+        }
+        if self.allowed_repo_roots.is_empty() {
+            return Ok(());
+        }
         let repos_root = std::fs::canonicalize(&self.repos_dir)
             .unwrap_or_else(|_| self.repos_dir.clone());
         let projects_root = std::fs::canonicalize(&self.projects_dir)
@@ -1181,6 +1287,82 @@ impl JobManager {
                 candidate.display()
             )))
         }
+    }
+
+    /// Actor-aware repository/project path check enforcing per-user filesystem isolation:
+    /// - Always blocks control-plane `system/` paths.
+    /// - Blocks paths inside another user's `users/<other-uid>/` directory unless Admin/Operator.
+    /// - Blocks paths belonging to another user's `Private` project (including legacy flat paths).
+    /// - In multi-user mode with no explicit `--allowed-repo-roots`, restricts non-Admin/Operator
+    ///   users to their own user tree, `shared/`, or the configured default repository path.
+    pub async fn verify_allowed_repo_path_for_actor(
+        &self,
+        candidate: &Path,
+        actor: &ActorContext,
+    ) -> Result<()> {
+        self.verify_allowed_repo_path(candidate)?;
+        let canonical = std::fs::canonicalize(candidate).map_err(|_| {
+            BurlError::InvalidRequest(format!(
+                "repository path does not exist or is inaccessible: {}",
+                candidate.display()
+            ))
+        })?;
+
+        match self.layout.owner_of_path(&canonical) {
+            ManagedPathOwner::System => {
+                return Err(BurlError::Forbidden(
+                    "cannot access Burl control-plane system directory".to_string(),
+                ));
+            }
+            ManagedPathOwner::User(owner_uid) => {
+                if !actor.role.can_manage_system() && actor.user_id != Some(owner_uid) {
+                    return Err(BurlError::Forbidden(
+                        "you do not have permission to access another user's private directory"
+                            .to_string(),
+                    ));
+                }
+            }
+            ManagedPathOwner::Shared => {}
+            ManagedPathOwner::External => {
+                if self.multi_user_mode
+                    && self.allowed_repo_roots.is_empty()
+                    && !actor.role.can_manage_system()
+                {
+                    let default_canon = std::fs::canonicalize(
+                        self.effective_default_repo_path().await,
+                    )
+                    .unwrap_or_else(|_| self.default_repo_path.clone());
+                    if !canonical.starts_with(&default_canon) {
+                        return Err(BurlError::Forbidden(
+                            "arbitrary host paths are blocked in multi-user mode; use a project, cloned repository, or configure --allowed-repo-roots"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Defense-in-depth for legacy flat projects: never allow pointing at another user's Private project.
+        if !actor.role.can_manage_system() {
+            if let Ok(projects) = self.store.list_projects().await {
+                for proj in projects {
+                    if proj.visibility == JobVisibility::Private
+                        && !actor.owns_job(proj.created_by)
+                    {
+                        if let Ok(proj_canon) = std::fs::canonicalize(&proj.workspace_path) {
+                            if canonical.starts_with(&proj_canon) {
+                                return Err(BurlError::Forbidden(
+                                    "you do not have permission to access another user's private project directory"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub fn subscribe_dashboard(&self) -> broadcast::Receiver<DashboardEvent> {
@@ -1832,8 +2014,16 @@ impl JobManager {
                     .settings
                     .resolve_git_auth_for_user(Some(&repo_path), None, actor.user_id)
                     .await?;
+                let target_repos_dir = match actor.user_id {
+                    Some(uid) if self.multi_user_mode => {
+                        let d = self.layout.user_repos_dir(uid);
+                        let _ = burl_core::ensure_private_dir(&d);
+                        d
+                    }
+                    _ => self.layout.shared_repos_dir(),
+                };
                 let cloned = repos::clone_or_fetch_repo(
-                    &self.repos_dir,
+                    &target_repos_dir,
                     &repo_path,
                     None,
                     auth.as_ref(),
@@ -1842,7 +2032,8 @@ impl JobManager {
                 repo_path = cloned.path;
             }
         } else {
-            self.verify_allowed_repo_path(Path::new(&repo_path))?;
+            self.verify_allowed_repo_path_for_actor(Path::new(&repo_path), actor)
+                .await?;
         }
 
         if effective_agent == AgentKind::Plugin {
@@ -1920,7 +2111,12 @@ impl JobManager {
             orchestrator_thinking_token_budget,
             created_by: actor.user_id,
             created_by_name: Some(actor.display_name.clone()),
-            visibility: req.visibility,
+            visibility: req.visibility.unwrap_or_else(|| {
+                linked_project
+                    .as_ref()
+                    .map(|p| p.visibility)
+                    .unwrap_or(self.default_visibility)
+            }),
             comparison_id,
             project_id: resolved_project_id,
             task_id: resolved_task_id,
@@ -2096,8 +2292,16 @@ impl JobManager {
                     .settings
                     .resolve_git_auth_for_user(Some(&repo_path), None, actor.user_id)
                     .await?;
+                let target_repos_dir = match actor.user_id {
+                    Some(uid) if self.multi_user_mode => {
+                        let d = self.layout.user_repos_dir(uid);
+                        let _ = burl_core::ensure_private_dir(&d);
+                        d
+                    }
+                    _ => self.layout.shared_repos_dir(),
+                };
                 let cloned = repos::clone_or_fetch_repo(
-                    &self.repos_dir,
+                    &target_repos_dir,
                     &repo_path,
                     None,
                     auth.as_ref(),
@@ -2106,7 +2310,8 @@ impl JobManager {
                 repo_path = cloned.path;
             }
         } else {
-            self.verify_allowed_repo_path(Path::new(&repo_path))?;
+            self.verify_allowed_repo_path_for_actor(Path::new(&repo_path), actor)
+                .await?;
         }
 
         // Pre-validate every variant before persisting comparison or spawning any jobs
@@ -2224,6 +2429,12 @@ impl JobManager {
             .map(ToString::to_string)
             .unwrap_or_else(|| derive_title(&req.prompt));
 
+        let resolved_cmp_visibility = req.visibility.unwrap_or_else(|| {
+            cmp_project
+                .as_ref()
+                .map(|p| p.visibility)
+                .unwrap_or(self.default_visibility)
+        });
         let comparison = JobComparison {
             id: Uuid::new_v4(),
             title: title.clone(),
@@ -2233,7 +2444,7 @@ impl JobManager {
             winner_job_id: None,
             created_by: actor.user_id,
             created_by_name: Some(actor.display_name.clone()),
-            visibility: req.visibility,
+            visibility: resolved_cmp_visibility,
             created_at: Utc::now(),
             resolved_at: None,
             project_id: req.project_id,
@@ -2262,7 +2473,7 @@ impl JobManager {
                 thinking_token_budget: req.thinking_token_budget,
                 orchestrator_model: req.orchestrator_model.clone(),
                 orchestrator_thinking_token_budget: req.orchestrator_thinking_token_budget,
-                visibility: req.visibility,
+                visibility: Some(resolved_cmp_visibility),
                 project_id: req.project_id,
                 task_id: None,
                 runner_tags: Vec::new(),
@@ -3271,6 +3482,8 @@ impl JobManager {
                     job_id,
                     repo_path: PathBuf::from(&job.repo_path),
                     base_branch: job.base_branch.clone(),
+                    owner_user_id: job.created_by,
+                    isolated_clone: self.local_sandbox_active() || self.multi_user_mode,
                 };
 
                 match self.runner.provision(&run_spec).await {
@@ -3478,6 +3691,26 @@ impl JobManager {
         let mut job_env_clone = job_extra_env.clone();
         self.inject_container_exec_env(job_id, &mut job_env_clone)
             .await;
+        let acp_sandbox_runner = if self.local_sandbox_active() {
+            self.local_runner.clone()
+        } else {
+            None
+        };
+        let acp_user_home = if acp_sandbox_runner.is_some() {
+            if self.ephemeral_job_home {
+                let d = self
+                    .layout
+                    .worktrees_dir()
+                    .join(".sandbox-homes")
+                    .join(job_id.to_string());
+                let _ = burl_core::ensure_private_dir(&d);
+                Some(d)
+            } else {
+                self.resolve_user_home_dir(job.created_by).ok()
+            }
+        } else {
+            None
+        };
         let acp_task = tokio::spawn(async move {
             let (bin_ov, extra_args, runtime_env) = if let Some(p) = plugin {
                 let args = burl_agent::plugin::render_acp_plugin_args(&p.def, &job_clone, &ws_path)?;
@@ -3515,6 +3748,30 @@ impl JobManager {
                     extra_env.insert(k, v);
                 }
             }
+            let sandbox_exec = if let (Some(lr), Some(home_dir)) = (acp_sandbox_runner, acp_user_home) {
+                let cmd_override = job_clone.command_override.as_deref().or(bin_ov.as_deref());
+                let (prog, mut prog_args) =
+                    burl_agent::acp::resolve_acp_command(cmd_override).ok_or_else(|| {
+                        BurlError::Agent(
+                            "No ACP-capable agent CLI found (install `agy` or `opencode`, or set command_override / BURL_ACP_CMD)"
+                                .to_string(),
+                        )
+                    })?;
+                prog_args.extend(extra_args.iter().cloned());
+                let env_for_bwrap: HashMap<String, String> = extra_env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let launch = LaunchSpec {
+                    program: prog,
+                    args: prog_args,
+                    env: env_for_bwrap,
+                    cwd: ws_path.clone(),
+                };
+                lr.wrap_workspace_command(&ws_path, &home_dir, &launch, false)?
+            } else {
+                None
+            };
             burl_agent::acp::run_acp_job_with_config(
                 &job_clone,
                 ws_path,
@@ -3523,6 +3780,7 @@ impl JobManager {
                 &extra_env,
                 tx,
                 control,
+                sandbox_exec,
             )
             .await
         });
@@ -3807,6 +4065,7 @@ impl JobManager {
             let extra_env_clone = job_extra_env.clone();
             let control_url = self.control_plane_url_for_job(job_id).await;
             let worker_token_cleanup = worker_token.clone();
+            let job_owner_id = job.created_by;
             tokio::spawn(async move {
                 let res = if mgr.is_containerized_runner() || is_remote_node || is_local_sandboxed {
                     let mut env_vars = HashMap::new();
@@ -3815,6 +4074,7 @@ impl JobManager {
                             env_vars.insert(k.clone(), v.clone());
                         }
                     }
+                    mgr.inject_user_home_env(job_owner_id, &mut env_vars);
                     env_vars.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
                     env_vars.insert("BURL_JOB_ID".to_string(), job_id.to_string());
                     env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
@@ -4348,6 +4608,7 @@ impl JobManager {
                 launch_spec.env.insert(k.clone(), v.clone());
             }
         }
+        self.inject_user_home_env(job.created_by, &mut launch_spec.env);
         self.inject_container_exec_env(job_id, &mut launch_spec.env)
             .await;
 
@@ -4909,7 +5170,7 @@ impl JobManager {
             thinking_token_budget: existing.thinking_token_budget,
             orchestrator_model: existing.orchestrator_model,
             orchestrator_thinking_token_budget: existing.orchestrator_thinking_token_budget,
-            visibility: existing.visibility,
+            visibility: Some(existing.visibility),
             project_id: existing.project_id,
             task_id: existing.task_id,
             runner_tags: existing.runner_tags,

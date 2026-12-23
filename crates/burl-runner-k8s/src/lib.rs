@@ -312,6 +312,8 @@ fn build_pod_spec(
         "BURL_K8S_STEP_MEMORY_REQUEST",
         "BURL_K8S_STEP_MEMORY_LIMIT",
         "BURL_AUTH_SUBPATH",
+        "BURL_USER_HOME_SUBPATH",
+        "BURL_USER_HOME_DIR",
     ];
     let step_image = env_or(&launch.env, "BURL_K8S_STEP_IMAGE", &config.image);
     validate_container_image_ref(&step_image)?;
@@ -427,9 +429,66 @@ fn build_pod_spec(
     };
 
     let mut extra_volumes: Vec<Volume> = Vec::new();
+    if let Some(raw_home_subpath) = launch.env.get("BURL_USER_HOME_SUBPATH") {
+        let subpath = validate_auth_subpath(raw_home_subpath)?;
+        let pvc_subpath = format!("homes/{subpath}");
+        let effective_home_pvc = config
+            .auth_pvc_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .pvc_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match effective_home_pvc {
+            Some(pvc) if config.pvc_name.as_deref() == Some(pvc) => {
+                agent_volume_mounts.push(VolumeMount {
+                    name: "workspace".to_string(),
+                    mount_path: "/home/burl".to_string(),
+                    sub_path: Some(pvc_subpath),
+                    ..Default::default()
+                });
+            }
+            Some(dedicated_pvc) => {
+                extra_volumes.push(Volume {
+                    name: "burl-user-home".to_string(),
+                    persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                        claim_name: dedicated_pvc.to_string(),
+                        read_only: Some(false),
+                    }),
+                    ..Default::default()
+                });
+                agent_volume_mounts.push(VolumeMount {
+                    name: "burl-user-home".to_string(),
+                    mount_path: "/home/burl".to_string(),
+                    sub_path: Some(pvc_subpath),
+                    ..Default::default()
+                });
+            }
+            None => {
+                extra_volumes.push(Volume {
+                    name: "burl-user-home".to_string(),
+                    empty_dir: Some(EmptyDirVolumeSource {
+                        size_limit: Some(Quantity("256Mi".to_string())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                agent_volume_mounts.push(VolumeMount {
+                    name: "burl-user-home".to_string(),
+                    mount_path: "/home/burl".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     if let Some(raw_auth_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
         let subpath = validate_auth_subpath(raw_auth_subpath)?;
-        let pvc_subpath = format!("provider-auth/{subpath}");
+        let pvc_subpath = format!("homes/{subpath}");
         let effective_auth_pvc = config
             .auth_pvc_name
             .as_deref()
@@ -930,7 +989,7 @@ fn build_auth_login_pod_spec(config: &K8sRunnerConfig, spec: &AuthTerminalSpec) 
             VolumeMount {
                 name: "burl-auth".to_string(),
                 mount_path: "/burl-auth".to_string(),
-                sub_path: Some(format!("provider-auth/{subpath}")),
+                sub_path: Some(format!("homes/{subpath}")),
                 ..Default::default()
             },
             VolumeMount {
@@ -2152,7 +2211,7 @@ mod tests {
         assert!(mounts.iter().any(|m| {
             m.name == "workspace"
                 && m.mount_path == "/burl-auth"
-                && m.sub_path.as_deref() == Some(&format!("provider-auth/users/{uid}"))
+                && m.sub_path.as_deref() == Some(&format!("homes/users/{uid}"))
         }));
 
         // 2. Dedicated auth PVC
@@ -2187,7 +2246,7 @@ mod tests {
         let lc = &login_pod.spec.unwrap().containers[0];
         assert_eq!(lc.name, "auth");
         assert!(lc.volume_mounts.as_ref().unwrap().iter().any(|m| {
-            m.mount_path == "/burl-auth" && m.sub_path.as_deref() == Some("provider-auth/shared")
+            m.mount_path == "/burl-auth" && m.sub_path.as_deref() == Some("homes/shared")
         }));
     }
 

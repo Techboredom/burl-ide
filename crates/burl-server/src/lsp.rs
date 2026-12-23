@@ -378,19 +378,27 @@ pub async fn read_lsp_frame<R: AsyncRead + Unpin>(
     Ok(Some(body))
 }
 
-/// Spawns a language server for `workspace_dir` and proxies JSON-RPC messages over `socket`.
+/// Spawns a language server for `workspace_dir` (optionally wrapped inside a `bwrap` sandbox)
+/// and proxies JSON-RPC messages over `socket`.
 pub async fn handle_lsp_websocket(
     socket: WebSocket,
     lang: LspLanguage,
     cmd_spec: ResolvedLspCommand,
     workspace_dir: PathBuf,
     shutdown: CancellationToken,
+    sandbox_exec: Option<(String, Vec<String>)>,
 ) {
     let real_uri_prefix = workspace_file_uri(&workspace_dir);
-    let mut cmd = Command::new(&cmd_spec.program);
-    cmd.args(&cmd_spec.args)
-        .current_dir(&workspace_dir)
-        .stdin(Stdio::piped())
+    let mut cmd = if let Some((wrap_bin, wrap_args)) = sandbox_exec {
+        let mut c = Command::new(&wrap_bin);
+        c.args(&wrap_args);
+        c
+    } else {
+        let mut c = Command::new(&cmd_spec.program);
+        c.args(&cmd_spec.args).current_dir(&workspace_dir);
+        c
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

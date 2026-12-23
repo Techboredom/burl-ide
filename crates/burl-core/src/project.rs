@@ -230,8 +230,8 @@ pub struct CreateProjectRequest {
     pub local_path: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
-    #[serde(default)]
-    pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<JobVisibility>,
     #[serde(default)]
     pub files: Vec<UploadedProjectFile>,
 }

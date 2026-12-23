@@ -53,7 +53,7 @@ use axum::http::{header, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
-use burl_core::{JobRunner, Role};
+use burl_core::{DataLayout, JobRunner, JobVisibility, ProjectSourceKind, Role};
 use burl_runner_container::{ContainerEngine, ContainerRunner, ContainerRunnerConfig};
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
 use burl_runner_local::{LocalSandboxConfig, LocalSandboxMode, LocalWorktreeRunner};
@@ -135,6 +135,16 @@ impl From<LocalSandboxArg> for LocalSandboxMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DefaultVisibilityArg {
+    /// Automatically default to `private` when multi-user auth is enabled, and `shared` in single-user loopback mode
+    Auto,
+    /// Always default newly created jobs, projects, and comparisons to `private`
+    Private,
+    /// Always default newly created jobs, projects, and comparisons to `shared`
+    Shared,
+}
+
 #[derive(Parser, Clone)]
 struct ServeArgs {
     /// Host IP to bind to
@@ -158,9 +168,25 @@ struct ServeArgs {
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
 
-    /// Per-job Linux user+mount+PID namespace sandbox for `--runner local`: `auto` (use `bwrap` when supported), `bwrap` (require `bwrap`), or `none`
+    /// Per-job Linux user+mount+PID namespace sandbox for `--runner local`: `auto` (use `bwrap` when supported; promoted to required `bwrap` in multi-user mode), `bwrap` (require `bwrap`), or `none`
     #[arg(long, env = "BURL_LOCAL_SANDBOX", value_enum, default_value_t = LocalSandboxArg::Auto)]
     local_sandbox: LocalSandboxArg,
+
+    /// Use a fresh ephemeral per-job HOME directory inside sandboxes/containers instead of mounting the user's persistent virtual home drive
+    #[arg(long, env = "BURL_EPHEMERAL_JOB_HOME", default_value_t = false)]
+    ephemeral_job_home: bool,
+
+    /// Explicitly allow unsandboxed `--runner local` execution when multi-user authentication is enabled (NOT recommended for untrusted users)
+    #[arg(long, env = "BURL_ALLOW_UNSANDBOXED_MULTIUSER", default_value_t = false)]
+    allow_unsandboxed_multiuser: bool,
+
+    /// Disable unsandboxed host LSP language servers (sandboxed `bwrap` LSP still works when enabled)
+    #[arg(long, env = "BURL_DISABLE_HOST_LSP", default_value_t = false)]
+    disable_host_lsp: bool,
+
+    /// Default visibility for new jobs, projects, and comparisons when omitted: `auto` (`private` in multi-user mode, `shared` in single-user mode), `private`, or `shared`
+    #[arg(long, env = "BURL_DEFAULT_VISIBILITY", value_enum, default_value_t = DefaultVisibilityArg::Auto)]
+    default_visibility: DefaultVisibilityArg,
 
     /// Optional comma-separated extra host directories mounted read-only inside local `bwrap` sandboxes (e.g. `/opt/cuda,/srv/datasets`)
     #[arg(long, env = "BURL_LOCAL_SANDBOX_RO_BINDS", value_delimiter = ',')]
@@ -361,17 +387,22 @@ struct ServeArgs {
     #[arg(long, env = "BURL_K8S_PVC_MOUNT_PATH")]
     k8s_pvc_mount_path: Option<PathBuf>,
 
+    /// Optional explicit root directory for persistent per-user virtual home drives (`users/<uuid>` and `shared`)
+    /// (defaults to `<k8s-pvc-mount-path>/homes` when a shared PVC is mounted, or `<data-dir>/homes`)
+    #[arg(long, env = "BURL_HOME_DRIVES_DIR")]
+    home_drives_dir: Option<PathBuf>,
+
     /// Optional explicit directory for shared provider account CLI credentials/tokens
-    /// (defaults to `<k8s-pvc-mount-path>/provider-auth` or `<data-dir>/provider-auth`)
+    /// (deprecated alias for `--home-drives-dir`; defaults to `--home-drives-dir`)
     #[arg(long, env = "BURL_AUTH_STORE_DIR")]
     auth_store_dir: Option<PathBuf>,
 
-    /// Optional explicit directory for cloned/shared repositories browsable in the IDE Explorer
+    /// Optional explicit root directory for cloned/shared and per-user repositories (`shared/<slug>` and `users/<uuid>/<slug>`)
     /// (defaults to `<k8s-pvc-mount-path>/repos` when a shared PVC is mounted, or `<data-dir>/repos`)
     #[arg(long, env = "BURL_REPOS_DIR")]
     repos_dir: Option<PathBuf>,
 
-    /// Optional explicit directory for managed Projects (uploaded files and cloned project repos)
+    /// Optional explicit root directory for managed Projects (`shared/<slug>` and `users/<uuid>/<slug>`)
     /// (defaults to `<k8s-pvc-mount-path>/projects` when a shared PVC is mounted, or `<data-dir>/projects`)
     #[arg(long, env = "BURL_PROJECTS_DIR")]
     projects_dir: Option<PathBuf>,
@@ -935,6 +966,32 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         None => None,
     };
 
+    let k8s_pvc_mount_path = args
+        .k8s_pvc_mount_path
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let layout = Arc::new(DataLayout::new(
+        args.data_dir.clone(),
+        k8s_pvc_mount_path.clone(),
+        args.home_drives_dir.clone(),
+        args.auth_store_dir.clone(),
+        args.projects_dir.clone(),
+        args.repos_dir.clone(),
+        args.artifacts_dir.clone(),
+    ));
+    let migration = layout.migrate_legacy_layout()?;
+    if migration.any_changes() {
+        info!(
+            moved_sqlite_db = migration.moved_sqlite_db,
+            moved_master_key = migration.moved_master_key,
+            moved_plugins_dir = migration.moved_plugins_dir,
+            migrated_shared_home_files = migration.migrated_shared_home_files,
+            migrated_user_homes = migration.migrated_user_homes,
+            migrated_shared_repos = migration.migrated_shared_repos,
+            "migrated legacy data directory items to structured multi-user layout"
+        );
+    }
+
     let database_url_clean = args
         .database_url
         .as_deref()
@@ -948,31 +1005,39 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             JobStore::connect_postgres(pg_url).await?
         }
         None => {
-            std::fs::create_dir_all(&args.data_dir)?;
-            let db_path = args.data_dir.join("burl.db");
+            let db_path = layout.sqlite_db_path();
             JobStore::connect_sqlite(&db_path).await?
         }
     };
 
-    let k8s_pvc_mount_path = args
-        .k8s_pvc_mount_path
-        .filter(|p| !p.as_os_str().is_empty());
+    // Migrate legacy flat managed project directories (`<projects_dir>/<slug>`) into
+    // `users/<owner>/<slug>` (Private) or `shared/<slug>` (Shared) and update DB records.
+    let migrated_projects = migrate_legacy_projects(&store, &layout).await;
+    if migrated_projects > 0 {
+        info!(
+            count = migrated_projects,
+            "migrated legacy flat project directories into user/shared project roots"
+        );
+    }
 
-    let artifacts_base_dir = args
-        .artifacts_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| k8s_pvc_mount_path.as_ref().map(|p| p.join("artifacts")))
-        .unwrap_or_else(|| args.data_dir.join("artifacts"));
-
-    let (auth_store_dir, auth_storage_kind) = if let Some(explicit) = args
-        .auth_store_dir
-        .filter(|p| !p.as_os_str().is_empty())
+    let artifacts_base_dir = layout.artifacts_dir().to_path_buf();
+    let home_drives_dir = layout.home_drives_dir().to_path_buf();
+    let repos_dir = layout.repos_dir().to_path_buf();
+    let projects_dir = layout.projects_dir().to_path_buf();
+    let auth_storage_kind = if args
+        .home_drives_dir
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+        || args
+            .auth_store_dir
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
     {
-        (explicit, "custom-shared-dir")
-    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
-        (pvc_mount.join("provider-auth"), "k8s-rwx-pvc")
+        "custom-home-drives-dir"
+    } else if k8s_pvc_mount_path.is_some() {
+        "k8s-rwx-pvc"
     } else {
-        (args.data_dir.join("provider-auth"), "data-dir")
+        "data-dir"
     };
     let k8s_auth_pvc_configured = args
         .k8s_auth_pvc_name
@@ -986,163 +1051,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-
-    struct InitializedRunner {
-        runner: Option<Arc<dyn JobRunner>>,
-        local_runner: Option<Arc<LocalWorktreeRunner>>,
-        container_runner: Option<Arc<ContainerRunner>>,
-        runner_name: &'static str,
-    }
-
-    let InitializedRunner {
-        runner: base_runner,
-        local_runner,
-        container_runner,
-        runner_name,
-    } = match args.runner {
-        RunnerMode::Local => {
-            std::fs::create_dir_all(&args.data_dir)?;
-            let worktrees_dir = args.data_dir.join("worktrees");
-            let sandbox_cfg = LocalSandboxConfig {
-                mode: args.local_sandbox.into(),
-                extra_ro_binds: args
-                    .local_sandbox_ro_bind
-                    .iter()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .cloned()
-                    .collect(),
-                allow_gpu: args.local_sandbox_gpu,
-            };
-            let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
-                worktrees_dir,
-                sandbox_cfg,
-            )?);
-            InitializedRunner {
-                runner: Some(Arc::clone(&lr) as Arc<dyn JobRunner>),
-                local_runner: Some(lr),
-                container_runner: None,
-                runner_name: "local-worktree",
-            }
-        }
-        RunnerMode::Container | RunnerMode::Docker | RunnerMode::Podman => {
-            let cli_binary = args
-                .container_cli
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(ToString::to_string);
-            let engine = match args.runner {
-                RunnerMode::Podman => ContainerEngine::Podman,
-                RunnerMode::Docker => ContainerEngine::Docker,
-                RunnerMode::Container => ContainerEngine::detect(cli_binary.as_deref()),
-                _ => unreachable!(),
-            };
-            std::fs::create_dir_all(&args.data_dir)?;
-            std::fs::create_dir_all(&artifacts_base_dir)?;
-            let worktrees_dir = args.data_dir.join("worktrees");
-            let cfg = ContainerRunnerConfig {
-                engine,
-                cli_binary,
-                image: args.container_image.clone(),
-                worktree_root: worktrees_dir,
-                network: args
-                    .container_network
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string),
-                memory_limit: args
-                    .container_memory
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string),
-                cpu_limit: args
-                    .container_cpus
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string),
-                pids_limit: (args.container_pids_limit > 0).then_some(args.container_pids_limit),
-                selinux_relabel: args
-                    .container_selinux_relabel
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string),
-                podman_userns_keep_id: !args.podman_no_userns_keep_id,
-                add_host_gateway: args.container_add_host_gateway,
-                artifacts_dir: Some(artifacts_base_dir.clone()),
-                auth_store_dir: Some(auth_store_dir.clone()),
-            };
-            let cr = Arc::new(ContainerRunner::new(cfg)?);
-            let cli_version = cr.verify_cli().await?;
-            info!(
-                engine = engine.as_str(),
-                cli = cr.cli_bin(),
-                version = %cli_version,
-                image = %args.container_image,
-                "initialized OCI container runner"
-            );
-            if args.host.is_loopback()
-                && args
-                    .control_plane_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .is_none()
-            {
-                warn!(
-                    host = %args.host,
-                    gateway = engine.host_gateway_hostname(),
-                    "container runner bound to loopback; on Linux, containerized 'burl worker' may require --host 0.0.0.0 (with --token or OIDC) or an explicit --control-plane-url"
-                );
-            }
-            let lr = cr.local_worktrees();
-            InitializedRunner {
-                runner: Some(Arc::clone(&cr) as Arc<dyn JobRunner>),
-                local_runner: Some(lr),
-                container_runner: Some(cr),
-                runner_name: "container",
-            }
-        }
-        RunnerMode::Nodes => {
-            std::fs::create_dir_all(&args.data_dir)?;
-            info!("initializing remote compute node fleet runner (all jobs dispatch to connected `burl node` instances)");
-            InitializedRunner {
-                runner: None,
-                local_runner: None,
-                container_runner: None,
-                runner_name: "nodes",
-            }
-        }
-        RunnerMode::K8s => {
-            let cfg = K8sRunnerConfig {
-                namespace: args.k8s_namespace.clone(),
-                image: args.k8s_image.clone(),
-                service_account: args.k8s_service_account.clone(),
-                secret_name: args.k8s_secret_name.clone(),
-                pvc_name: args.k8s_pvc_name.clone(),
-                auth_pvc_name: args.k8s_auth_pvc_name.clone(),
-                cpu_request: args.k8s_cpu_request.clone(),
-                cpu_limit: args.k8s_cpu_limit.clone(),
-                memory_request: args.k8s_memory_request.clone(),
-                memory_limit: args.k8s_memory_limit.clone(),
-                ..Default::default()
-            };
-            info!(
-                namespace = %cfg.namespace,
-                image = %cfg.image,
-                "initializing Kubernetes Pod runner"
-            );
-            InitializedRunner {
-                runner: Some(Arc::new(K8sPodRunner::try_default(cfg).await?)),
-                local_runner: None,
-                container_runner: None,
-                runner_name: "k8s-pod",
-            }
-        }
-    };
 
     let default_repo = match args.default_repo {
         Some(p) => p,
@@ -1209,36 +1117,6 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
 
-    let repos_dir = if let Some(explicit) = args
-        .repos_dir
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        explicit
-    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
-        pvc_mount.join("repos")
-    } else {
-        args.data_dir.join("repos")
-    };
-    if let Err(e) = std::fs::create_dir_all(&repos_dir) {
-        warn!(path = %repos_dir.display(), error = %e, "could not pre-create shared repos directory");
-    }
-
-    let projects_dir = if let Some(explicit) = args
-        .projects_dir
-        .clone()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        explicit
-    } else if let Some(ref pvc_mount) = k8s_pvc_mount_path {
-        pvc_mount.join("projects")
-    } else {
-        args.data_dir.join("projects")
-    };
-    if let Err(e) = std::fs::create_dir_all(&projects_dir) {
-        warn!(path = %projects_dir.display(), error = %e, "could not pre-create projects directory");
-    }
-
     // Match JobManager/Project allowed roots: when `--allowed-repo-roots` is set, also permit
     // Burl's managed `repos_dir` and `projects_dir`.
     let settings_allowed_roots = if allowed_repo_roots.is_empty() {
@@ -1250,11 +1128,12 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         combined
     };
 
-    let secret_box = SecretBox::from_env_or_data_dir(encryption_key.as_deref(), &args.data_dir)?;
+    let secret_box =
+        SecretBox::from_env_or_key_path(encryption_key.as_deref(), &layout.master_key_path())?;
     let settings = Arc::new(
         SettingsService::new(store.clone(), secret_box, Arc::clone(&redactor))
             .await?
-            .with_plugins_dir(args.data_dir.join("plugins").join("runtimes"))
+            .with_plugins_dir(layout.plugins_dir())
             .with_allowed_roots(settings_allowed_roots)
             .with_env_ldap(env_ldap_config),
     );
@@ -1317,6 +1196,21 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         || oidc_service.is_some()
         || local_auth_enabled
         || ldap_enabled_at_boot;
+    let multi_user_mode = trusted_auth_header.is_some()
+        || oidc_service.is_some()
+        || local_auth_enabled
+        || ldap_enabled_at_boot;
+    let default_visibility = match args.default_visibility {
+        DefaultVisibilityArg::Private => JobVisibility::Private,
+        DefaultVisibilityArg::Shared => JobVisibility::Shared,
+        DefaultVisibilityArg::Auto => {
+            if multi_user_mode {
+                JobVisibility::Private
+            } else {
+                JobVisibility::Shared
+            }
+        }
+    };
     if !args.host.is_loopback() && !has_auth && !args.allow_insecure_no_auth {
         bail!(
             "Refusing to bind to non-loopback address {} without --token (BURL_TOKEN), --trusted-auth-header, --oidc-issuer-url, --ldap-url, or local database users (--local-auth / --bootstrap-admin-password). Pass --allow-insecure-no-auth only behind a trusted auth proxy.",
@@ -1329,11 +1223,196 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             args.host
         );
     }
+
+    struct InitializedRunner {
+        runner: Option<Arc<dyn JobRunner>>,
+        local_runner: Option<Arc<LocalWorktreeRunner>>,
+        container_runner: Option<Arc<ContainerRunner>>,
+        runner_name: &'static str,
+    }
+
+    let InitializedRunner {
+        runner: base_runner,
+        local_runner,
+        container_runner,
+        runner_name,
+    } = match args.runner {
+        RunnerMode::Local => {
+            let effective_sandbox_mode: LocalSandboxMode = match args.local_sandbox {
+                LocalSandboxArg::Auto if multi_user_mode && !args.allow_unsandboxed_multiuser => {
+                    LocalSandboxMode::Bwrap
+                }
+                LocalSandboxArg::None if multi_user_mode && !args.allow_unsandboxed_multiuser => {
+                    bail!(
+                        "Refusing to start `--runner local` with `--local-sandbox none` in multi-user mode. \
+                         Install Bubblewrap (`bwrap`) for mandatory namespace isolation, switch to `--runner container` / `--runner k8s`, \
+                         or pass `--allow-unsandboxed-multiuser` (BURL_ALLOW_UNSANDBOXED_MULTIUSER=true) only for trusted dev environments."
+                    );
+                }
+                other => other.into(),
+            };
+            let worktrees_dir = layout.worktrees_dir().to_path_buf();
+            let sandbox_cfg = LocalSandboxConfig {
+                mode: effective_sandbox_mode,
+                extra_ro_binds: args
+                    .local_sandbox_ro_bind
+                    .iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .cloned()
+                    .collect(),
+                allow_gpu: args.local_sandbox_gpu,
+                ephemeral_home: args.ephemeral_job_home,
+            };
+            let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
+                worktrees_dir,
+                sandbox_cfg,
+            ).map_err(|e| {
+                if multi_user_mode && !args.allow_unsandboxed_multiuser {
+                    anyhow::anyhow!(
+                        "{e}. Multi-user `--runner local` requires Bubblewrap (`bwrap`) isolation; \
+                         switch to `--runner container` / `--runner k8s` or pass `--allow-unsandboxed-multiuser` for dev."
+                    )
+                } else {
+                    anyhow::anyhow!("{e}")
+                }
+            })?);
+            if multi_user_mode && !lr.sandbox_active() {
+                warn!(
+                    "Multi-user mode running WITHOUT local namespace sandbox (`--allow-unsandboxed-multiuser` enabled); \
+                     host filesystem isolation between users is NOT enforced!"
+                );
+            }
+            InitializedRunner {
+                runner: Some(Arc::clone(&lr) as Arc<dyn JobRunner>),
+                local_runner: Some(lr),
+                container_runner: None,
+                runner_name: "local-worktree",
+            }
+        }
+        RunnerMode::Container | RunnerMode::Docker | RunnerMode::Podman => {
+            let cli_binary = args
+                .container_cli
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            let engine = match args.runner {
+                RunnerMode::Podman => ContainerEngine::Podman,
+                RunnerMode::Docker => ContainerEngine::Docker,
+                RunnerMode::Container => ContainerEngine::detect(cli_binary.as_deref()),
+                _ => unreachable!(),
+            };
+            let worktrees_dir = layout.worktrees_dir().to_path_buf();
+            let cfg = ContainerRunnerConfig {
+                engine,
+                cli_binary,
+                image: args.container_image.clone(),
+                worktree_root: worktrees_dir,
+                network: args
+                    .container_network
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                memory_limit: args
+                    .container_memory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                cpu_limit: args
+                    .container_cpus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                pids_limit: (args.container_pids_limit > 0).then_some(args.container_pids_limit),
+                selinux_relabel: args
+                    .container_selinux_relabel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string),
+                podman_userns_keep_id: !args.podman_no_userns_keep_id,
+                add_host_gateway: args.container_add_host_gateway,
+                artifacts_dir: Some(artifacts_base_dir.clone()),
+                auth_store_dir: Some(home_drives_dir.clone()),
+                home_drives_dir: Some(home_drives_dir.clone()),
+                ephemeral_home: args.ephemeral_job_home,
+            };
+            let cr = Arc::new(ContainerRunner::new(cfg)?);
+            let cli_version = cr.verify_cli().await?;
+            info!(
+                engine = engine.as_str(),
+                cli = cr.cli_bin(),
+                version = %cli_version,
+                image = %args.container_image,
+                "initialized OCI container runner"
+            );
+            if args.host.is_loopback()
+                && args
+                    .control_plane_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+            {
+                warn!(
+                    host = %args.host,
+                    gateway = engine.host_gateway_hostname(),
+                    "container runner bound to loopback; on Linux, containerized 'burl worker' may require --host 0.0.0.0 (with --token or OIDC) or an explicit --control-plane-url"
+                );
+            }
+            let lr = cr.local_worktrees();
+            InitializedRunner {
+                runner: Some(Arc::clone(&cr) as Arc<dyn JobRunner>),
+                local_runner: Some(lr),
+                container_runner: Some(cr),
+                runner_name: "container",
+            }
+        }
+        RunnerMode::Nodes => {
+            info!("initializing remote compute node fleet runner (all jobs dispatch to connected `burl node` instances)");
+            InitializedRunner {
+                runner: None,
+                local_runner: None,
+                container_runner: None,
+                runner_name: "nodes",
+            }
+        }
+        RunnerMode::K8s => {
+            let cfg = K8sRunnerConfig {
+                namespace: args.k8s_namespace.clone(),
+                image: args.k8s_image.clone(),
+                service_account: args.k8s_service_account.clone(),
+                secret_name: args.k8s_secret_name.clone(),
+                pvc_name: args.k8s_pvc_name.clone(),
+                auth_pvc_name: args.k8s_auth_pvc_name.clone(),
+                cpu_request: args.k8s_cpu_request.clone(),
+                cpu_limit: args.k8s_cpu_limit.clone(),
+                memory_request: args.k8s_memory_request.clone(),
+                memory_limit: args.k8s_memory_limit.clone(),
+                ..Default::default()
+            };
+            info!(
+                namespace = %cfg.namespace,
+                image = %cfg.image,
+                "initializing Kubernetes Pod runner"
+            );
+            InitializedRunner {
+                runner: Some(Arc::new(K8sPodRunner::try_default(cfg).await?)),
+                local_runner: None,
+                container_runner: None,
+                runner_name: "k8s-pod",
+            }
+        }
+    };
+
     let provider_auth = ProviderAuthService::new(
         store.clone(),
         Arc::clone(&settings),
         Arc::clone(&redactor),
-        auth_store_dir.clone(),
+        home_drives_dir.clone(),
         auth_storage_kind,
         runner_name,
         k8s_auth_pvc_configured,
@@ -1481,6 +1560,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             default_repo_path: default_repo.clone(),
             repos_dir: repos_dir.clone(),
             projects_dir: projects_dir.clone(),
+            layout: Arc::clone(&layout),
+            multi_user_mode,
+            default_visibility,
+            ephemeral_job_home: args.ephemeral_job_home,
+            disable_host_lsp: args.disable_host_lsp,
             allowed_repo_roots,
             settings: Arc::clone(&settings),
             provider_auth: Arc::clone(&provider_auth),
@@ -1606,6 +1690,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         lsp_semaphore,
         webpush,
         node_fleet,
+        layout: Arc::clone(&layout),
+        multi_user_mode,
+        default_visibility,
+        ephemeral_job_home: args.ephemeral_job_home,
+        disable_host_lsp: args.disable_host_lsp,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).
@@ -1683,8 +1772,11 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     );
     info!("Default repository path: {}", default_repo.display());
     info!(
-        "Provider CLI auth storage ({auth_storage_kind}): {}",
-        auth_store_dir.display()
+        "Virtual home drives ({auth_storage_kind}): {} · Projects root: {} · Ephemeral job home: {} · Default visibility: {}",
+        home_drives_dir.display(),
+        projects_dir.display(),
+        args.ephemeral_job_home,
+        default_visibility.as_str()
     );
     if let Some(ref pvc_path) = k8s_pvc_mount_path {
         info!(
@@ -1781,6 +1873,73 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Migrates legacy flat managed project directories (`<projects-dir>/<slug>`) into
+/// per-user (`users/<uid>/<slug>`) or `shared/<slug>` roots and updates `projects.workspace_path`.
+async fn migrate_legacy_projects(store: &JobStore, layout: &DataLayout) -> usize {
+    let Ok(projects) = store.list_projects().await else {
+        return 0;
+    };
+    let Ok(projects_root_canon) = std::fs::canonicalize(layout.projects_dir()) else {
+        return 0;
+    };
+
+    let mut migrated = 0usize;
+    for proj in projects {
+        if proj.source_kind == ProjectSourceKind::LocalPath {
+            continue;
+        }
+        let src = PathBuf::from(&proj.workspace_path);
+        if !src.is_dir() {
+            continue;
+        }
+        let Ok(src_canon) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if src_canon.parent() != Some(projects_root_canon.as_path()) {
+            continue;
+        }
+        let is_private = proj.visibility == JobVisibility::Private;
+        let dst_parent = layout.projects_dir_for_visibility(proj.created_by, is_private);
+        if is_private {
+            if let Err(e) = burl_core::ensure_private_dir(&dst_parent) {
+                warn!(project_id = %proj.id, error = %e, "failed creating per-user projects dir during migration");
+                continue;
+            }
+        } else if let Err(e) = std::fs::create_dir_all(&dst_parent) {
+            warn!(project_id = %proj.id, error = %e, "failed creating shared projects dir during migration");
+            continue;
+        }
+        let dst = dst_parent.join(&proj.slug);
+        if dst.exists() {
+            continue;
+        }
+        if let Err(e) = burl_core::move_managed_dir(&src_canon, &dst) {
+            warn!(
+                project_id = %proj.id,
+                from = %src_canon.display(),
+                to = %dst.display(),
+                error = %e,
+                "could not migrate legacy project directory; leaving in place"
+            );
+            continue;
+        }
+        let final_path = std::fs::canonicalize(&dst).unwrap_or(dst);
+        let final_str = final_path.display().to_string();
+        match store.update_project_workspace_path(proj.id, &final_str).await {
+            Ok(_) => migrated += 1,
+            Err(e) => {
+                warn!(
+                    project_id = %proj.id,
+                    error = %e,
+                    "failed updating migrated project workspace_path in store; rolling back move"
+                );
+                let _ = burl_core::move_managed_dir(&final_path, &src_canon);
+            }
+        }
+    }
+    migrated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,5 +1965,102 @@ mod tests {
         assert!(parse_duration_spec("0d").is_err());
         assert!(parse_duration_spec("-5h").is_err());
         assert!(parse_duration_spec("10w").is_err());
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_flat_projects_into_user_and_shared_roots() {
+        let tmp = std::env::temp_dir().join(format!("burl-proj-mig-{}", uuid::Uuid::new_v4()));
+        let layout = DataLayout::new(
+            tmp.join("data"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        layout.ensure_base_dirs().unwrap();
+
+        let store = JobStore::connect_sqlite(&layout.sqlite_db_path())
+            .await
+            .unwrap();
+
+        let alice = uuid::Uuid::new_v4();
+        let legacy_private = layout.projects_dir().join("alice-app");
+        let legacy_shared = layout.projects_dir().join("team-app");
+        let external_local = tmp.join("external-local-repo");
+        std::fs::create_dir_all(&legacy_private).unwrap();
+        std::fs::create_dir_all(&legacy_shared).unwrap();
+        std::fs::create_dir_all(&external_local).unwrap();
+        std::fs::write(legacy_private.join("hello.txt"), "private").unwrap();
+
+        let now = chrono::Utc::now();
+        let p_priv = burl_core::Project {
+            id: uuid::Uuid::new_v4(),
+            slug: "alice-app".into(),
+            name: "Alice App".into(),
+            description: None,
+            source_kind: ProjectSourceKind::Upload,
+            repo_url: None,
+            default_branch: Some("main".into()),
+            workspace_path: legacy_private.display().to_string(),
+            visibility: JobVisibility::Private,
+            created_by: Some(alice),
+            created_by_name: Some("Alice".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        let p_shared = burl_core::Project {
+            id: uuid::Uuid::new_v4(),
+            slug: "team-app".into(),
+            name: "Team App".into(),
+            description: None,
+            source_kind: ProjectSourceKind::Upload,
+            repo_url: None,
+            default_branch: Some("main".into()),
+            workspace_path: legacy_shared.display().to_string(),
+            visibility: JobVisibility::Shared,
+            created_by: Some(alice),
+            created_by_name: Some("Alice".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        let p_local = burl_core::Project {
+            id: uuid::Uuid::new_v4(),
+            slug: "ext".into(),
+            name: "Ext".into(),
+            description: None,
+            source_kind: ProjectSourceKind::LocalPath,
+            repo_url: None,
+            default_branch: Some("main".into()),
+            workspace_path: external_local.display().to_string(),
+            visibility: JobVisibility::Private,
+            created_by: Some(alice),
+            created_by_name: Some("Alice".into()),
+            created_at: now,
+            updated_at: now,
+        };
+
+        store.create_project(&p_priv).await.unwrap();
+        store.create_project(&p_shared).await.unwrap();
+        store.create_project(&p_local).await.unwrap();
+
+        let migrated = migrate_legacy_projects(&store, &layout).await;
+        assert_eq!(migrated, 2);
+
+        let got_priv = store.get_project(p_priv.id).await.unwrap().unwrap();
+        let got_shared = store.get_project(p_shared.id).await.unwrap().unwrap();
+        let got_local = store.get_project(p_local.id).await.unwrap().unwrap();
+
+        assert!(PathBuf::from(&got_priv.workspace_path)
+            .starts_with(std::fs::canonicalize(layout.user_projects_dir(alice)).unwrap()));
+        assert!(PathBuf::from(&got_priv.workspace_path)
+            .join("hello.txt")
+            .is_file());
+        assert!(PathBuf::from(&got_shared.workspace_path)
+            .starts_with(std::fs::canonicalize(layout.shared_projects_dir()).unwrap()));
+        assert_eq!(got_local.workspace_path, external_local.display().to_string());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

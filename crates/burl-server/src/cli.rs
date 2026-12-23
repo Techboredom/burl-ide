@@ -683,7 +683,7 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         thinking_token_budget: args.thinking_token_budget,
         orchestrator_model: args.orchestrator_model,
         orchestrator_thinking_token_budget: args.orchestrator_thinking_token_budget,
-        visibility: burl_core::JobVisibility::Shared,
+        visibility: None,
         project_id: args.project,
         task_id: args.task,
         runner_tags: args.tags,

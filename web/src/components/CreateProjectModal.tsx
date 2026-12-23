@@ -30,6 +30,7 @@ import {
 
 interface Props {
   open: boolean;
+  defaultVisibility?: JobVisibility;
   onClose: () => void;
   onCreated: (project: ProjectSummary) => void;
   onOpenGitAuthSettings: () => void;
@@ -37,6 +38,7 @@ interface Props {
 
 export function CreateProjectModal({
   open,
+  defaultVisibility = "shared",
   onClose,
   onCreated,
   onOpenGitAuthSettings,
@@ -44,7 +46,7 @@ export function CreateProjectModal({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [sourceKind, setSourceKind] = useState<ProjectSourceKind>("upload");
-  const [visibility, setVisibility] = useState<JobVisibility>("shared");
+  const [visibility, setVisibility] = useState<JobVisibility>(defaultVisibility);
   const [defaultBranch, setDefaultBranch] = useState("");
 
   // Git clone fields
@@ -68,11 +70,12 @@ export function CreateProjectModal({
 
   useEffect(() => {
     if (!open) return;
+    setVisibility(defaultVisibility);
     void api
       .listGitCredentials()
       .then(setGitCreds)
       .catch(() => {});
-  }, [open]);
+  }, [open, defaultVisibility]);
 
   if (!open) return null;
 

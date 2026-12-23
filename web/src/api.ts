@@ -36,6 +36,7 @@ import type {
   GitLogResponse,
   GitStatusResponse,
   HealthInfo,
+  HomeFilesResponse,
   Job,
   JobAuditSummary,
   JobPortsResponse,
@@ -73,6 +74,7 @@ import type {
   UpsertModelProviderRequest,
   UpsertPolicyRuleRequest,
   UpsertRuntimeConfigRequest,
+  UserHomeStorageInfo,
   UserJobTemplate,
   UserRecord,
   ImportProviderAccountRequest,
@@ -1305,6 +1307,33 @@ export const api = {
   },
   deleteRunnerNode: (id: string): Promise<{ deleted: boolean; id: string }> =>
     apiFetch<{ deleted: boolean; id: string }>(`/api/v1/nodes/${enc(id)}`, {
+      method: "DELETE",
+    }),
+
+  // --- Virtual Home Drive (`/api/v1/me/home`) ---
+  getMyStorage: (): Promise<UserHomeStorageInfo> =>
+    apiFetch<UserHomeStorageInfo>("/api/v1/me/storage"),
+  listHomeFiles: (path = "."): Promise<HomeFilesResponse> =>
+    apiFetch<HomeFilesResponse>(`/api/v1/me/home/files?path=${enc(path)}`),
+  readHomeFile: (path: string): Promise<FileContentResponse> =>
+    apiFetch<FileContentResponse>(`/api/v1/me/home/file?path=${enc(path)}`),
+  writeHomeFile: (path: string, content: string): Promise<{ ok: boolean; path: string }> =>
+    apiFetch<{ ok: boolean; path: string }>("/api/v1/me/home/file", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
+  mkdirHome: (path: string): Promise<{ ok: boolean; path: string }> =>
+    apiFetch<{ ok: boolean; path: string }>("/api/v1/me/home/mkdir", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  renameHomePath: (from: string, to: string): Promise<{ ok: boolean; from: string; to: string }> =>
+    apiFetch<{ ok: boolean; from: string; to: string }>("/api/v1/me/home/rename", {
+      method: "POST",
+      body: JSON.stringify({ from, to }),
+    }),
+  deleteHomeFile: (path: string): Promise<{ ok: boolean; path: string }> =>
+    apiFetch<{ ok: boolean; path: string }>(`/api/v1/me/home/file?path=${enc(path)}`, {
       method: "DELETE",
     }),
 };

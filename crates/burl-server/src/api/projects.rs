@@ -243,7 +243,17 @@ pub(super) async fn create_project(
         .map(ToString::to_string);
 
     let store = state.manager.store();
-    let projects_dir = state.manager.projects_dir();
+    let resolved_visibility = req.visibility.unwrap_or(state.default_visibility);
+    let target_projects_dir = state.layout.projects_dir_for_visibility(
+        actor.user_id,
+        resolved_visibility == JobVisibility::Private,
+    );
+    if resolved_visibility == JobVisibility::Private {
+        burl_core::ensure_private_dir(&target_projects_dir)?;
+    } else {
+        std::fs::create_dir_all(&target_projects_dir).map_err(BurlError::Io)?;
+    }
+    let projects_dir = target_projects_dir.as_path();
     let base_slug = projects::derive_project_slug(&name)?;
     let slug_exists = store.get_project_by_slug(&base_slug).await?.is_some();
     let slug = projects::unique_project_slug(&base_slug, projects_dir, slug_exists);
@@ -317,21 +327,10 @@ pub(super) async fn create_project(
                     "local_path is not a directory: {local_raw}"
                 ))));
             }
-            let allowed_roots = state.manager.allowed_repo_roots();
-            if !allowed_roots.is_empty() {
-                let repos_root = std::fs::canonicalize(state.manager.repos_dir())
-                    .unwrap_or_else(|_| state.manager.repos_dir().clone());
-                let proj_root = std::fs::canonicalize(projects_dir)
-                    .unwrap_or_else(|_| projects_dir.clone());
-                let ok = canonical.starts_with(&repos_root)
-                    || canonical.starts_with(&proj_root)
-                    || allowed_roots.iter().any(|r| canonical.starts_with(r));
-                if !ok {
-                    return Err(ApiError(BurlError::Forbidden(
-                        "local_path is outside configured --allowed-repo-roots".to_string(),
-                    )));
-                }
-            }
+            state
+                .manager
+                .verify_allowed_repo_path_for_actor(&canonical, &actor)
+                .await?;
             let origin = projects::detect_git_remote_origin(&canonical).await;
             let branch = req
                 .default_branch
@@ -354,7 +353,7 @@ pub(super) async fn create_project(
         repo_url,
         default_branch,
         workspace_path,
-        visibility: req.visibility,
+        visibility: resolved_visibility,
         created_by: actor.user_id,
         created_by_name: Some(actor.display_name.clone()),
         created_at: now,
@@ -935,7 +934,7 @@ pub(super) async fn launch_project_task_job(
         thinking_token_budget: req.thinking_token_budget,
         orchestrator_model: req.orchestrator_model,
         orchestrator_thinking_token_budget: req.orchestrator_thinking_token_budget,
-        visibility: req.visibility.unwrap_or(project.visibility),
+        visibility: Some(req.visibility.unwrap_or(project.visibility)),
         project_id: Some(project_id),
         task_id: Some(task_id),
         runner_tags: Vec::new(),
@@ -1408,9 +1407,16 @@ pub(super) async fn project_lsp_status(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let project = load_project_for_view(&state, &actor, id).await?;
     let ws = project_workspace_dir(&project)?;
-    let servers = lsp::list_available_servers(&ws);
+    let supported = state.manager.local_sandbox_active()
+        || (!state.disable_host_lsp && !state.multi_user_mode);
+    let servers = if supported {
+        lsp::list_available_servers(&ws)
+    } else {
+        Vec::new()
+    };
     Ok(Json(serde_json::json!({
-        "supported": true,
+        "supported": supported,
+        "sandboxed": state.manager.local_sandbox_active(),
         "servers": servers,
     })))
 }
@@ -1432,9 +1438,12 @@ pub(super) async fn project_lsp_ws(
             ))
         })?;
     let (lang, cmd_spec) = lsp::prepare_lsp_session(&language, &ws_path)?;
+    let sandbox_exec = state
+        .manager
+        .prepare_sandboxed_lsp(&actor, &ws_path, &cmd_spec)?;
     let shutdown = state.shutdown_token.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         let _permit = permit;
-        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown).await;
+        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown, sandbox_exec).await;
     }))
 }

@@ -106,10 +106,35 @@ impl LocalWorktreeRunner {
         self.sandbox.kind_name()
     }
 
+    pub fn ephemeral_home(&self) -> bool {
+        self.sandbox.ephemeral_home()
+    }
+
     fn sandbox_home_dir(&self, job_id: Uuid) -> PathBuf {
         self.worktrees_dir
             .join(".sandbox-homes")
             .join(job_id.to_string())
+    }
+
+    fn resolve_sandbox_home_for_launch(&self, job_id: Uuid, launch: &LaunchSpec) -> Result<PathBuf> {
+        if !self.sandbox.ephemeral_home() {
+            if let Some(raw_home) = launch
+                .env
+                .get("BURL_USER_HOME_DIR")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(raw_home);
+                if p.is_absolute() {
+                    burl_core::ensure_private_dir(&p)?;
+                    return Ok(p);
+                }
+            }
+        }
+        let home_dir = self.sandbox_home_dir(job_id);
+        burl_core::ensure_private_dir(&home_dir)?;
+        Ok(home_dir)
     }
 
     /// Wraps a command in the configured local namespace sandbox (e.g. `bwrap`) if active.
@@ -122,16 +147,46 @@ impl LocalWorktreeRunner {
         if !self.sandbox.is_active() {
             return Ok(None);
         }
-        let home_dir = self.sandbox_home_dir(handle.job_id);
-        std::fs::create_dir_all(&home_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let home_dir = self.resolve_sandbox_home_for_launch(handle.job_id, launch)?;
         Ok(self
             .sandbox
             .wrap_launch(handle, launch, &home_dir, interactive_pty))
+    }
+
+    /// Wraps an arbitrary workspace-scoped command (LSP server, ACP agent, interactive shell)
+    /// inside `bwrap` with access ONLY to `workspace_dir` and `user_home_dir`.
+    pub fn wrap_workspace_command(
+        &self,
+        workspace_dir: &Path,
+        user_home_dir: &Path,
+        launch: &LaunchSpec,
+        interactive_pty: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if !self.sandbox.is_active() {
+            return Ok(None);
+        }
+        burl_core::ensure_private_dir(user_home_dir)?;
+        Ok(self
+            .sandbox
+            .wrap_workspace_command(workspace_dir, user_home_dir, launch, interactive_pty))
+    }
+
+    /// Wraps a home-only command (such as an interactive CLI provider login PTY) inside `bwrap`
+    /// mounting ONLY `user_home_dir` at `/home/burl`.
+    pub fn wrap_home_only_command(
+        &self,
+        user_home_dir: &Path,
+        program: &str,
+        args: &[String],
+        interactive_pty: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if !self.sandbox.is_active() {
+            return Ok(None);
+        }
+        burl_core::ensure_private_dir(user_home_dir)?;
+        Ok(self
+            .sandbox
+            .wrap_home_only_command(user_home_dir, program, args, interactive_pty))
     }
 
     /// Detects an available container CLI (`BURL_CONTAINER_BIN`, `docker`, or `podman`) on PATH.
@@ -170,66 +225,77 @@ impl LocalWorktreeRunner {
     /// known job in the store and are not actively running. Also runs `git worktree prune` on any
     /// parent repositories discovered from those worktrees.
     pub async fn gc_orphaned_worktrees(&self, known_job_ids: &HashSet<Uuid>) -> usize {
-        let mut entries = match tokio::fs::read_dir(&self.worktrees_dir).await {
-            Ok(rd) => rd,
-            Err(e) => {
-                warn!(
-                    dir = %self.worktrees_dir.display(),
-                    error = %e,
-                    "failed to read worktrees directory during GC"
-                );
-                return 0;
-            }
-        };
-
         let active_ids: HashSet<Uuid> = {
             let active = self.active.lock().await;
             active.keys().copied().collect()
         };
 
+        // Sweep legacy flat UUIDs, shared/, and users/<uid>/ directories under worktrees_dir.
+        let mut parent_dirs: Vec<PathBuf> = vec![
+            self.worktrees_dir.clone(),
+            self.worktrees_dir.join("shared"),
+        ];
+        let users_root = self.worktrees_dir.join("users");
+        if let Ok(mut rd) = tokio::fs::read_dir(&users_root).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                if entry.path().is_dir() {
+                    parent_dirs.push(entry.path());
+                }
+            }
+        }
+
         let mut removed = 0usize;
         let mut repos_to_prune: HashSet<PathBuf> = HashSet::new();
 
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
+        for scan_dir in parent_dirs {
+            let mut entries = match tokio::fs::read_dir(&scan_dir).await {
+                Ok(rd) => rd,
+                Err(_) => continue,
             };
-            let Ok(job_id) = Uuid::parse_str(name_str) else {
-                continue;
-            };
-            if known_job_ids.contains(&job_id) || active_ids.contains(&job_id) {
-                continue;
-            }
 
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-
-            // Try to discover parent repo git-common-dir so we can prune stale worktree metadata.
-            if let Some(common_git_dir) = Self::detect_git_common_dir(&path).await {
-                if let Some(parent) = common_git_dir.parent() {
-                    repos_to_prune.insert(parent.to_path_buf());
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(job_id) = Uuid::parse_str(name_str) else {
+                    continue;
+                };
+                if known_job_ids.contains(&job_id) || active_ids.contains(&job_id) {
+                    continue;
                 }
-            }
 
-            match tokio::fs::remove_dir_all(&path).await {
-                Ok(()) => {
-                    removed += 1;
-                    info!(
-                        job_id = %job_id,
-                        path = %path.display(),
-                        "pruned orphaned worktree directory"
-                    );
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
                 }
-                Err(e) => {
-                    warn!(
-                        job_id = %job_id,
-                        path = %path.display(),
-                        error = %e,
-                        "failed to remove orphaned worktree directory"
-                    );
+
+                // Try to discover parent repo git-common-dir so we can prune stale worktree metadata.
+                if path.join(".git").is_file() {
+                    if let Some(common_git_dir) = Self::detect_git_common_dir(&path).await {
+                        if let Some(parent) = common_git_dir.parent() {
+                            repos_to_prune.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+
+                match tokio::fs::remove_dir_all(&path).await {
+                    Ok(()) => {
+                        removed += 1;
+                        info!(
+                            job_id = %job_id,
+                            path = %path.display(),
+                            "pruned orphaned worktree directory"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            job_id = %job_id,
+                            path = %path.display(),
+                            error = %e,
+                            "failed to remove orphaned worktree directory"
+                        );
+                    }
                 }
             }
         }
@@ -378,21 +444,127 @@ impl JobRunner for LocalWorktreeRunner {
 
         let short_id = &spec.job_id.to_string()[..8];
         let branch = format!("burl/{short_id}");
-        let worktree_path = self.worktrees_dir.join(spec.job_id.to_string());
+        let owner_dir = match spec.owner_user_id {
+            Some(uid) => {
+                let d = self.worktrees_dir.join("users").join(uid.to_string());
+                burl_core::ensure_private_dir(&d)?;
+                d
+            }
+            None => {
+                let d = self.worktrees_dir.join("shared");
+                std::fs::create_dir_all(&d)?;
+                d
+            }
+        };
+        let worktree_path = owner_dir.join(spec.job_id.to_string());
         let base_ref = spec
             .base_branch
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("HEAD");
-        validate_git_ref_name(base_ref)?;
+            .filter(|s| !s.is_empty());
+        if let Some(b) = base_ref {
+            validate_git_ref_name(b)?;
+        }
 
+        // When sandboxing is active (or standalone isolation is explicitly requested),
+        // create a self-contained `--no-hardlinks` git clone instead of a shared git worktree
+        // so `bwrap` NEVER mounts the parent repository's `.git` directory across jobs/users.
+        if spec.isolated_clone || self.sandbox.is_active() {
+            if worktree_path.exists() {
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+            }
+            let mut clone_cmd = sanitized_git();
+            clone_cmd.args(["-c", "protocol.file.allow=always", "clone", "--no-hardlinks"]);
+            if let Some(base) = base_ref {
+                clone_cmd.args(["--branch", base]);
+            }
+            clone_cmd
+                .arg("--")
+                .arg(&repo_root)
+                .arg(&worktree_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let out = clone_cmd.output().await?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+                return Err(BurlError::Runner(format!(
+                    "failed to create isolated git clone: {stderr}"
+                )));
+            }
+
+            let co = sanitized_git()
+                .arg("-C")
+                .arg(&worktree_path)
+                .args(["checkout", "-B", &branch])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await?;
+            if !co.status.success() {
+                let stderr = String::from_utf8_lossy(&co.stderr).trim().to_string();
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+                return Err(BurlError::Runner(format!(
+                    "failed to checkout isolated branch '{branch}': {stderr}"
+                )));
+            }
+
+            // Preserve upstream `origin` URL rather than leaking the local host repo path.
+            if let Ok(origin_out) = sanitized_git()
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["remote", "get-url", "origin"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .await
+            {
+                if origin_out.status.success() {
+                    let upstream = String::from_utf8_lossy(&origin_out.stdout)
+                        .trim()
+                        .to_string();
+                    if !upstream.is_empty() && !upstream.starts_with('-') {
+                        let _ = sanitized_git()
+                            .arg("-C")
+                            .arg(&worktree_path)
+                            .args(["remote", "set-url", "origin", "--", &upstream])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                }
+            }
+
+            let base_label = base_ref.unwrap_or("HEAD");
+            debug!(
+                job_id = %spec.job_id,
+                workspace = %worktree_path.display(),
+                branch = %branch,
+                "provisioned standalone isolated git clone"
+            );
+
+            return Ok(WorkspaceHandle {
+                job_id: spec.job_id,
+                path: worktree_path,
+                repo_root: Some(repo_root),
+                base_branch: spec.base_branch.clone(),
+                branch: Some(branch.clone()),
+                is_worktree: false,
+                note: Some(format!(
+                    "Standalone isolated git clone checked out on branch '{branch}' from '{base_label}'."
+                )),
+            });
+        }
+
+        let base_ref_str = base_ref.unwrap_or("HEAD");
         let out = sanitized_git()
             .arg("-C")
             .arg(&repo_root)
             .args(["worktree", "add", "-b", &branch, "--"])
             .arg(&worktree_path)
-            .arg(base_ref)
+            .arg(base_ref_str)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -401,7 +573,7 @@ impl JobRunner for LocalWorktreeRunner {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(BurlError::Runner(format!(
-                "failed to create git worktree from '{base_ref}': {stderr}"
+                "failed to create git worktree from '{base_ref_str}': {stderr}"
             )));
         }
 
@@ -413,7 +585,7 @@ impl JobRunner for LocalWorktreeRunner {
         );
 
         let note =
-            format!("Isolated git worktree checked out on branch '{branch}' from '{base_ref}'.");
+            format!("Isolated git worktree checked out on branch '{branch}' from '{base_ref_str}'.");
 
         Ok(WorkspaceHandle {
             job_id: spec.job_id,
@@ -440,6 +612,11 @@ impl JobRunner for LocalWorktreeRunner {
         };
         scrub_std_command_env(&mut std_cmd);
         for (k, v) in &launch.env {
+            if k.eq_ignore_ascii_case("BURL_USER_HOME_DIR")
+                || k.eq_ignore_ascii_case("BURL_USER_HOME_SUBPATH")
+            {
+                continue;
+            }
             if is_allowed_launch_env(&launch.program, &launch.args, k) && !v.contains('\0') {
                 std_cmd.env(k, v);
             }
@@ -592,6 +769,15 @@ impl JobRunner for LocalWorktreeRunner {
             let _ = tokio::fs::remove_dir_all(&sandbox_home).await;
         }
         if !handle.is_worktree {
+            // Standalone isolated clones created inside `worktrees_dir` must still be removed on cleanup.
+            if let (Ok(canon_root), Ok(canon_ws)) = (
+                std::fs::canonicalize(&self.worktrees_dir),
+                std::fs::canonicalize(&handle.path),
+            ) {
+                if canon_ws.starts_with(&canon_root) && canon_ws != canon_root {
+                    let _ = tokio::fs::remove_dir_all(&canon_ws).await;
+                }
+            }
             return Ok(());
         }
 
@@ -857,6 +1043,83 @@ mod tests {
         assert!(known_dir.exists());
         assert!(!orphan_dir.exists());
         assert!(non_uuid_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn gc_and_standalone_clone_respect_per_user_worktrees_partitioning() {
+        let base = std::env::temp_dir().join(format!("burl-wt-user-{}", Uuid::new_v4()));
+        let runner = LocalWorktreeRunner::new(base.clone()).expect("runner init");
+
+        let alice = Uuid::new_v4();
+        let known_id = Uuid::new_v4();
+        let orphan_id = Uuid::new_v4();
+        let known_dir = base.join("users").join(alice.to_string()).join(known_id.to_string());
+        let orphan_dir = base.join("users").join(alice.to_string()).join(orphan_id.to_string());
+        std::fs::create_dir_all(&known_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+
+        let mut known = HashSet::new();
+        known.insert(known_id);
+        let pruned = runner.gc_orphaned_worktrees(&known).await;
+        assert_eq!(pruned, 1);
+        assert!(known_dir.exists());
+        assert!(!orphan_dir.exists());
+
+        // Provision a standalone isolated clone inside users/<alice>/<job_id>
+        let repo = base.join("src-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "-A"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let job_id = Uuid::new_v4();
+        let handle = runner
+            .provision(&RunSpec {
+                job_id,
+                repo_path: repo.clone(),
+                base_branch: None,
+                owner_user_id: Some(alice),
+                isolated_clone: true,
+            })
+            .await
+            .unwrap();
+
+        assert!(!handle.is_worktree);
+        assert!(handle
+            .path
+            .starts_with(base.join("users").join(alice.to_string())));
+        assert!(handle.path.join(".git").is_dir());
+
+        runner.cleanup(&handle).await.unwrap();
+        assert!(!handle.path.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -632,10 +632,15 @@ pub(super) async fn git_log(
 // Phase 7B: Managed Repositories
 // ---------------------------------------------------------------------------
 
-pub(super) async fn list_repos(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub(super) async fn list_repos(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Json<serde_json::Value> {
     let effective_default = state.manager.effective_default_repo_path().await;
-    let repos = repos::discover_repos(
-        state.manager.repos_dir(),
+    let user_repos = actor.user_id.map(|uid| state.layout.user_repos_dir(uid));
+    let repos = repos::discover_repos_for_user(
+        &state.layout.shared_repos_dir(),
+        user_repos.as_deref(),
         state.manager.allowed_repo_roots(),
         &effective_default,
     )
@@ -649,17 +654,42 @@ pub(super) async fn clone_repo(
     Json(req): Json<CloneRepoRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     require_create_jobs(&actor)?;
+    let use_shared = if req.shared {
+        if !actor.role.can_manage_system() {
+            return Err(ApiError(BurlError::Forbidden(
+                "only Admin or Operator roles can clone into shared team repositories".to_string(),
+            )));
+        }
+        true
+    } else {
+        !state.multi_user_mode || actor.user_id.is_none()
+    };
+
+    let target_dir = if use_shared {
+        state.layout.shared_repos_dir()
+    } else {
+        let uid = actor.user_id.expect("checked above");
+        let d = state.layout.user_repos_dir(uid);
+        burl_core::ensure_private_dir(&d)?;
+        d
+    };
+
     let auth = state
         .settings
         .resolve_git_auth_for_user(Some(&req.url), req.credential_id.as_deref(), actor.user_id)
         .await?;
-    let repo = repos::clone_or_fetch_repo(
-        state.manager.repos_dir(),
+    let mut repo = repos::clone_or_fetch_repo(
+        &target_dir,
         &req.url,
         req.name.as_deref(),
         auth.as_ref(),
     )
     .await?;
+    repo.scope = if use_shared {
+        "shared".to_string()
+    } else {
+        "personal".to_string()
+    };
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "repo": repo })),
@@ -668,11 +698,14 @@ pub(super) async fn clone_repo(
 
 async fn resolve_repo_path(
     state: &AppState,
+    actor: &ActorContext,
     repo_id: &str,
 ) -> Result<(repos::RepoSummary, std::path::PathBuf), ApiError> {
     let effective_default = state.manager.effective_default_repo_path().await;
-    let summary = repos::resolve_repo_by_id(
-        state.manager.repos_dir(),
+    let user_repos = actor.user_id.map(|uid| state.layout.user_repos_dir(uid));
+    let summary = repos::resolve_repo_by_id_for_user(
+        &state.layout.shared_repos_dir(),
+        user_repos.as_deref(),
         state.manager.allowed_repo_roots(),
         &effective_default,
         repo_id,
@@ -690,7 +723,21 @@ pub(super) async fn delete_repo(
     Path(repo_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     require_create_jobs(&actor)?;
-    let deleted = repos::delete_cached_repo(state.manager.repos_dir(), &repo_id).await?;
+    let mut deleted = false;
+    if let Some(uid) = actor.user_id {
+        let user_dir = state.layout.user_repos_dir(uid);
+        if repos::delete_cached_repo(&user_dir, &repo_id).await? {
+            deleted = true;
+        }
+    }
+    if !deleted {
+        if state.multi_user_mode && !actor.role.can_manage_system() {
+            return Err(ApiError(BurlError::Forbidden(
+                "only Admin or Operator roles can delete shared cached repositories".to_string(),
+            )));
+        }
+        deleted = repos::delete_cached_repo(&state.layout.shared_repos_dir(), &repo_id).await?;
+    }
     if !deleted {
         return Err(BurlError::InvalidRequest(format!(
             "managed cached repository '{repo_id}' not found"
@@ -704,7 +751,7 @@ pub(super) async fn delete_repo(
         "repo.deleted",
         Some("repo"),
         Some(&repo_id),
-        format!("Removed cached repository '{repo_id}' from shared storage"),
+        format!("Removed cached repository '{repo_id}'"),
         serde_json::json!({ "repo_id": repo_id }),
         ip,
     )
@@ -714,10 +761,11 @@ pub(super) async fn delete_repo(
 
 pub(super) async fn repo_list_files(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let entries = workspace::list_directory(&ws, &query.path)?;
     Ok(Json(serde_json::json!({
         "path": if query.path.trim().is_empty() { "." } else { query.path.trim() },
@@ -727,9 +775,10 @@ pub(super) async fn repo_list_files(
 
 pub(super) async fn repo_list_file_index(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let files = tokio::task::spawn_blocking(move || workspace::list_file_index(&ws))
         .await
         .map_err(|e| BurlError::Runner(format!("file index task failed: {e}")))??;
@@ -738,10 +787,11 @@ pub(super) async fn repo_list_file_index(
 
 pub(super) async fn repo_read_file(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<workspace::FileContentResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let res = workspace::read_workspace_file(&ws, &query.path)?;
     Ok(Json(res))
 }
@@ -753,17 +803,18 @@ pub(super) async fn repo_write_file(
     Json(req): Json<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     workspace::write_workspace_file(&ws, &req)?;
     Ok(Json(serde_json::json!({ "ok": true, "path": req.path })))
 }
 
 pub(super) async fn repo_search_files(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<workspace::WorkspaceSearchResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let q = query.q.clone();
     let limit = query.limit;
     let res = tokio::task::spawn_blocking(move || workspace::search_workspace(&ws, &q, limit))
@@ -779,7 +830,7 @@ pub(super) async fn repo_mkdir(
     Json(req): Json<MkdirRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let created = workspace::create_directory(&ws, &req.path)?;
     Ok(Json(serde_json::json!({ "ok": true, "path": created })))
 }
@@ -791,7 +842,7 @@ pub(super) async fn repo_rename_path(
     Json(req): Json<RenamePathRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     workspace::rename_path(&ws, &req)?;
     Ok(Json(
         serde_json::json!({ "ok": true, "from": req.from, "to": req.to }),
@@ -805,16 +856,17 @@ pub(super) async fn repo_delete_file(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     workspace::delete_path(&ws, &query.path)?;
     Ok(Json(serde_json::json!({ "ok": true, "path": query.path })))
 }
 
 pub(super) async fn repo_git_status(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
 ) -> Result<Json<workspace::GitStatusResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_status(workspace::WorkspaceExec::Local(&ws)).await?,
     ))
@@ -822,10 +874,11 @@ pub(super) async fn repo_git_status(
 
 pub(super) async fn repo_git_diff(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
     Query(query): Query<OptionalPathQuery>,
 ) -> Result<Json<workspace::GitDiffResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_diff(workspace::WorkspaceExec::Local(&ws), query.path.as_deref()).await?,
     ))
@@ -838,7 +891,7 @@ pub(super) async fn repo_git_stage(
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_stage(workspace::WorkspaceExec::Local(&ws), &req).await?,
     ))
@@ -851,7 +904,7 @@ pub(super) async fn repo_git_unstage(
     Json(req): Json<GitPathRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_unstage(workspace::WorkspaceExec::Local(&ws), &req).await?,
     ))
@@ -864,7 +917,7 @@ pub(super) async fn repo_git_discard(
     Json(req): Json<GitDiscardRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_discard(workspace::WorkspaceExec::Local(&ws), &req).await?,
     ))
@@ -872,9 +925,10 @@ pub(super) async fn repo_git_discard(
 
 pub(super) async fn repo_git_branches(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
 ) -> Result<Json<workspace::GitBranchesResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_branches(workspace::WorkspaceExec::Local(&ws)).await?,
     ))
@@ -887,7 +941,7 @@ pub(super) async fn repo_git_checkout(
     Json(req): Json<GitCheckoutRequest>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_checkout(workspace::WorkspaceExec::Local(&ws), &req).await?,
     ))
@@ -899,7 +953,7 @@ pub(super) async fn repo_git_fetch(
     Path(repo_id): Path<String>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let target = WorkspaceTarget::Local(ws.clone());
     let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
     Ok(Json(
@@ -913,7 +967,7 @@ pub(super) async fn repo_git_pull(
     Path(repo_id): Path<String>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let target = WorkspaceTarget::Local(ws.clone());
     let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
     Ok(Json(
@@ -923,10 +977,11 @@ pub(super) async fn repo_git_pull(
 
 pub(super) async fn repo_git_log(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
     Query(query): Query<GitLogQuery>,
 ) -> Result<Json<workspace::GitLogResponse>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     Ok(Json(
         workspace::git_log(workspace::WorkspaceExec::Local(&ws), query.limit).await?,
     ))
@@ -942,7 +997,7 @@ pub(super) async fn repo_git_commit(
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
     let author = actor_git_author(&actor);
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let res =
         workspace::git_commit(workspace::WorkspaceExec::Local(&ws), &req, Some(&author)).await?;
     let ip = extract_client_ip(&state, &headers, Some(peer));
@@ -968,7 +1023,7 @@ pub(super) async fn repo_git_push(
     Path(repo_id): Path<String>,
 ) -> Result<Json<workspace::GitActionResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let target = WorkspaceTarget::Local(ws.clone());
     let auth = resolve_target_git_auth(&state, &target, actor.user_id).await?;
     let res = workspace::git_push(workspace::WorkspaceExec::Local(&ws), auth.as_ref()).await?;
@@ -992,7 +1047,7 @@ pub(super) async fn repo_git_forge_info(
     Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
 ) -> Result<Json<ForgeRemoteInfo>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let exec = workspace::WorkspaceExec::Local(&ws);
     if !exec.is_git_repository().await? {
         return Ok(Json(ForgeRemoteInfo {
@@ -1052,7 +1107,7 @@ pub(super) async fn repo_git_create_pr(
     Json(req): Json<GitCreatePrRequest>,
 ) -> Result<Json<workspace::GitCreatePrResponse>, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let exec = workspace::WorkspaceExec::Local(&ws);
     let title = req.title.trim();
     if title.is_empty() {
@@ -1138,12 +1193,20 @@ pub(super) async fn repo_git_create_pr(
 
 pub(super) async fn repo_lsp_status(
     State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
     Path(repo_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_, ws) = resolve_repo_path(&state, &repo_id).await?;
-    let servers = lsp::list_available_servers(&ws);
+    let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
+    let supported = state.manager.local_sandbox_active()
+        || (!state.disable_host_lsp && !state.multi_user_mode);
+    let servers = if supported {
+        lsp::list_available_servers(&ws)
+    } else {
+        Vec::new()
+    };
     Ok(Json(serde_json::json!({
-        "supported": true,
+        "supported": supported,
+        "sandboxed": state.manager.local_sandbox_active(),
         "servers": servers,
     })))
 }
@@ -1155,7 +1218,7 @@ pub(super) async fn repo_lsp_ws(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     require_create_jobs(&actor)?;
-    let (_, ws_path) = resolve_repo_path(&state, &repo_id).await?;
+    let (_, ws_path) = resolve_repo_path(&state, &actor, &repo_id).await?;
     let permit = Arc::clone(&state.lsp_semaphore)
         .try_acquire_owned()
         .map_err(|_| {
@@ -1165,10 +1228,13 @@ pub(super) async fn repo_lsp_ws(
             ))
         })?;
     let (lang, cmd_spec) = lsp::prepare_lsp_session(&language, &ws_path)?;
+    let sandbox_exec = state
+        .manager
+        .prepare_sandboxed_lsp(&actor, &ws_path, &cmd_spec)?;
     let shutdown = state.shutdown_token.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         let _permit = permit;
-        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown).await;
+        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown, sandbox_exec).await;
     }))
 }
 
@@ -1182,16 +1248,20 @@ pub(super) async fn get_job_lsp_status(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _ = load_job_for_view(&state, &actor, id).await?;
+    let host_allowed = state.manager.local_sandbox_active()
+        || (!state.disable_host_lsp && !state.multi_user_mode);
     match state.manager.resolve_job_workspace_target(id).await? {
-        WorkspaceTarget::Local(path) => {
+        WorkspaceTarget::Local(path) if host_allowed => {
             let servers = lsp::list_available_servers(&path);
             Ok(Json(serde_json::json!({
                 "supported": true,
+                "sandboxed": state.manager.local_sandbox_active(),
                 "servers": servers,
             })))
         }
-        WorkspaceTarget::RemoteExec(_) => Ok(Json(serde_json::json!({
+        _ => Ok(Json(serde_json::json!({
             "supported": false,
+            "sandboxed": state.manager.local_sandbox_active(),
             "servers": [],
         }))),
     }
@@ -1222,9 +1292,12 @@ pub(super) async fn job_lsp_ws(
             ))
         })?;
     let (lang, cmd_spec) = lsp::prepare_lsp_session(&language, &ws_path)?;
+    let sandbox_exec = state
+        .manager
+        .prepare_sandboxed_lsp(&actor, &ws_path, &cmd_spec)?;
     let shutdown = state.shutdown_token.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         let _permit = permit;
-        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown).await;
+        lsp::handle_lsp_websocket(socket, lang, cmd_spec, ws_path, shutdown, sandbox_exec).await;
     }))
 }

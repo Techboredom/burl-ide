@@ -278,6 +278,29 @@ export interface ServerInfo {
   preview_port?: number | null;
   connected_nodes?: number;
   local_sandbox?: string;
+  multi_user_mode?: boolean;
+  default_visibility?: JobVisibility;
+  ephemeral_job_home?: boolean;
+}
+
+export interface UserHomeStorageInfo {
+  home_enabled: boolean;
+  ephemeral_job_home: boolean;
+  mount_path: string;
+  scope: "personal" | "shared";
+  used_bytes: number;
+  file_count: number;
+  multi_user_mode: boolean;
+  local_sandbox: string;
+  runner: string;
+  default_visibility: string;
+}
+
+export interface HomeFilesResponse {
+  scope: "personal" | "shared";
+  mount_path: string;
+  path: string;
+  entries: FileEntry[];
 }
 
 export type PreviewIsolationMode = "domain" | "port" | "sandboxed";

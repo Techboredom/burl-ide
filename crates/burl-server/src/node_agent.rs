@@ -226,6 +226,7 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
                     .cloned()
                     .collect(),
                 allow_gpu: args.local_sandbox_gpu,
+                ephemeral_home: false,
             };
             let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
                 worktrees_dir,
@@ -285,6 +286,8 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
                 add_host_gateway: args.container_add_host_gateway,
                 artifacts_dir: Some(args.data_dir.join("artifacts")),
                 auth_store_dir: Some(args.data_dir.join("provider-auth")),
+                home_drives_dir: Some(args.data_dir.join("homes")),
+                ephemeral_home: false,
             };
             let cr = Arc::new(ContainerRunner::new(cfg)?);
             let ver = cr.verify_cli().await?;
@@ -988,6 +991,8 @@ async fn handle_provision_job(
         job_id,
         repo_path: PathBuf::from(&target_repo),
         base_branch,
+        owner_user_id: None,
+        isolated_clone: true,
     };
     runtime
         .runner

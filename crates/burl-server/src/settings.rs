@@ -60,7 +60,13 @@ pub struct SecretBox {
 }
 
 impl SecretBox {
+    #[cfg(test)]
     pub fn from_env_or_data_dir(explicit_key: Option<&str>, data_dir: &Path) -> Result<Self> {
+        let key_path = data_dir.join(".burl-master.key");
+        Self::from_env_or_key_path(explicit_key, &key_path)
+    }
+
+    pub fn from_env_or_key_path(explicit_key: Option<&str>, key_path: &Path) -> Result<Self> {
         let (key_bytes, source_label, raw_secret) = if let Some(raw) =
             explicit_key.map(str::trim).filter(|s| !s.is_empty())
         {
@@ -69,7 +75,6 @@ impl SecretBox {
             arr.copy_from_slice(d.as_ref());
             (arr, "env", raw.to_string())
         } else {
-            let key_path = data_dir.join(".burl-master.key");
             warn!(
                 key_file = %key_path.display(),
                 "BURL_ENCRYPTION_KEY is not set; using local data-dir master key file. Set BURL_ENCRYPTION_KEY in production!"
@@ -79,21 +84,23 @@ impl SecretBox {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(
-                        &key_path,
+                        key_path,
                         std::fs::Permissions::from_mode(0o600),
                     );
                 }
-                std::fs::read_to_string(&key_path)
+                std::fs::read_to_string(key_path)
                     .map_err(|e| BurlError::Store(format!("failed to read master key: {e}")))?
             } else {
-                std::fs::create_dir_all(data_dir)?;
+                if let Some(parent) = key_path.parent() {
+                    burl_core::ensure_private_dir(parent)?;
+                }
                 let rng = SystemRandom::new();
                 let mut bytes = [0u8; 32];
                 rng.fill(&mut bytes).map_err(|_| {
                     BurlError::Store("failed to generate encryption master key".to_string())
                 })?;
                 let encoded = BASE64.encode(bytes);
-                write_restricted_file(&key_path, encoded.as_bytes(), 0o600)?;
+                write_restricted_file(key_path, encoded.as_bytes(), 0o600)?;
                 encoded
             };
             let trimmed = raw.trim().to_string();

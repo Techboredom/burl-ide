@@ -109,6 +109,20 @@ pub async fn sqlite_update_project(pool: &SqlitePool, project: &Project) -> Resu
     sqlite_get_project(pool, project.id).await
 }
 
+pub async fn sqlite_update_project_workspace_path(
+    pool: &SqlitePool,
+    id: Uuid,
+    workspace_path: &str,
+) -> Result<bool> {
+    let res = sqlx::query("UPDATE projects SET workspace_path = ?2 WHERE id = ?1")
+        .bind(id.to_string())
+        .bind(workspace_path)
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("sqlite update_project_workspace_path failed: {e}")))?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub async fn sqlite_touch_project(pool: &SqlitePool, id: Uuid) -> Result<()> {
     sqlx::query("UPDATE projects SET updated_at = ?2 WHERE id = ?1")
         .bind(id.to_string())
@@ -412,6 +426,20 @@ pub async fn pg_update_project(pool: &PgPool, project: &Project) -> Result<Optio
         return Ok(None);
     }
     pg_get_project(pool, project.id).await
+}
+
+pub async fn pg_update_project_workspace_path(
+    pool: &PgPool,
+    id: Uuid,
+    workspace_path: &str,
+) -> Result<bool> {
+    let res = sqlx::query("UPDATE projects SET workspace_path = $2 WHERE id = $1")
+        .bind(id.to_string())
+        .bind(workspace_path)
+        .execute(pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres update_project_workspace_path failed: {e}")))?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn pg_touch_project(pool: &PgPool, id: Uuid) -> Result<()> {

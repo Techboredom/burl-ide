@@ -37,6 +37,7 @@ interface Props {
   open: boolean;
   agents: AgentPresetInfo[];
   defaultRepoPath: string;
+  defaultVisibility?: JobVisibility;
   defaultMaxTurns?: number | null;
   defaultMaxCostUsd?: number | null;
   templates: JobTemplate[];
@@ -56,6 +57,7 @@ export function NewJobModal({
   open,
   agents,
   defaultRepoPath,
+  defaultVisibility = "shared",
   defaultMaxTurns,
   defaultMaxCostUsd,
   templates,
@@ -91,7 +93,7 @@ export function NewJobModal({
   const [orchestratorThinkingBudget, setOrchestratorThinkingBudget] = useState("");
   const [customOrchestratorOpen, setCustomOrchestratorOpen] = useState(false);
   const [requireApproval, setRequireApproval] = useState(false);
-  const [visibility, setVisibility] = useState<JobVisibility>("shared");
+  const [visibility, setVisibility] = useState<JobVisibility>(defaultVisibility);
   const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
   const [queueName, setQueueName] = useState("");
   const [runnerNodes, setRunnerNodes] = useState<RunnerNode[]>([]);
@@ -222,6 +224,9 @@ export function NewJobModal({
       if (initialTask.base_branch) setBaseBranch(initialTask.base_branch);
     } else if (initialTask === null && !initialDraft) {
       setTaskId("");
+    }
+    if (!initialDraft && !initialTemplate) {
+      setVisibility(defaultVisibility);
     }
     if (initialRepoPath) {
       repoPathTouchedRef.current = true;

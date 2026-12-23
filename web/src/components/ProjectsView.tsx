@@ -68,6 +68,7 @@ interface Props {
   me: MeResponse | null;
   agents: AgentPresetInfo[];
   projects: ProjectSummary[];
+  defaultVisibility?: "shared" | "private";
   selectedProjectId: string | null;
   onSelectProject: (id: string | null) => void;
   onProjectsChanged: (preferredId?: string | null) => Promise<void>;
@@ -144,6 +145,7 @@ export function ProjectsView({
   me,
   agents,
   projects,
+  defaultVisibility = "shared",
   selectedProjectId,
   onSelectProject,
   onProjectsChanged,
@@ -1274,6 +1276,7 @@ export function ProjectsView({
       {/* Create Project Modal */}
       <CreateProjectModal
         open={createOpen}
+        defaultVisibility={defaultVisibility}
         onClose={() => setCreateOpen(false)}
         onOpenGitAuthSettings={onOpenGitAuthSettings}
         onCreated={(proj) => {

@@ -34,6 +34,8 @@ pub struct LocalSandboxConfig {
     pub extra_ro_binds: Vec<PathBuf>,
     /// Expose GPU device nodes (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside the sandbox.
     pub allow_gpu: bool,
+    /// When `true`, use a fresh ephemeral per-job home instead of the user's persistent virtual home drive.
+    pub ephemeral_home: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,12 +45,20 @@ pub enum ResolvedLocalSandbox {
         binary: String,
         extra_ro_binds: Vec<PathBuf>,
         allow_gpu: bool,
+        ephemeral_home: bool,
     },
 }
 
 impl ResolvedLocalSandbox {
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub fn ephemeral_home(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Bwrap { ephemeral_home, .. } => *ephemeral_home,
+        }
     }
 
     pub fn kind_name(&self) -> &'static str {
@@ -99,6 +109,7 @@ impl ResolvedLocalSandbox {
                                 binary,
                                 extra_ro_binds: cfg.extra_ro_binds.clone(),
                                 allow_gpu: cfg.allow_gpu,
+                                ephemeral_home: cfg.ephemeral_home,
                             })
                         }
                         Err(reason) => {
@@ -133,6 +144,7 @@ impl ResolvedLocalSandbox {
             binary,
             extra_ro_binds,
             allow_gpu,
+            ..
         } = self
         else {
             return None;
@@ -144,6 +156,71 @@ impl ResolvedLocalSandbox {
             sandbox_home,
             extra_ro_binds,
             *allow_gpu,
+            interactive_pty,
+        );
+        Some((binary.clone(), args))
+    }
+
+    /// Wraps an arbitrary workspace-scoped command (such as an LSP server or ACP agent)
+    /// inside `bwrap` with read-write access ONLY to `workspace_dir` and `sandbox_home`.
+    pub fn wrap_workspace_command(
+        &self,
+        workspace_dir: &Path,
+        sandbox_home: &Path,
+        launch: &LaunchSpec,
+        interactive_pty: bool,
+    ) -> Option<(String, Vec<String>)> {
+        let Self::Bwrap {
+            binary,
+            extra_ro_binds,
+            allow_gpu,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let handle = WorkspaceHandle {
+            job_id: uuid::Uuid::nil(),
+            path: workspace_dir.to_path_buf(),
+            repo_root: None,
+            base_branch: None,
+            branch: None,
+            is_worktree: false,
+            note: None,
+        };
+        let args = build_bwrap_args(
+            &handle,
+            launch,
+            sandbox_home,
+            extra_ro_binds,
+            *allow_gpu,
+            interactive_pty,
+        );
+        Some((binary.clone(), args))
+    }
+
+    /// Wraps a home-only command (such as an interactive CLI provider login PTY) inside `bwrap`
+    /// with read-write access ONLY to `sandbox_home` mounted at `/home/burl` (and no workspace).
+    pub fn wrap_home_only_command(
+        &self,
+        sandbox_home: &Path,
+        program: &str,
+        program_args: &[String],
+        interactive_pty: bool,
+    ) -> Option<(String, Vec<String>)> {
+        let Self::Bwrap {
+            binary,
+            extra_ro_binds,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let args = build_bwrap_home_only_args(
+            sandbox_home,
+            program,
+            program_args,
+            extra_ro_binds,
             interactive_pty,
         );
         Some((binary.clone(), args))
@@ -342,17 +419,32 @@ pub fn build_bwrap_args(
         }
     }
 
-    // 6. Per-job private writable HOME at /burl-home
+    // 6. Per-user persistent virtual HOME (or ephemeral per-job HOME) at /home/burl
+    //    with a compatibility symlink at /burl-home.
     args.extend([
         "--bind".into(),
         sandbox_home.display().to_string(),
+        "/home/burl".into(),
+        "--symlink".into(),
+        "/home/burl".into(),
         "/burl-home".into(),
     ]);
     if !launch.env.contains_key("HOME") {
-        args.extend(["--setenv".into(), "HOME".into(), "/burl-home".into()]);
+        args.extend(["--setenv".into(), "HOME".into(), "/home/burl".into()]);
+    }
+    for (k, v) in [
+        ("XDG_CONFIG_HOME", "/home/burl/.config"),
+        ("XDG_DATA_HOME", "/home/burl/.local/share"),
+        ("XDG_STATE_HOME", "/home/burl/.local/state"),
+        ("XDG_CACHE_HOME", "/home/burl/.cache"),
+    ] {
+        if !launch.env.contains_key(k) {
+            args.extend(["--setenv".into(), k.into(), v.into()]);
+        }
     }
 
-    // 7. Job workspace (read-write) + parent .git directory for git worktree operations
+    // 7. Job workspace (read-write) + parent .git directory ONLY when using a git worktree
+    //    (standalone clones have is_worktree=false and never mount parent repo .git).
     push_rw_bind(&mut args, &mut bound_rw, &handle.path);
     if handle.is_worktree {
         if let Some(repo_root) = &handle.repo_root {
@@ -370,14 +462,25 @@ pub fn build_bwrap_args(
     // 8. Explicit per-job env paths (provider auth HOME/XDG, ephemeral GIT_ASKPASS, pipeline artifacts)
     for key in [
         "HOME",
+        "BURL_AUTH_DIR",
         "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
         "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GEMINI_CLI_HOME",
+        "PI_CODING_AGENT_DIR",
         "BURL_ARTIFACT_DIR",
         "BURL_INPUT_ARTIFACTS_DIR",
     ] {
         if let Some(val) = launch.env.get(key) {
             let p = Path::new(val);
-            if p.is_absolute() && p.exists() {
+            if p.is_absolute()
+                && !p.starts_with("/home/burl")
+                && !p.starts_with("/burl-home")
+                && p.exists()
+            {
                 push_rw_bind(&mut args, &mut bound_rw, p);
             }
         }
@@ -417,6 +520,107 @@ pub fn build_bwrap_args(
     args.push("--".into());
     args.push(launch.program.clone());
     args.extend(launch.args.iter().cloned());
+    args
+}
+
+/// Constructs Bubblewrap (`bwrap`) CLI arguments isolating an interactive CLI login process
+/// so it can ONLY access its scoped virtual home drive (`sandbox_home`, mounted at `/home/burl`)
+/// and read-only OS/toolchain binaries — with no access to workspaces, projects, or control-plane state.
+pub fn build_bwrap_home_only_args(
+    sandbox_home: &Path,
+    program: &str,
+    program_args: &[String],
+    extra_ro_binds: &[PathBuf],
+    interactive_pty: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--unshare-user".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--die-with-parent".into(),
+    ];
+    if !interactive_pty {
+        args.push("--new-session".into());
+    }
+
+    let mut bound_ro: HashSet<PathBuf> = HashSet::new();
+
+    for root in [
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix", "/snap",
+    ] {
+        let p = Path::new(root);
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(p) {
+                    args.push("--symlink".into());
+                    args.push(target.display().to_string());
+                    args.push(root.into());
+                }
+            } else if meta.is_dir() {
+                push_ro_bind(&mut args, &mut bound_ro, p);
+            }
+        }
+    }
+
+    args.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--tmpfs".into(),
+        "/run".into(),
+    ]);
+
+    let resolve_dir = Path::new("/run/systemd/resolve");
+    if resolve_dir.is_dir() {
+        push_ro_bind(&mut args, &mut bound_ro, resolve_dir);
+    }
+
+    if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for sub in [
+            ".cargo",
+            ".rustup",
+            ".local",
+            ".nvm",
+            ".pyenv",
+            ".asdf",
+            ".volta",
+            ".bun",
+            ".npm-global",
+            ".go",
+        ] {
+            let dir = host_home.join(sub);
+            if dir.is_dir() {
+                push_ro_bind(&mut args, &mut bound_ro, &dir);
+            }
+        }
+    }
+
+    for p in extra_ro_binds {
+        if p.exists() {
+            push_ro_bind(&mut args, &mut bound_ro, p);
+        }
+    }
+
+    args.extend([
+        "--bind".into(),
+        sandbox_home.display().to_string(),
+        "/home/burl".into(),
+        "--symlink".into(),
+        "/home/burl".into(),
+        "/burl-home".into(),
+        "--setenv".into(),
+        "HOME".into(),
+        "/home/burl".into(),
+        "--chdir".into(),
+        "/home/burl".into(),
+        "--".into(),
+        program.to_string(),
+    ]);
+    args.extend(program_args.iter().cloned());
     args
 }
 
@@ -496,12 +700,20 @@ mod tests {
         assert!(args.contains(&"--unshare-ipc".to_string()));
         assert!(args.contains(&"--new-session".to_string()));
         assert!(args.contains(&"--tmpfs".to_string()));
+        assert!(args.contains(&"/home/burl".to_string()));
         assert!(args.contains(&"/burl-home".to_string()));
         assert!(args.contains(&ws.display().to_string()));
         assert!(args.contains(&repo_git.display().to_string()));
         // Never bind-mount the parent temp dir containing sibling jobs!
         assert!(!args.contains(&tmp.display().to_string()));
         assert_eq!(args.last().map(String::as_str), Some("echo hello"));
+
+        // Standalone clone (is_worktree=false) must NEVER bind-mount parent repo .git!
+        let mut standalone = handle.clone();
+        standalone.is_worktree = false;
+        let standalone_args = build_bwrap_args(&standalone, &launch, &home, &[], false, false);
+        assert!(!standalone_args.contains(&repo_git.display().to_string()));
+        assert!(standalone_args.contains(&ws.display().to_string()));
 
         // Interactive PTY mode omits --new-session so shell job control works
         let pty_args = build_bwrap_args(&handle, &launch, &home, &[], false, true);

@@ -251,6 +251,21 @@ impl JobStore {
         }
     }
 
+    pub async fn update_project_workspace_path(
+        &self,
+        id: Uuid,
+        workspace_path: &str,
+    ) -> Result<bool> {
+        match self {
+            Self::Sqlite(s) => {
+                projects::sqlite_update_project_workspace_path(&s.pool, id, workspace_path).await
+            }
+            Self::Postgres(p) => {
+                projects::pg_update_project_workspace_path(p.pool(), id, workspace_path).await
+            }
+        }
+    }
+
     pub async fn touch_project(&self, id: Uuid) -> Result<()> {
         match self {
             Self::Sqlite(s) => projects::sqlite_touch_project(&s.pool, id).await,

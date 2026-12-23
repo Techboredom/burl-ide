@@ -14,6 +14,11 @@ pub struct RunSpec {
     pub job_id: Uuid,
     pub repo_path: PathBuf,
     pub base_branch: Option<String>,
+    /// Owner user ID for per-user workspace partitioning (`users/<uuid>/<job-id>`).
+    pub owner_user_id: Option<Uuid>,
+    /// When `true`, local runners create a standalone `--no-hardlinks` git clone instead of
+    /// a `git worktree`, eliminating any shared parent `.git` bind-mount across users.
+    pub isolated_clone: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -19,6 +19,7 @@ import {
   GitFork,
   GitMerge,
   Globe,
+  Home,
   KeyRound,
   Lock,
   LogIn,
@@ -61,6 +62,7 @@ import {
   type PaletteMode,
 } from "./components/CommandPalette";
 import { GitDiffPane } from "./components/GitDiffPane";
+import { HomeDriveView } from "./components/HomeDriveView";
 import { JobEventStream } from "./components/JobEventStream";
 import { NewJobModal } from "./components/NewJobModal";
 import { PipelinesPane } from "./components/PipelinesPane";
@@ -262,12 +264,13 @@ export function App() {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [agents, setAgents] = useState<AgentPresetInfo[]>([]);
   const [workspaceMode, setWorkspaceMode] = useState<
-    "projects" | "jobs" | "explorer" | "pipelines" | "arena" | "analytics"
+    "projects" | "jobs" | "explorer" | "home" | "pipelines" | "arena" | "analytics"
   >(() => {
     const params = new URLSearchParams(window.location.search);
     const v = params.get("view");
     if (v === "projects") return "projects";
     if (v === "explorer" || v === "repos" || v === "files") return "explorer";
+    if (v === "home") return "home";
     if (v === "pipelines") return "pipelines";
     if (v === "arena") return "arena";
     if (v === "analytics") return "analytics";
@@ -700,7 +703,9 @@ export function App() {
     [confirmDiscardEditorIfNeeded]
   );
   const attemptSetWorkspaceMode = useCallback(
-    (mode: "projects" | "jobs" | "explorer" | "pipelines" | "arena" | "analytics"): boolean => {
+    (
+      mode: "projects" | "jobs" | "explorer" | "home" | "pipelines" | "arena" | "analytics"
+    ): boolean => {
       if (mode === workspaceMode) return true;
       if (
         workspaceMode === "jobs" &&
@@ -1388,6 +1393,12 @@ export function App() {
         run: () => setSplitRatio(0.5),
       },
       {
+        id: "view-home",
+        category: "View",
+        label: "Switch to My Home Drive (/home/burl)",
+        run: () => setWorkspaceMode("home"),
+      },
+      {
         id: "view-pipelines",
         category: "View",
         label: "Switch to Job Pipelines (DAGs)",
@@ -2008,6 +2019,18 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => attemptSetWorkspaceMode("home")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                  workspaceMode === "home"
+                    ? "bg-zinc-800 text-amber-300 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Home className="h-3.5 w-3.5" />
+                <span>My Home</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => attemptSetWorkspaceMode("pipelines")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
                   workspaceMode === "pipelines"
@@ -2212,6 +2235,7 @@ export function App() {
           me={me}
           agents={agents}
           projects={projects}
+          defaultVisibility={serverInfo?.default_visibility ?? "shared"}
           selectedProjectId={selectedProjectId}
           onSelectProject={setSelectedProjectId}
           onProjectsChanged={reloadProjects}
@@ -2241,6 +2265,11 @@ export function App() {
             setNewJobOpen(true);
           }}
           onOpenGitAuthSettings={() => openSettingsTab("git-auth")}
+        />
+      ) : workspaceMode === "home" ? (
+        <HomeDriveView
+          me={me}
+          onOpenProviderAccountsSettings={() => openSettingsTab("accounts")}
         />
       ) : workspaceMode === "pipelines" ? (
         <PipelinesPane
@@ -3186,6 +3215,7 @@ export function App() {
           open={newJobOpen}
           agents={agents}
           defaultRepoPath={serverInfo.default_repo_path}
+          defaultVisibility={serverInfo.default_visibility ?? "shared"}
           defaultMaxTurns={serverInfo.default_max_turns}
           defaultMaxCostUsd={serverInfo.default_max_cost_usd}
           templates={templates}

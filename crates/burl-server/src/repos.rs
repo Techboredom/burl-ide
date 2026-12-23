@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+fn default_repo_scope() -> String {
+    "shared".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoSummary {
     pub id: String,
@@ -17,6 +21,8 @@ pub struct RepoSummary {
     pub remote_url: Option<String>,
     pub branch: Option<String>,
     pub source: String,
+    #[serde(default = "default_repo_scope")]
+    pub scope: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +30,8 @@ pub struct CloneRepoRequest {
     pub url: String,
     pub name: Option<String>,
     pub credential_id: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
 }
 
 pub fn is_remote_git_url(repo: &str) -> bool {
@@ -193,7 +201,11 @@ pub fn validate_repo_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
+async fn inspect_local_repo_with_scope(
+    path: &Path,
+    source: &str,
+    scope: &str,
+) -> Option<RepoSummary> {
     if !path.join(".git").exists() {
         return None;
     }
@@ -238,7 +250,13 @@ async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
         remote_url,
         branch,
         source: source.to_string(),
+        scope: scope.to_string(),
     })
+}
+
+async fn inspect_local_repo(path: &Path, source: &str) -> Option<RepoSummary> {
+    let scope = if source == "local" { "local" } else { "shared" };
+    inspect_local_repo_with_scope(path, source, scope).await
 }
 
 fn collect_git_dirs(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
@@ -273,40 +291,57 @@ fn collect_git_dirs(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Discovers cached repos under `<data-dir>/repos/` as well as local repositories
-/// under `allowed_roots` (or `default_repo`'s parent directory).
-pub async fn discover_repos(
-    repos_dir: &Path,
+/// Discovers cached repos under `shared_repos_dir` and optional `user_repos_dir`, as well as
+/// local repositories under `allowed_roots` (or `default_repo`).
+pub async fn discover_repos_for_user(
+    shared_repos_dir: &Path,
+    user_repos_dir: Option<&Path>,
     allowed_roots: &[PathBuf],
     default_repo: &Path,
 ) -> Vec<RepoSummary> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut results = Vec::new();
 
-    // 1. Managed cloned repos under `<data-dir>/repos/`
+    // 1. Personal cloned repos under `<repos-dir>/users/<uid>/`
+    if let Some(u_dir) = user_repos_dir {
+        let mut personal_paths = Vec::new();
+        collect_git_dirs(u_dir, 1, &mut personal_paths);
+        for p in personal_paths {
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            if seen.insert(canon.clone()) {
+                if let Some(summary) =
+                    inspect_local_repo_with_scope(&canon, "cached", "personal").await
+                {
+                    results.push(summary);
+                }
+            }
+        }
+    }
+
+    // 2. Shared managed cloned repos under `<repos-dir>/shared/`
     let mut cached_paths = Vec::new();
-    collect_git_dirs(repos_dir, 1, &mut cached_paths);
+    collect_git_dirs(shared_repos_dir, 1, &mut cached_paths);
     for p in cached_paths {
         let canon = std::fs::canonicalize(&p).unwrap_or(p);
         if seen.insert(canon.clone()) {
-            if let Some(summary) = inspect_local_repo(&canon, "cached").await {
+            if let Some(summary) = inspect_local_repo_with_scope(&canon, "cached", "shared").await {
                 results.push(summary);
             }
         }
     }
 
-    // 2. Default repository itself
+    // 3. Default repository itself
     if default_repo.exists() {
         let canon =
             std::fs::canonicalize(default_repo).unwrap_or_else(|_| default_repo.to_path_buf());
         if seen.insert(canon.clone()) {
-            if let Some(summary) = inspect_local_repo(&canon, "local").await {
+            if let Some(summary) = inspect_local_repo_with_scope(&canon, "local", "local").await {
                 results.push(summary);
             }
         }
     }
 
-    // 3. Repositories under `--allowed-repo-roots` (or default_repo children/parent if unrestricted)
+    // 4. Repositories under `--allowed-repo-roots` (or default_repo children/parent if unrestricted)
     let mut local_paths = Vec::new();
     if !allowed_roots.is_empty() {
         for root in allowed_roots {
@@ -317,27 +352,26 @@ pub async fn discover_repos(
             collect_git_dirs(parent, 1, &mut local_paths);
         }
     } else {
-        // When default_repo is a workspace folder containing repositories rather than a repo
-        // itself, scan its children rather than exposing unrelated sibling directories of its parent.
         collect_git_dirs(default_repo, 1, &mut local_paths);
     }
 
     for p in local_paths {
         let canon = std::fs::canonicalize(&p).unwrap_or(p);
         if seen.insert(canon.clone()) {
-            if let Some(summary) = inspect_local_repo(&canon, "local").await {
+            if let Some(summary) = inspect_local_repo_with_scope(&canon, "local", "local").await {
                 results.push(summary);
             }
         }
     }
 
     results.sort_by(|a, b| {
-        a.source
-            .cmp(&b.source)
+        a.scope
+            .cmp(&b.scope)
+            .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    // Guarantee unique IDs even if two local roots contain identically named repositories.
+    // Guarantee unique IDs even if two roots contain identically named repositories.
     let mut used_ids: HashSet<String> = HashSet::new();
     for repo in &mut results {
         if !used_ids.insert(repo.id.clone()) {
@@ -350,19 +384,32 @@ pub async fn discover_repos(
     results
 }
 
-/// Strictly resolves a repository by its discovered `id` (never accepts raw arbitrary paths).
+/// Strictly resolves a repository by its discovered `id` for a specific user scope.
+pub async fn resolve_repo_by_id_for_user(
+    shared_repos_dir: &Path,
+    user_repos_dir: Option<&Path>,
+    allowed_roots: &[PathBuf],
+    default_repo: &Path,
+    repo_id: &str,
+) -> Result<RepoSummary> {
+    let clean_id = validate_repo_id(repo_id)?;
+    let repos =
+        discover_repos_for_user(shared_repos_dir, user_repos_dir, allowed_roots, default_repo)
+            .await;
+    repos
+        .into_iter()
+        .find(|r| r.id == clean_id)
+        .ok_or_else(|| BurlError::InvalidRequest(format!("repository '{clean_id}' not found")))
+}
+
+#[cfg(test)]
 pub async fn resolve_repo_by_id(
     repos_dir: &Path,
     allowed_roots: &[PathBuf],
     default_repo: &Path,
     repo_id: &str,
 ) -> Result<RepoSummary> {
-    let clean_id = validate_repo_id(repo_id)?;
-    let repos = discover_repos(repos_dir, allowed_roots, default_repo).await;
-    repos
-        .into_iter()
-        .find(|r| r.id == clean_id)
-        .ok_or_else(|| BurlError::InvalidRequest(format!("repository '{clean_id}' not found")))
+    resolve_repo_by_id_for_user(repos_dir, None, allowed_roots, default_repo, repo_id).await
 }
 
 /// Deletes a managed cached repository strictly inside `repos_dir` (refuses local host repos).

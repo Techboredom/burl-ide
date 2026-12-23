@@ -46,7 +46,9 @@ fn split_command(raw: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Runs a job through an Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server,
-/// supporting HITL permission approvals, pause/resume, and steering follow-up turns.
+/// supporting HITL permission approvals, pause/resume, steering follow-up turns,
+/// and optional pre-wrapped sandbox invocation (e.g. Bubblewrap `bwrap`).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_acp_job_with_config(
     job: &Job,
     workspace_dir: PathBuf,
@@ -55,31 +57,44 @@ pub async fn run_acp_job_with_config(
     extra_env: &std::collections::BTreeMap<String, String>,
     event_tx: mpsc::Sender<EventPayload>,
     mut control: AgentControl,
+    sandbox_exec: Option<(String, Vec<String>)>,
 ) -> Result<()> {
-    let cmd_override = job.command_override.as_deref().or(binary_override);
-    let (program, mut args) = resolve_acp_command(cmd_override).ok_or_else(|| {
-        BurlError::Agent(
-            "No ACP-capable agent CLI found (install `agy` or `opencode`, or set command_override / BURL_ACP_CMD)"
-                .to_string(),
-        )
-    })?;
-    args.extend(extra_args.iter().cloned());
+    let (spawn_program, spawn_args, display_cmd) = if let Some((wrap_bin, wrap_args)) = sandbox_exec
+    {
+        let label = format!("sandboxed ACP via `{wrap_bin}`");
+        (wrap_bin, wrap_args, label)
+    } else {
+        let cmd_override = job.command_override.as_deref().or(binary_override);
+        let (program, mut args) = resolve_acp_command(cmd_override).ok_or_else(|| {
+            BurlError::Agent(
+                "No ACP-capable agent CLI found (install `agy` or `opencode`, or set command_override / BURL_ACP_CMD)"
+                    .to_string(),
+            )
+        })?;
+        args.extend(extra_args.iter().cloned());
+        let label = format!("`{} {}`", program, args.join(" "));
+        (program, args, label)
+    };
 
     let _ = event_tx
         .send(EventPayload::SystemNotice {
             level: NoticeLevel::Info,
             message: format!(
-                "Starting ACP session via `{} {}` in {}",
-                program,
-                args.join(" "),
+                "Starting ACP session via {} in {}",
+                display_cmd,
                 workspace_dir.display()
             ),
         })
         .await;
 
-    let mut std_cmd = std::process::Command::new(&program);
+    let mut std_cmd = std::process::Command::new(&spawn_program);
     burl_core::scrub_std_command_env(&mut std_cmd);
     for (k, v) in extra_env {
+        if k.eq_ignore_ascii_case("BURL_USER_HOME_DIR")
+            || k.eq_ignore_ascii_case("BURL_USER_HOME_SUBPATH")
+        {
+            continue;
+        }
         if burl_core::validate_env_key(k).is_ok()
             && !burl_core::is_blocked_child_env(k)
             && !v.contains('\0')
@@ -88,7 +103,7 @@ pub async fn run_acp_job_with_config(
         }
     }
     std_cmd
-        .args(&args)
+        .args(&spawn_args)
         .current_dir(&workspace_dir)
         .env("BURL_JOB_ID", job.id.to_string())
         .stdin(Stdio::piped())
@@ -102,9 +117,11 @@ pub async fn run_acp_job_with_config(
 
     let mut tokio_cmd = Command::from(std_cmd);
     tokio_cmd.kill_on_drop(true);
-    let mut child = tokio_cmd
-        .spawn()
-        .map_err(|e| BurlError::Agent(format!("failed to spawn ACP server '{program}': {e}")))?;
+    let mut child = tokio_cmd.spawn().map_err(|e| {
+        BurlError::Agent(format!(
+            "failed to spawn ACP server '{spawn_program}': {e}"
+        ))
+    })?;
 
     let pid = child.id();
     let mut stdin = child

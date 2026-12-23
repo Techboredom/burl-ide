@@ -1,4 +1,5 @@
 mod auth;
+mod home;
 mod jobs;
 mod middleware;
 mod nodes;
@@ -29,7 +30,7 @@ use axum::middleware as axum_middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
-use burl_core::{ActorContext, AgentKind, BurlError, Role};
+use burl_core::{ActorContext, AgentKind, BurlError, DataLayout, JobVisibility, Role};
 use burl_store::LATEST_SCHEMA_VERSION;
 use serde::Serialize;
 use std::net::IpAddr;
@@ -76,6 +77,11 @@ pub struct AppState {
     pub lsp_semaphore: Arc<tokio::sync::Semaphore>,
     pub webpush: Arc<WebPushService>,
     pub node_fleet: Arc<crate::nodes::NodeFleet>,
+    pub layout: Arc<DataLayout>,
+    pub multi_user_mode: bool,
+    pub default_visibility: JobVisibility,
+    pub ephemeral_job_home: bool,
+    pub disable_host_lsp: bool,
 }
 
 impl AppState {
@@ -207,6 +213,16 @@ pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/info", get(server_info))
         .route("/me", get(auth::get_me))
+        .route("/me/storage", get(home::get_my_storage))
+        .route("/me/home/files", get(home::list_home_files))
+        .route(
+            "/me/home/file",
+            get(home::read_home_file)
+                .put(home::write_home_file)
+                .delete(home::delete_home_file),
+        )
+        .route("/me/home/mkdir", post(home::mkdir_home))
+        .route("/me/home/rename", post(home::rename_home_path))
         .route("/me/password", post(auth::change_my_password))
         .route(
             "/me/tokens",
@@ -884,6 +900,9 @@ struct ServerInfoResponse {
     preview_port: Option<u16>,
     connected_nodes: usize,
     local_sandbox: &'static str,
+    multi_user_mode: bool,
+    default_visibility: &'static str,
+    ephemeral_job_home: bool,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -945,6 +964,9 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         preview_port: state.preview_policy.preview_port,
         connected_nodes: state.node_fleet.connected_node_count().await,
         local_sandbox: state.manager.local_sandbox_kind(),
+        multi_user_mode: state.multi_user_mode,
+        default_visibility: state.default_visibility.as_str(),
+        ephemeral_job_home: state.ephemeral_job_home,
     })
 }
 

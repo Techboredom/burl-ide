@@ -33,6 +33,8 @@ const RUNNER_INTERNAL_ENVS: &[&str] = &[
     "BURL_K8S_STEP_MEMORY_LIMIT",
     "BURL_K8S_ARTIFACTS_MOUNT",
     "BURL_AUTH_SUBPATH",
+    "BURL_USER_HOME_SUBPATH",
+    "BURL_USER_HOME_DIR",
 ];
 
 const MAX_EXEC_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -149,6 +151,11 @@ pub struct ContainerRunnerConfig {
     pub artifacts_dir: Option<PathBuf>,
     /// Optional host provider-auth directory bind-mounted (scoped by `BURL_AUTH_SUBPATH`) to `/burl-auth`.
     pub auth_store_dir: Option<PathBuf>,
+    /// Optional host root for persistent per-user virtual home drives (`users/<uid>` / `shared`),
+    /// bind-mounted to `/home/burl` when `!ephemeral_home`.
+    pub home_drives_dir: Option<PathBuf>,
+    /// When `true`, skip mounting persistent virtual home drives into job containers.
+    pub ephemeral_home: bool,
 }
 
 pub struct ContainerRunner {
@@ -576,10 +583,24 @@ pub fn build_container_run_invocation(
     }
 
     // Optional shared/personal provider-auth directory bind-mounted at `/burl-auth`
+    let mut mounted_home_burl = false;
+    if let Some(ref home_root) = config.home_drives_dir {
+        if !config.ephemeral_home {
+            if let Some(raw_subpath) = launch.env.get("BURL_USER_HOME_SUBPATH") {
+                let subpath = validate_auth_subpath(raw_subpath)?;
+                let host_home_dir = resolve_docker_host_path(&home_root.join(&subpath));
+                let home_relabel = relabel.map(|_| "z");
+                args.push("-v".to_string());
+                args.push(format_bind_mount(&host_home_dir, "/home/burl", home_relabel)?);
+                mounted_home_burl = true;
+            }
+        }
+    }
+
     if let Some(ref auth_root) = config.auth_store_dir {
         if let Some(raw_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
             let subpath = validate_auth_subpath(raw_subpath)?;
-            let host_auth_dir = auth_root.join(&subpath);
+            let host_auth_dir = resolve_docker_host_path(&auth_root.join(&subpath));
             // Use shared SELinux relabel (`z`) when SELinux relabeling is enabled so
             // concurrent job containers can share the provider-auth directory safely.
             let auth_relabel = relabel.map(|_| "z");
@@ -651,6 +672,12 @@ pub fn build_container_run_invocation(
         args.push("-e".to_string());
         args.push(key.clone());
         child_env.insert(key.clone(), val);
+    }
+
+    if mounted_home_burl && !child_env.contains_key("HOME") {
+        args.push("-e".to_string());
+        args.push("HOME".to_string());
+        child_env.insert("HOME".to_string(), "/home/burl".to_string());
     }
 
     args.push(image.to_string());
@@ -795,7 +822,19 @@ impl JobRunner for ContainerRunner {
                 .unwrap_or(false);
 
             if has_head {
-                let clone_dir = self.config.worktree_root.join(spec.job_id.to_string());
+                let owner_dir = match spec.owner_user_id {
+                    Some(uid) => {
+                        let d = self.config.worktree_root.join("users").join(uid.to_string());
+                        burl_core::ensure_private_dir(&d)?;
+                        d
+                    }
+                    None => {
+                        let d = self.config.worktree_root.join("shared");
+                        std::fs::create_dir_all(&d)?;
+                        d
+                    }
+                };
+                let clone_dir = owner_dir.join(spec.job_id.to_string());
                 if clone_dir.exists() {
                     let _ = tokio::fs::remove_dir_all(&clone_dir).await;
                 }
@@ -936,6 +975,16 @@ impl JobRunner for ContainerRunner {
                 })
             {
                 let _ = tokio::fs::create_dir_all(artifacts_dir.join(run_id)).await;
+            }
+        }
+
+        if let Some(ref home_root) = self.config.home_drives_dir {
+            if !self.config.ephemeral_home {
+                if let Some(raw_subpath) = launch.env.get("BURL_USER_HOME_SUBPATH") {
+                    if let Ok(subpath) = validate_auth_subpath(raw_subpath) {
+                        let _ = burl_core::ensure_private_dir(&home_root.join(subpath));
+                    }
+                }
             }
         }
 
@@ -1812,12 +1861,19 @@ mod tests {
             add_host_gateway: true,
             artifacts_dir: Some(PathBuf::from("/tmp/burl-artifacts")),
             auth_store_dir: Some(PathBuf::from("/tmp/burl-provider-auth")),
+            home_drives_dir: Some(PathBuf::from("/tmp/burl-homes")),
+            ephemeral_home: false,
         };
 
         let mut launch = sample_launch();
         launch
             .env
             .insert("BURL_AUTH_SUBPATH".to_string(), "shared".to_string());
+        let uid = Uuid::new_v4();
+        launch.env.insert(
+            "BURL_USER_HOME_SUBPATH".to_string(),
+            format!("users/{uid}"),
+        );
 
         let (args, child_env) =
             build_container_run_invocation(&cfg, &sample_handle(job_id), &launch).unwrap();
@@ -1832,7 +1888,10 @@ mod tests {
         assert!(args.contains(&"/tmp/burl-worktrees/job-1:/workspace".to_string()));
         assert!(args.contains(&"/tmp/burl-artifacts/run-abc123:/artifacts".to_string()));
         assert!(args.contains(&"/tmp/burl-provider-auth/shared:/burl-auth".to_string()));
+        assert!(args.contains(&format!("/tmp/burl-homes/users/{uid}:/home/burl")));
         assert!(!child_env.contains_key("BURL_AUTH_SUBPATH"));
+        assert!(!child_env.contains_key("BURL_USER_HOME_SUBPATH"));
+        assert_eq!(child_env.get("HOME").map(String::as_str), Some("/home/burl"));
         assert!(args.contains(&"10001:10001".to_string()));
         // Without BURL_PIPELINE_RUN_ID, root artifacts dir must NOT be mounted
         let mut no_run_launch = sample_launch();
@@ -1876,6 +1935,8 @@ mod tests {
             add_host_gateway: true,
             artifacts_dir: None,
             auth_store_dir: None,
+            home_drives_dir: None,
+            ephemeral_home: false,
         };
 
         let (args, child_env) =

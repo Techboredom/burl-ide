@@ -938,7 +938,7 @@ impl ForgeService {
             thinking_token_budget: None,
             orchestrator_model: None,
             orchestrator_thinking_token_budget: None,
-            visibility: JobVisibility::Shared,
+            visibility: Some(JobVisibility::Shared),
             project_id: None,
             task_id: None,
             runner_tags: Vec::new(),

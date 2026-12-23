@@ -4,6 +4,7 @@ pub mod error;
 pub mod event;
 pub mod identity;
 pub mod job;
+pub mod layout;
 pub mod node;
 pub mod pipeline;
 pub mod plugin;
@@ -37,6 +38,10 @@ pub use job::{
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
     Job, JobComparison, JobStatus, JobVisibility, PromoteWinnerRequest, ResumeJobRequest,
     RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
+};
+pub use layout::{
+    ensure_private_dir, is_sensitive_home_credential_path, move_managed_dir,
+    prepare_home_subdirs, DataLayout, LayoutMigrationReport, ManagedPathOwner,
 };
 pub use node::{
     node_allows_user, node_matches_assignment, node_matches_queue, node_matches_required_tags,

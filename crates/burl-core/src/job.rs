@@ -283,8 +283,8 @@ pub struct CreateJobRequest {
     pub orchestrator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_thinking_token_budget: Option<u32>,
-    #[serde(default)]
-    pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<JobVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,8 +379,8 @@ pub struct CreateComparisonRequest {
     pub orchestrator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_thinking_token_budget: Option<u32>,
-    #[serde(default)]
-    pub visibility: JobVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<JobVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
     pub variants: Vec<ComparisonVariantSpec>,
