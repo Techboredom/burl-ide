@@ -75,6 +75,18 @@ pub struct NodeArgs {
     #[arg(long, env = "BURL_LOCAL_SANDBOX_GPU", default_value_t = false)]
     pub local_sandbox_gpu: bool,
 
+    /// Optional cgroup v2 memory limit for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `4G`, `2048M`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_MEMORY")]
+    pub local_sandbox_memory: Option<String>,
+
+    /// Optional cgroup v2 CPU limit (in cores) for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `2` -> `CPUQuota=200%`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_CPUS")]
+    pub local_sandbox_cpus: Option<f64>,
+
+    /// Optional cgroup v2 PID/task limit for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `512`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_PIDS")]
+    pub local_sandbox_pids: Option<u32>,
+
     /// Maximum number of concurrent jobs accepted by this compute node
     #[arg(long, env = "BURL_NODE_MAX_JOBS", default_value_t = 4)]
     pub max_jobs: u32,
@@ -227,6 +239,16 @@ pub async fn cmd_node(args: NodeArgs) -> Result<()> {
                     .collect(),
                 allow_gpu: args.local_sandbox_gpu,
                 ephemeral_home: false,
+                limits: burl_runner_local::LocalSandboxLimits {
+                    memory: args
+                        .local_sandbox_memory
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    cpus: args.local_sandbox_cpus,
+                    pids: args.local_sandbox_pids,
+                },
             };
             let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
                 worktrees_dir,

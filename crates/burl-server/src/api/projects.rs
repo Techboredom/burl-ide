@@ -244,6 +244,23 @@ pub(super) async fn create_project(
 
     let store = state.manager.store();
     let resolved_visibility = req.visibility.unwrap_or(state.default_visibility);
+    if resolved_visibility == JobVisibility::Private
+        && req.source_kind != ProjectSourceKind::LocalPath
+    {
+        if let (Some(uid), Some(quota)) = (actor.user_id, state.max_user_storage_bytes) {
+            let upload_bytes: u64 = req
+                .files
+                .iter()
+                .map(|f| (f.content_base64.len() as u64 * 3) / 4)
+                .sum();
+            let layout = state.layout.clone();
+            tokio::task::spawn_blocking(move || {
+                layout.check_user_quota(uid, upload_bytes, Some(quota))
+            })
+            .await
+            .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+        }
+    }
     let target_projects_dir = state.layout.projects_dir_for_visibility(
         actor.user_id,
         resolved_visibility == JobVisibility::Private,
@@ -457,6 +474,7 @@ pub(super) async fn update_project(
     Json(req): Json<UpdateProjectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let mut project = load_project_for_write(&state, &actor, id).await?;
+    let prev_visibility = project.visibility;
 
     if let Some(name) = req.name {
         let trimmed = name.trim();
@@ -487,14 +505,77 @@ pub(super) async fn update_project(
     if let Some(vis) = req.visibility {
         project.visibility = vis;
     }
+
+    let mut moved_paths: Option<(PathBuf, PathBuf)> = None;
+    if project.visibility != prev_visibility && project.source_kind != ProjectSourceKind::LocalPath
+    {
+        let has_active_jobs = state
+            .manager
+            .store()
+            .list_jobs_for_project(id)
+            .await?
+            .into_iter()
+            .any(|j| j.status.is_active());
+        if has_active_jobs {
+            return Err(ApiError(BurlError::InvalidState(
+                "cannot change visibility of a managed project while jobs are actively running against it; wait for them to finish or cancel them first"
+                    .to_string(),
+            )));
+        }
+
+        let src = PathBuf::from(&project.workspace_path);
+        let managed_root = std::fs::canonicalize(state.layout.projects_dir())
+            .unwrap_or_else(|_| state.layout.projects_dir().to_path_buf());
+        let src_canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        let src_is_managed = src_canon.starts_with(&managed_root) && src_canon != managed_root;
+
+        let target_parent = state.layout.projects_dir_for_visibility(
+            project.created_by.or(actor.user_id),
+            project.visibility == JobVisibility::Private,
+        );
+        let dest = target_parent.join(&project.slug);
+        if src_is_managed && src.exists() && src != dest {
+            if project.visibility == JobVisibility::Private {
+                if let (Some(uid), Some(quota)) = (
+                    project.created_by.or(actor.user_id),
+                    state.max_user_storage_bytes,
+                ) {
+                    let layout = state.layout.clone();
+                    tokio::task::spawn_blocking(move || {
+                        layout.check_user_quota(uid, 0, Some(quota))
+                    })
+                    .await
+                    .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+                }
+                burl_core::ensure_private_dir(&target_parent)?;
+            } else {
+                std::fs::create_dir_all(&target_parent).map_err(BurlError::Io)?;
+            }
+            burl_core::move_managed_dir(&src, &dest)?;
+            project.workspace_path = dest.display().to_string();
+            moved_paths = Some((src, dest));
+        }
+    }
+
     project.updated_at = Utc::now();
 
-    let saved = state
-        .manager
-        .store()
-        .update_project(&project)
-        .await?
-        .ok_or_else(|| BurlError::NotFound(format!("project '{id}' not found")))?;
+    let saved = match state.manager.store().update_project(&project).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            if let Some((src, dest)) = moved_paths {
+                let _ = burl_core::move_managed_dir(&dest, &src);
+            }
+            return Err(ApiError(BurlError::NotFound(format!(
+                "project '{id}' not found"
+            ))));
+        }
+        Err(e) => {
+            if let Some((src, dest)) = moved_paths {
+                let _ = burl_core::move_managed_dir(&dest, &src);
+            }
+            return Err(e.into());
+        }
+    };
 
     let ip = extract_client_ip(&state, &headers, Some(peer));
     record_control_audit(
@@ -504,7 +585,10 @@ pub(super) async fn update_project(
         Some("project"),
         Some(&id.to_string()),
         format!("Updated project '{}'", saved.name),
-        serde_json::json!({ "visibility": saved.visibility }),
+        serde_json::json!({
+            "visibility": saved.visibility,
+            "workspace_relocated": moved_paths.is_some(),
+        }),
         ip,
     )
     .await;
@@ -577,6 +661,26 @@ pub(super) async fn upload_project_files(
     Json(req): Json<UploadProjectFilesRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let project = load_project_for_write(&state, &actor, id).await?;
+    if project.visibility == JobVisibility::Private
+        && project.source_kind != ProjectSourceKind::LocalPath
+    {
+        if let (Some(uid), Some(quota)) = (
+            project.created_by.or(actor.user_id),
+            state.max_user_storage_bytes,
+        ) {
+            let upload_bytes: u64 = req
+                .files
+                .iter()
+                .map(|f| (f.content_base64.len() as u64 * 3) / 4)
+                .sum();
+            let layout = state.layout.clone();
+            tokio::task::spawn_blocking(move || {
+                layout.check_user_quota(uid, upload_bytes, Some(quota))
+            })
+            .await
+            .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+        }
+    }
     let ws = project_workspace_dir(&project)?;
     let author = actor_git_author(&actor);
     let res = projects::upload_files_to_project(&ws, &req, &author).await?;
@@ -1044,6 +1148,20 @@ pub(super) async fn project_write_file(
     Json(req): Json<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let project = load_project_for_write(&state, &actor, id).await?;
+    if project.visibility == JobVisibility::Private
+        && project.source_kind != ProjectSourceKind::LocalPath
+    {
+        if let (Some(uid), Some(quota)) = (
+            project.created_by.or(actor.user_id),
+            state.max_user_storage_bytes,
+        ) {
+            let layout = state.layout.clone();
+            let extra = req.content.len() as u64;
+            tokio::task::spawn_blocking(move || layout.check_user_quota(uid, extra, Some(quota)))
+                .await
+                .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+        }
+    }
     let ws = project_workspace_dir(&project)?;
     workspace::write_workspace_file(&ws, &req)?;
     let _ = state.manager.store().touch_project(id).await;

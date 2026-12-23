@@ -1,5 +1,7 @@
 mod sandbox;
-pub use sandbox::{LocalSandboxConfig, LocalSandboxMode, ResolvedLocalSandbox};
+pub use sandbox::{
+    LocalSandboxConfig, LocalSandboxLimits, LocalSandboxMode, ResolvedLocalSandbox,
+};
 
 use async_trait::async_trait;
 use burl_core::{

@@ -4,15 +4,19 @@ use axum::extract::ws::{
 };
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use burl_core::{BurlError, DetectedPort, JobRunner, PreviewEndpoint, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use burl_core::{constant_time_eq, BurlError, DetectedPort, JobRunner, PreviewEndpoint, Result};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::process::Stdio;
-use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -23,10 +27,11 @@ const MAX_PROXY_REQ_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROXY_RESP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTML_REWRITE_BYTES: usize = 4 * 1024 * 1024;
 pub const PREVIEW_SESSION_COOKIE: &str = "burl_preview_session";
-const PREVIEW_TICKET_TTL: Duration = Duration::from_secs(60);
-const PREVIEW_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
-const MAX_PREVIEW_TICKETS: usize = 4096;
-const MAX_PREVIEW_SESSIONS: usize = 4096;
+const PREVIEW_TICKET_TTL_SECS: i64 = 60;
+const PREVIEW_SESSION_TTL_SECS: i64 = 15 * 60;
+const MAX_CONSUMED_TICKETS: usize = 8192;
+const TICKET_SIGN_DOMAIN: &str = "burl-preview-ticket-v1";
+const SESSION_SIGN_DOMAIN: &str = "burl-preview-session-v1";
 
 /// Local infrastructure / database / kubelet ports blocked from default preview proxying
 /// unless explicitly listed in `--preview-allow-ports`.
@@ -183,29 +188,18 @@ impl PreviewPolicy {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PreviewTicketEntry {
-    job_id: Uuid,
-    port: u16,
-    user_id: Uuid,
-    expires_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-struct PreviewSessionEntry {
-    job_id: Uuid,
-    port: u16,
-    user_id: Uuid,
-    expires_at: Instant,
-}
-
-/// Manages short-lived one-time preview tickets and single-job/port scoped preview sessions
-/// used to authenticate requests on isolated preview origins (`--preview-domain` / `--preview-port`)
-/// without ever exposing the control-plane `burl_session` cookie.
+/// Manages short-lived stateless HMAC-SHA256 preview tickets and single-job/port scoped preview
+/// sessions used to authenticate requests on isolated preview origins (`--preview-domain` /
+/// `--preview-port`) without ever exposing the control-plane `burl_session` cookie.
+///
+/// Because tokens are signed using a shared key (`BURL_PREVIEW_SIGNING_SECRET` or derived from
+/// `BURL_ENCRYPTION_KEY`), tickets minted on one HA replica verify seamlessly on any peer replica
+/// without requiring sticky sessions.
 pub struct PreviewTicketStore {
     rng: SystemRandom,
-    tickets: Mutex<HashMap<String, PreviewTicketEntry>>,
-    sessions: Mutex<HashMap<String, PreviewSessionEntry>>,
+    signing_key: hmac::Key,
+    /// Best-effort local consumed-nonce cache preventing replay of one-time tickets on the same replica.
+    consumed_tickets: Mutex<HashMap<String, i64>>,
 }
 
 impl Default for PreviewTicketStore {
@@ -215,99 +209,143 @@ impl Default for PreviewTicketStore {
 }
 
 impl PreviewTicketStore {
+    /// Creates a store backed by an ephemeral random signing key (suitable for single-node tests).
     pub fn new() -> Self {
+        let rng = SystemRandom::new();
+        let mut key_bytes = [0u8; 32];
+        rng.fill(&mut key_bytes)
+            .expect("OS CSPRNG unavailable for preview signing key");
         Self {
-            rng: SystemRandom::new(),
-            tickets: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
+            rng,
+            signing_key: hmac::Key::new(hmac::HMAC_SHA256, &key_bytes),
+            consumed_tickets: Mutex::new(HashMap::new()),
         }
     }
 
-    fn random_token(&self) -> String {
-        let mut bytes = [0u8; 32];
+    /// Creates a store backed by a shared signing secret so tickets & sessions validate across HA replicas.
+    pub fn with_signing_secret(secret: &str) -> Self {
+        Self {
+            rng: SystemRandom::new(),
+            signing_key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+            consumed_tickets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn random_nonce(&self) -> String {
+        let mut bytes = [0u8; 16];
         self.rng
             .fill(&mut bytes)
-            .expect("OS CSPRNG unavailable for preview ticket");
+            .expect("OS CSPRNG unavailable for preview nonce");
         burl_core::hex_encode(&bytes)
     }
 
-    pub fn mint_ticket(&self, job_id: Uuid, port: u16, user_id: Uuid) -> String {
-        let token = self.random_token();
-        let now = Instant::now();
-        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.expires_at > now);
-        if guard.len() >= MAX_PREVIEW_TICKETS {
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest);
-            }
-        }
-        guard.insert(
-            token.clone(),
-            PreviewTicketEntry {
-                job_id,
-                port,
-                user_id,
-                expires_at: now + PREVIEW_TICKET_TTL,
-            },
-        );
-        token
+    fn sign_token(&self, prefix: &str, domain: &str, payload: &str) -> String {
+        let encoded = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        let mut ctx = hmac::Context::with_key(&self.signing_key);
+        ctx.update(domain.as_bytes());
+        ctx.update(b":");
+        ctx.update(encoded.as_bytes());
+        let sig_hex = burl_core::hex_encode(ctx.sign().as_ref());
+        format!("{prefix}.{encoded}.{sig_hex}")
     }
 
-    /// Consumes a one-time preview ticket for `(job_id, port)` and issues a scoped
-    /// `burl_preview_session` cookie value valid for 15 minutes.
-    pub fn exchange_ticket(&self, ticket: &str, job_id: Uuid, port: u16) -> Option<String> {
-        let now = Instant::now();
-        let entry = {
-            let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, v| v.expires_at > now);
-            let e = guard.remove(ticket)?;
-            if e.job_id != job_id || e.port != port || e.expires_at <= now {
-                return None;
-            }
-            e
-        };
-        let session_token = self.random_token();
-        let mut sguard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sguard.retain(|_, v| v.expires_at > now);
-        if sguard.len() >= MAX_PREVIEW_SESSIONS {
-            if let Some(oldest) = sguard
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                sguard.remove(&oldest);
-            }
-        }
-        sguard.insert(
-            session_token.clone(),
-            PreviewSessionEntry {
-                job_id: entry.job_id,
-                port: entry.port,
-                user_id: entry.user_id,
-                expires_at: now + PREVIEW_SESSION_TTL,
-            },
-        );
-        Some(session_token)
-    }
-
-    /// Verifies a scoped `burl_preview_session` cookie for `(job_id, port)`, returning the owning `user_id`.
-    pub fn verify_session(&self, session_token: &str, job_id: Uuid, port: u16) -> Option<Uuid> {
-        let now = Instant::now();
-        let mut sguard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = sguard.get(session_token)?;
-        if entry.expires_at <= now {
-            sguard.remove(session_token);
+    fn verify_signed_payload(
+        &self,
+        token: &str,
+        expected_prefix: &str,
+        domain: &str,
+    ) -> Option<(Uuid, u16, Uuid, i64, String)> {
+        let mut parts = token.split('.');
+        let prefix = parts.next()?;
+        let encoded = parts.next()?;
+        let sig_hex = parts.next()?;
+        if parts.next().is_some() || prefix != expected_prefix {
             return None;
         }
-        if entry.job_id == job_id && entry.port == port {
-            Some(entry.user_id)
-        } else {
-            None
+
+        let mut ctx = hmac::Context::with_key(&self.signing_key);
+        ctx.update(domain.as_bytes());
+        ctx.update(b":");
+        ctx.update(encoded.as_bytes());
+        let expected_sig = burl_core::hex_encode(ctx.sign().as_ref());
+        if !constant_time_eq(sig_hex.as_bytes(), expected_sig.as_bytes()) {
+            return None;
         }
+
+        let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        let payload = std::str::from_utf8(&raw).ok()?;
+        let mut fields = payload.split(':');
+        let job_id = Uuid::parse_str(fields.next()?).ok()?;
+        let port = fields.next()?.parse::<u16>().ok()?;
+        let user_id = Uuid::parse_str(fields.next()?).ok()?;
+        let exp = fields.next()?.parse::<i64>().ok()?;
+        let nonce = fields.next()?.to_string();
+        if fields.next().is_some() || nonce.is_empty() {
+            return None;
+        }
+
+        let now = Utc::now().timestamp();
+        if exp <= now {
+            return None;
+        }
+        Some((job_id, port, user_id, exp, nonce))
+    }
+
+    pub fn mint_ticket(&self, job_id: Uuid, port: u16, user_id: Uuid) -> String {
+        let exp = Utc::now().timestamp() + PREVIEW_TICKET_TTL_SECS;
+        let nonce = self.random_nonce();
+        let payload = format!("{job_id}:{port}:{user_id}:{exp}:{nonce}");
+        self.sign_token("v1t", TICKET_SIGN_DOMAIN, &payload)
+    }
+
+    /// Consumes a short-lived preview ticket for `(job_id, port)` and issues a stateless
+    /// HMAC-signed `burl_preview_session` cookie value valid for 15 minutes across all replicas.
+    pub fn exchange_ticket(&self, ticket: &str, job_id: Uuid, port: u16) -> Option<String> {
+        let (tok_job_id, tok_port, user_id, exp, nonce) =
+            self.verify_signed_payload(ticket, "v1t", TICKET_SIGN_DOMAIN)?;
+
+        let now = Utc::now().timestamp();
+        {
+            let mut guard = self
+                .consumed_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, &mut e| e > now);
+            if guard.contains_key(&nonce) {
+                return None;
+            }
+            if guard.len() >= MAX_CONSUMED_TICKETS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, &e)| e)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            // Fail-closed: consume valid ticket nonce even if job/port mismatches.
+            guard.insert(nonce, exp);
+        }
+
+        if tok_job_id != job_id || tok_port != port {
+            return None;
+        }
+
+        let session_exp = now + PREVIEW_SESSION_TTL_SECS;
+        let session_nonce = self.random_nonce();
+        let payload = format!("{job_id}:{port}:{user_id}:{session_exp}:{session_nonce}");
+        Some(self.sign_token("v1s", SESSION_SIGN_DOMAIN, &payload))
+    }
+
+    /// Verifies a stateless HMAC-signed `burl_preview_session` cookie for `(job_id, port)`,
+    /// returning the owning `user_id`.
+    pub fn verify_session(&self, session_token: &str, job_id: Uuid, port: u16) -> Option<Uuid> {
+        let (tok_job_id, tok_port, user_id, _, _) =
+            self.verify_signed_payload(session_token, "v1s", SESSION_SIGN_DOMAIN)?;
+        if tok_job_id != job_id || tok_port != port {
+            return None;
+        }
+        Some(user_id)
     }
 }
 
@@ -1429,5 +1467,38 @@ mod tests {
         // IPv4-mapped metadata IPv6 is blocked
         let mapped_meta: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
         assert!(validate_pod_ip(mapped_meta).is_err());
+    }
+
+    #[test]
+    fn stateless_hmac_preview_tickets_and_sessions_work_across_replicas() {
+        let secret = "shared-ha-cluster-preview-secret-0123456789abcdef";
+        let replica_a = PreviewTicketStore::with_signing_secret(secret);
+        let replica_b = PreviewTicketStore::with_signing_secret(secret);
+        let other_cluster = PreviewTicketStore::with_signing_secret("different-cluster-secret");
+
+        let job_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+
+        // Replica A mints a ticket; Replica B exchanges it without shared RAM
+        let ticket = replica_a.mint_ticket(job_id, 5173, user_id);
+        assert!(ticket.starts_with("v1t."));
+
+        // Another cluster with a different secret rejects the ticket
+        assert!(other_cluster.exchange_ticket(&ticket, job_id, 5173).is_none());
+
+        // Tampered signature is rejected
+        let tampered = format!("{ticket}0");
+        assert!(replica_b.exchange_ticket(&tampered, job_id, 5173).is_none());
+
+        // Replica B exchanges ticket -> session cookie, which Replica A verifies statelessly
+        let session = replica_b.exchange_ticket(&ticket, job_id, 5173).unwrap();
+        assert!(session.starts_with("v1s."));
+        assert_eq!(replica_a.verify_session(&session, job_id, 5173), Some(user_id));
+        assert_eq!(replica_b.verify_session(&session, job_id, 5173), Some(user_id));
+
+        // Ticket cannot be swapped for a session token or verified under wrong cluster/port
+        assert_eq!(replica_a.verify_session(&ticket, job_id, 5173), None);
+        assert_eq!(other_cluster.verify_session(&session, job_id, 5173), None);
+        assert_eq!(replica_a.verify_session(&session, job_id, 3000), None);
     }
 }

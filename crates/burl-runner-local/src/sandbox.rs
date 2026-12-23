@@ -27,6 +27,73 @@ impl LocalSandboxMode {
     }
 }
 
+/// Optional cgroup v2 resource limits applied to local `bwrap` sandboxes via `systemd-run --user --scope`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalSandboxLimits {
+    /// Memory limit (e.g. `"4G"`, `"2048M"`), passed to systemd `MemoryMax=`.
+    pub memory: Option<String>,
+    /// CPU limit in logical cores (e.g. `2.0` -> `CPUQuota=200%`).
+    pub cpus: Option<f64>,
+    /// Maximum PIDs/tasks (e.g. `512`), passed to systemd `TasksMax=`.
+    pub pids: Option<u32>,
+}
+
+impl LocalSandboxLimits {
+    pub fn is_empty(&self) -> bool {
+        self.memory.is_none() && self.cpus.is_none() && self.pids.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref mem) = self.memory {
+            normalize_systemd_memory_limit(mem)?;
+        }
+        if let Some(cpus) = self.cpus {
+            if !cpus.is_finite() || cpus <= 0.0 || cpus > 1024.0 {
+                return Err(BurlError::InvalidRequest(format!(
+                    "invalid --local-sandbox-cpus '{cpus}': must be > 0 and <= 1024"
+                )));
+            }
+        }
+        if let Some(pids) = self.pids {
+            if pids == 0 {
+                return Err(BurlError::InvalidRequest(
+                    "invalid --local-sandbox-pids '0': must be > 0".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn normalize_systemd_memory_limit(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 || trimmed.starts_with('-') {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid --local-sandbox-memory '{raw}'"
+        )));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (digits, suffix) = if let Some(d) = upper.strip_suffix(['K', 'M', 'G', 'T']) {
+        (d, &upper[d.len()..])
+    } else {
+        (upper.as_str(), "")
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(BurlError::InvalidRequest(format!(
+            "invalid --local-sandbox-memory '{raw}' (examples: 4G, 2048M, 512M)"
+        )));
+    }
+    let val: u64 = digits.parse().map_err(|_| {
+        BurlError::InvalidRequest(format!("invalid --local-sandbox-memory '{raw}'"))
+    })?;
+    if val == 0 {
+        return Err(BurlError::InvalidRequest(
+            "--local-sandbox-memory must be greater than 0".to_string(),
+        ));
+    }
+    Ok(format!("{val}{suffix}"))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalSandboxConfig {
     pub mode: LocalSandboxMode,
@@ -36,6 +103,8 @@ pub struct LocalSandboxConfig {
     pub allow_gpu: bool,
     /// When `true`, use a fresh ephemeral per-job home instead of the user's persistent virtual home drive.
     pub ephemeral_home: bool,
+    /// Optional cgroup v2 resource limits applied via `systemd-run --user --scope`.
+    pub limits: LocalSandboxLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +115,8 @@ pub enum ResolvedLocalSandbox {
         extra_ro_binds: Vec<PathBuf>,
         allow_gpu: bool,
         ephemeral_home: bool,
+        limits: LocalSandboxLimits,
+        systemd_run_bin: Option<String>,
     },
 }
 
@@ -70,6 +141,7 @@ impl ResolvedLocalSandbox {
 
     /// Resolves and self-tests the requested sandbox mode.
     pub fn resolve(cfg: &LocalSandboxConfig) -> Result<Self> {
+        cfg.limits.validate()?;
         match cfg.mode {
             LocalSandboxMode::None => Ok(Self::None),
             LocalSandboxMode::Auto | LocalSandboxMode::Bwrap => {
@@ -99,10 +171,34 @@ impl ResolvedLocalSandbox {
 
                     match probe_bwrap(&binary) {
                         Ok(()) => {
+                            let systemd_run_bin = if !cfg.limits.is_empty() {
+                                match detect_and_probe_systemd_run() {
+                                    Ok(sr) => {
+                                        info!(
+                                            systemd_run = %sr,
+                                            memory = ?cfg.limits.memory,
+                                            cpus = ?cfg.limits.cpus,
+                                            pids = ?cfg.limits.pids,
+                                            "local bwrap cgroup v2 resource limits enabled via systemd-run --user --scope"
+                                        );
+                                        Some(sr)
+                                    }
+                                    Err(reason) => {
+                                        warn!(
+                                            reason = %reason,
+                                            "local sandbox cgroup limits requested but `systemd-run --user --scope` is unavailable; running bwrap without cgroup limits"
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             info!(
                                 binary = %binary,
                                 gpu = cfg.allow_gpu,
                                 extra_ro_binds = cfg.extra_ro_binds.len(),
+                                cgroup_limits = systemd_run_bin.is_some(),
                                 "local Linux user+mount+PID namespace sandbox enabled (bwrap)"
                             );
                             Ok(Self::Bwrap {
@@ -110,6 +206,8 @@ impl ResolvedLocalSandbox {
                                 extra_ro_binds: cfg.extra_ro_binds.clone(),
                                 allow_gpu: cfg.allow_gpu,
                                 ephemeral_home: cfg.ephemeral_home,
+                                limits: cfg.limits.clone(),
+                                systemd_run_bin,
                             })
                         }
                         Err(reason) => {
@@ -144,6 +242,8 @@ impl ResolvedLocalSandbox {
             binary,
             extra_ro_binds,
             allow_gpu,
+            limits,
+            systemd_run_bin,
             ..
         } = self
         else {
@@ -158,7 +258,12 @@ impl ResolvedLocalSandbox {
             *allow_gpu,
             interactive_pty,
         );
-        Some((binary.clone(), args))
+        Some(maybe_wrap_systemd_run(
+            systemd_run_bin.as_deref(),
+            limits,
+            binary,
+            args,
+        ))
     }
 
     /// Wraps an arbitrary workspace-scoped command (such as an LSP server or ACP agent)
@@ -174,6 +279,8 @@ impl ResolvedLocalSandbox {
             binary,
             extra_ro_binds,
             allow_gpu,
+            limits,
+            systemd_run_bin,
             ..
         } = self
         else {
@@ -196,7 +303,12 @@ impl ResolvedLocalSandbox {
             *allow_gpu,
             interactive_pty,
         );
-        Some((binary.clone(), args))
+        Some(maybe_wrap_systemd_run(
+            systemd_run_bin.as_deref(),
+            limits,
+            binary,
+            args,
+        ))
     }
 
     /// Wraps a home-only command (such as an interactive CLI provider login PTY) inside `bwrap`
@@ -224,6 +336,84 @@ impl ResolvedLocalSandbox {
             interactive_pty,
         );
         Some((binary.clone(), args))
+    }
+}
+
+/// Wraps `(bwrap_bin, bwrap_args)` in `systemd-run --user --scope` when cgroup v2 limits are active.
+pub fn build_systemd_run_args(
+    limits: &LocalSandboxLimits,
+    bwrap_bin: &str,
+    bwrap_args: Vec<String>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+    ];
+    if let Some(ref mem) = limits.memory {
+        if let Ok(norm) = normalize_systemd_memory_limit(mem) {
+            args.push("-p".to_string());
+            args.push(format!("MemoryMax={norm}"));
+        }
+    }
+    if let Some(cpus) = limits.cpus {
+        if cpus.is_finite() && cpus > 0.0 {
+            let pct = (cpus * 100.0).round().max(1.0) as u64;
+            args.push("-p".to_string());
+            args.push(format!("CPUQuota={pct}%"));
+        }
+    }
+    if let Some(pids) = limits.pids.filter(|&p| p > 0) {
+        args.push("-p".to_string());
+        args.push(format!("TasksMax={pids}"));
+    }
+    args.push("--".to_string());
+    args.push(bwrap_bin.to_string());
+    args.extend(bwrap_args);
+    args
+}
+
+fn maybe_wrap_systemd_run(
+    systemd_run_bin: Option<&str>,
+    limits: &LocalSandboxLimits,
+    bwrap_bin: &str,
+    bwrap_args: Vec<String>,
+) -> (String, Vec<String>) {
+    if let Some(sr) = systemd_run_bin {
+        if !limits.is_empty() {
+            return (
+                sr.to_string(),
+                build_systemd_run_args(limits, bwrap_bin, bwrap_args),
+            );
+        }
+    }
+    (bwrap_bin.to_string(), bwrap_args)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_and_probe_systemd_run() -> std::result::Result<String, String> {
+    let bin = if path_executable_exists("systemd-run") {
+        "systemd-run".to_string()
+    } else {
+        return Err("`systemd-run` not found on PATH".to_string());
+    };
+    let out = StdCommand::new(&bin)
+        .args(["--user", "--scope", "--quiet", "--collect", "--", "/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed spawning {bin}: {e}"))?;
+    if out.status.success() {
+        Ok(bin)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("exited with status {}", out.status)
+        } else {
+            stderr
+        })
     }
 }
 
@@ -720,5 +910,60 @@ mod tests {
         assert!(!pty_args.contains(&"--new-session".to_string()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_and_builds_systemd_run_cgroup_limit_args() {
+        assert_eq!(normalize_systemd_memory_limit("4g").unwrap(), "4G");
+        assert_eq!(normalize_systemd_memory_limit(" 2048M ").unwrap(), "2048M");
+        assert_eq!(normalize_systemd_memory_limit("1048576").unwrap(), "1048576");
+        assert!(normalize_systemd_memory_limit("0G").is_err());
+        assert!(normalize_systemd_memory_limit("-1G").is_err());
+        assert!(normalize_systemd_memory_limit("4GB").is_err());
+
+        let limits = LocalSandboxLimits {
+            memory: Some("4g".to_string()),
+            cpus: Some(2.5),
+            pids: Some(512),
+        };
+        limits.validate().unwrap();
+
+        let bad_cpus = LocalSandboxLimits {
+            cpus: Some(0.0),
+            ..Default::default()
+        };
+        assert!(bad_cpus.validate().is_err());
+
+        let bad_pids = LocalSandboxLimits {
+            pids: Some(0),
+            ..Default::default()
+        };
+        assert!(bad_pids.validate().is_err());
+
+        let args = build_systemd_run_args(
+            &limits,
+            "/usr/bin/bwrap",
+            vec!["--unshare-user".into(), "--".into(), "/bin/sh".into()],
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "-p",
+                "MemoryMax=4G",
+                "-p",
+                "CPUQuota=250%",
+                "-p",
+                "TasksMax=512",
+                "--",
+                "/usr/bin/bwrap",
+                "--unshare-user",
+                "--",
+                "/bin/sh",
+            ]
+        );
     }
 }

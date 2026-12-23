@@ -813,10 +813,13 @@ export const api = {
     );
     return res.user;
   },
-  deleteUser: (id: string) =>
-    apiFetch<void>(`/api/v1/users/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    }),
+  deleteUser: (id: string, purgeData = false) =>
+    apiFetch<void>(
+      `/api/v1/users/${encodeURIComponent(id)}${purgeData ? "?purge_data=true" : ""}`,
+      {
+        method: "DELETE",
+      }
+    ),
   getLdapSettings: async (): Promise<LdapConfigPublic> => {
     const res = await apiFetch<{ ldap: LdapConfigPublic }>("/api/v1/settings/ldap");
     return res.ldap;

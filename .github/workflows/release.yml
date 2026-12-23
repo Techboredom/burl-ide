@@ -327,6 +327,12 @@ jobs:
     needs: [prepare, binaries, containers, helm]
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
       - name: Download Binary Archives
         uses: actions/download-artifact@v4
         with:
@@ -344,6 +350,38 @@ jobs:
         working-directory: dist
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Compose Release Notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
+        run: |
+          NOTES="$(bash scripts/extract-release-notes.sh "$TAG" --no-commits || true)"
+          {
+            if [ -n "$NOTES" ]; then
+              printf '%s\n\n' "$NOTES"
+            fi
+            cat <<EOF
+          ## Deployment Artifacts
+
+          ### Container Images (GHCR — \`linux/amd64\` & \`linux/arm64\`)
+          \`\`\`bash
+          docker pull ghcr.io/${OWNER_LOWER}/burl:${VERSION}
+          docker pull ghcr.io/${OWNER_LOWER}/burl-agent:${VERSION}
+          \`\`\`
+
+          ### Helm Chart (OCI)
+          \`\`\`bash
+          helm upgrade --install burl oci://ghcr.io/${OWNER_LOWER}/charts/burl \\
+            --version ${VERSION} \\
+            --namespace burl --create-namespace
+          \`\`\`
+
+          ### Prebuilt Binaries
+          Download the archive matching your platform below and verify with \`SHA256SUMS.txt\`.
+          EOF
+          } > release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -351,22 +389,5 @@ jobs:
           name: Burl ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
-          body: |
-            ## Deployment Artifacts
-
-            ### Container Images (GHCR — `linux/amd64` & `linux/arm64`)
-            ```bash
-            docker pull ghcr.io/${{ needs.prepare.outputs.owner_lower }}/burl:${{ needs.prepare.outputs.version }}
-            docker pull ghcr.io/${{ needs.prepare.outputs.owner_lower }}/burl-agent:${{ needs.prepare.outputs.version }}
-            ```
-
-            ### Helm Chart (OCI)
-            ```bash
-            helm upgrade --install burl oci://ghcr.io/${{ needs.prepare.outputs.owner_lower }}/charts/burl \
-              --version ${{ needs.prepare.outputs.version }} \
-              --namespace burl --create-namespace
-            ```
-
-            ### Prebuilt Binaries
-            Download the archive matching your platform below and verify with `SHA256SUMS.txt`.
+          body_path: release-notes.md
           files: dist/*

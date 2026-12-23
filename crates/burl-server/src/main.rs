@@ -56,7 +56,9 @@ use axum::Router;
 use burl_core::{DataLayout, JobRunner, JobVisibility, ProjectSourceKind, Role};
 use burl_runner_container::{ContainerEngine, ContainerRunner, ContainerRunnerConfig};
 use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
-use burl_runner_local::{LocalSandboxConfig, LocalSandboxMode, LocalWorktreeRunner};
+use burl_runner_local::{
+    LocalSandboxConfig, LocalSandboxLimits, LocalSandboxMode, LocalWorktreeRunner,
+};
 use burl_store::JobStore;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
@@ -195,6 +197,22 @@ struct ServeArgs {
     /// Expose host GPU devices (`/dev/dri`, `/dev/kfd`, `/dev/nvidia*`) inside local `bwrap` sandboxes
     #[arg(long, env = "BURL_LOCAL_SANDBOX_GPU", default_value_t = false)]
     local_sandbox_gpu: bool,
+
+    /// Optional cgroup v2 memory limit for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `4G`, `2048M`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_MEMORY")]
+    local_sandbox_memory: Option<String>,
+
+    /// Optional cgroup v2 CPU limit (in cores) for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `2` -> `CPUQuota=200%`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_CPUS")]
+    local_sandbox_cpus: Option<f64>,
+
+    /// Optional cgroup v2 PID/task limit for local `bwrap` sandboxes via `systemd-run --user --scope` (e.g. `512`)
+    #[arg(long, env = "BURL_LOCAL_SANDBOX_PIDS")]
+    local_sandbox_pids: Option<u32>,
+
+    /// Optional per-user disk storage quota in MiB across home drive, private projects, repos, and worktrees (0 or unset = unlimited)
+    #[arg(long, env = "BURL_MAX_USER_STORAGE_MB")]
+    max_user_storage_mb: Option<u64>,
 
     /// Default repository path or git URL pre-filled in the UI
     #[arg(long, env = "BURL_DEFAULT_REPO")]
@@ -1262,6 +1280,16 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                     .collect(),
                 allow_gpu: args.local_sandbox_gpu,
                 ephemeral_home: args.ephemeral_job_home,
+                limits: LocalSandboxLimits {
+                    memory: args
+                        .local_sandbox_memory
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    cpus: args.local_sandbox_cpus,
+                    pids: args.local_sandbox_pids,
+                },
             };
             let lr = Arc::new(LocalWorktreeRunner::with_sandbox(
                 worktrees_dir,
@@ -1638,7 +1666,14 @@ async fn run_server(args: ServeArgs) -> Result<()> {
     let preview_policy = PreviewPolicy::new(!args.disable_preview, args.port, preview_allow_ranges)
         .with_isolation(args.preview_domain.clone(), args.preview_port);
     let preview_client = build_preview_http_client();
-    let preview_tickets = Arc::new(PreviewTicketStore::new());
+    let preview_signing_secret = settings.derive_preview_signing_secret();
+    let preview_tickets = Arc::new(PreviewTicketStore::with_signing_secret(
+        &preview_signing_secret,
+    ));
+    let max_user_storage_bytes = args
+        .max_user_storage_mb
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024));
     let lsp_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
 
     let mut frame_src = String::from("'self'");
@@ -1695,6 +1730,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         default_visibility,
         ephemeral_job_home: args.ephemeral_job_home,
         disable_host_lsp: args.disable_host_lsp,
+        max_user_storage_bytes,
     };
 
     // Log HTTP method & path ONLY (never query strings, so WebSocket `?token=` is never logged).

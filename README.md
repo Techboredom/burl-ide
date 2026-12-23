@@ -304,7 +304,7 @@ Download the archive matching your Linux architecture from **GitHub Releases** a
 
 ```bash
 REPO="burl-dev/BurlIDE" # replace with your GitHub org/repo if forked
-VERSION="v1.6.7"
+VERSION="v1.6.8"
 ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 ARCHIVE="burl-${VERSION}-${ARCH}.tar.gz"
 
@@ -568,16 +568,22 @@ helm upgrade --install burl deploy/helm/burl \
 
 The Helm chart ships with least-privilege RBAC (`pods`, `pods/log`, `pods/exec`), automatic `BURL_CONTROL_PLANE_URL` wiring for headless `burl worker` Pods, dedicated `/api/v1/health/live` & `/api/v1/health/ready` probes, optional shared RWX PVC mounting onto the `burl` Deployment (`/var/lib/burl/workspaces`), optional Prometheus scrape annotations, WebSocket-ready Ingress annotations, and a default `NetworkPolicy` that denies all inbound traffic to agent Pods, allows narrow worker-bridge egress to Burl control-plane Pods, and blocks egress to cloud instance metadata (`169.254.169.254/32`).
 
-### CI/CD & Release Pipelines (GitHub Actions)
+### CI/CD & Release Pipelines (GitHub Actions & Forgejo)
 
 - **GitHub CI (`.github/workflows/ci.yml`):**
   - Runs web typecheck/build, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, Helm lint/template, and Docker smoke builds on pushes and pull requests to `main`.
-- **GitHub Releases (`.github/workflows/release.yml`):**
-  - Triggered by pushing a semver tag (e.g. `git tag v1.6.7 && git push origin v1.6.7`) or via `workflow_dispatch`.
+- **GitHub Releases (`.github/workflows/release.yml`) & Forgejo Releases (`.forgejo/workflows/test-and-push.yml`):**
+  - Triggered by pushing a semver tag (e.g. `git tag -a v1.6.8 -m "Release v1.6.8" && git push origin main v1.6.8`) or via `workflow_dispatch`.
+  - **Release Notes:** Both pipelines run `scripts/extract-release-notes.sh <tag>` to populate the release body automatically from the matching `## [<version>]` section in `CHANGELOG.md` (falling back to the annotated git tag message and commit log if no changelog entry exists).
+  - **Release Procedure:**
+    1. Move completed items from `## [Unreleased]` in `CHANGELOG.md` under a new `## [X.Y.Z] - YYYY-MM-DD` heading.
+    2. Bump the version in `Cargo.toml`, `web/package.json`, `web/package-lock.json`, `deploy/helm/burl/Chart.yaml`, and `deploy/helm/burl/values.yaml`, then refresh `Cargo.lock` and `web/dist`.
+    3. Verify builds and tests (`cd web && npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`).
+    4. Commit, create an annotated tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z: <summary>"`), and push (`git push origin main vX.Y.Z`).
   - Publishes:
-    - **Prebuilt binaries** (`linux/x86_64` and `linux/aarch64` built against **glibc 2.31+** for Debian 11+/Ubuntu 20.04+/RHEL/AlmaLinux/Rocky 9+, plus `macos/aarch64` and `macos/x86_64`) + `SHA256SUMS.txt` attached to the GitHub Release.
-    - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` and `ghcr.io/<owner>/burl-agent`.
-    - **Packaged Helm chart** (`burl-<version>.tgz` attached to the GitHub Release and pushed as an OCI chart to `oci://ghcr.io/<owner>/charts/burl`).
+    - **Prebuilt binaries** (`linux/x86_64` and `linux/aarch64` built against **glibc 2.31+** for Debian 11+/Ubuntu 20.04+/RHEL/AlmaLinux/Rocky 9+, plus `macos/aarch64` and `macos/x86_64` on GitHub) + `SHA256SUMS.txt` attached to the release.
+    - **Multi-arch container images** (`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/burl` + `burl-agent` (GitHub) and the configured internal registry (Forgejo).
+    - **Packaged Helm chart** (`burl-<version>.tgz` attached to the release and pushed as an OCI chart to `oci://ghcr.io/<owner>/charts/burl` on GitHub).
 
 ---
 

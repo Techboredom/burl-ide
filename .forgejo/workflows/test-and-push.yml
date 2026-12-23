@@ -320,21 +320,17 @@ jobs:
             IS_PRERELEASE="true"
           fi
 
-          PREV_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TAG" | head -n 1 || true)"
-          if [ -n "$PREV_TAG" ]; then
-            CHANGELOG="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..${TAG}" || true)"
-          else
-            CHANGELOG="$(git log -n 20 --no-merges --pretty=format:'- %s (%h)' "${TAG}" || true)"
-          fi
+          RELEASE_NOTES="$(bash scripts/extract-release-notes.sh "$TAG" || true)"
 
-          export VERSION IS_PRERELEASE CHANGELOG
+          export VERSION IS_PRERELEASE RELEASE_NOTES
           PAYLOAD="$(node -e '
             const tag = process.env.TAG;
             const version = process.env.VERSION;
             const prefix = process.env.IMAGE_PREFIX;
             const prerelease = process.env.IS_PRERELEASE === "true";
-            const changelog = (process.env.CHANGELOG || "").trim();
+            const releaseNotes = (process.env.RELEASE_NOTES || "").trim();
             const body = [
+              ...(releaseNotes ? [releaseNotes, ""] : []),
               "## Deployment Artifacts",
               "",
               "### Prebuilt Linux Binaries (`amd64` & `arm64`, glibc 2.31+)",
@@ -352,7 +348,6 @@ jobs:
               "",
               "### Helm Chart Archive",
               `Attached as \`burl-${version}.tgz\`.`,
-              ...(changelog ? ["", "## Changes", "", changelog] : []),
             ].join("\n");
             process.stdout.write(JSON.stringify({
               tag_name: tag,

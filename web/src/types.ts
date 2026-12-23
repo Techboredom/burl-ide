@@ -281,6 +281,7 @@ export interface ServerInfo {
   multi_user_mode?: boolean;
   default_visibility?: JobVisibility;
   ephemeral_job_home?: boolean;
+  max_user_storage_mb?: number | null;
 }
 
 export interface UserHomeStorageInfo {
@@ -290,6 +291,8 @@ export interface UserHomeStorageInfo {
   scope: "personal" | "shared";
   used_bytes: number;
   file_count: number;
+  total_used_bytes: number;
+  quota_bytes?: number | null;
   multi_user_mode: boolean;
   local_sandbox: string;
   runner: string;

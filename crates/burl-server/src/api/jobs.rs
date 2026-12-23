@@ -59,6 +59,12 @@ pub(super) async fn create_job(
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     require_create_jobs(&actor)?;
+    if let (Some(uid), Some(quota)) = (actor.user_id, state.max_user_storage_bytes) {
+        let layout = state.layout.clone();
+        tokio::task::spawn_blocking(move || layout.check_user_quota(uid, 0, Some(quota)))
+            .await
+            .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+    }
     let job = state.manager.create_and_start_job(req, &actor).await?;
     let ip = extract_client_ip(&state, &headers, Some(peer));
     record_control_audit(

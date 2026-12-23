@@ -1184,12 +1184,19 @@ pub(super) async fn admin_set_user_password(
     Ok(Json(serde_json::json!({ "user": updated })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct DeleteUserQuery {
+    #[serde(default)]
+    purge_data: bool,
+}
+
 pub(super) async fn delete_user(
     State(state): State<AppState>,
     Extension(actor): Extension<ActorContext>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<Uuid>,
+    Query(query): Query<DeleteUserQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_user_admin(&actor)?;
     if actor.user_id == Some(id) {
@@ -1217,6 +1224,89 @@ pub(super) async fn delete_user(
         }
     }
 
+    // Cancel any active jobs owned by the deleted user so orphaned sandboxes/Pods don't keep running.
+    let mut cancelled_jobs = 0usize;
+    let mut purged_private_jobs = 0usize;
+    let mut purged_private_projects = 0usize;
+    let mut purged_private_pipelines = 0usize;
+    let mut purged_private_comparisons = 0usize;
+    let mut purged_git_credentials = 0usize;
+    if let Ok(jobs) = store.list_jobs().await {
+        let mut private_job_ids = Vec::new();
+        for job in jobs.into_iter().filter(|j| j.created_by == Some(id)) {
+            if job.status.is_active() && state.manager.cancel_job(job.id).await.is_ok() {
+                cancelled_jobs += 1;
+            }
+            if query.purge_data && job.visibility == burl_core::JobVisibility::Private {
+                private_job_ids.push(job.id);
+            }
+        }
+        for job_id in private_job_ids {
+            // Wait briefly if a just-cancelled job is still transitioning to Cancelled.
+            for _ in 0..10 {
+                match store.get_job(job_id).await {
+                    Ok(Some(j)) if j.status.is_active() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    _ => break,
+                }
+            }
+            if state.manager.delete_job(job_id).await.is_ok() {
+                purged_private_jobs += 1;
+            }
+        }
+    }
+
+    let mut purge_report = None;
+    if query.purge_data {
+        if let Ok(projects) = store.list_projects().await {
+            for proj in projects.into_iter().filter(|p| {
+                p.created_by == Some(id) && p.visibility == burl_core::JobVisibility::Private
+            }) {
+                if store.delete_project(proj.id).await.unwrap_or(false) {
+                    purged_private_projects += 1;
+                }
+            }
+        }
+        if let Ok(pipelines) = store.list_pipelines().await {
+            for pipe in pipelines.into_iter().filter(|p| {
+                p.created_by == Some(id) && p.visibility == burl_core::JobVisibility::Private
+            }) {
+                if store.delete_pipeline(pipe.id).await.unwrap_or(false) {
+                    purged_private_pipelines += 1;
+                }
+            }
+        }
+        if let Ok(comparisons) = store.list_comparisons().await {
+            for cmp in comparisons.into_iter().filter(|c| {
+                c.created_by == Some(id) && c.visibility == burl_core::JobVisibility::Private
+            }) {
+                if store.delete_comparison(cmp.id).await.unwrap_or(false) {
+                    purged_private_comparisons += 1;
+                }
+            }
+        }
+        purged_git_credentials = state.settings.purge_user_git_credentials(id).await;
+        // Purge personal provider account settings stored under `user:<id>:*`
+        if let Ok(rows) = store
+            .list_settings(crate::provider_auth::NS_PROVIDER_ACCOUNTS)
+            .await
+        {
+            let prefix = format!("user:{id}:");
+            for (k, _) in rows {
+                if k.starts_with(&prefix) {
+                    let _ = store
+                        .delete_setting(crate::provider_auth::NS_PROVIDER_ACCOUNTS, &k)
+                        .await;
+                }
+            }
+        }
+        let layout = state.layout.clone();
+        if let Ok(Ok(rep)) = tokio::task::spawn_blocking(move || layout.purge_user_data(id)).await {
+            purge_report = Some(rep);
+        }
+    }
+
     let _ = store.delete_user_sessions(id).await;
     store.delete_user(id).await?;
 
@@ -1227,11 +1317,22 @@ pub(super) async fn delete_user(
         "user.deleted",
         Some("user"),
         Some(&id.to_string()),
-        format!("Deleted user '{}' (source={})", existing.username, existing.auth_source),
+        format!(
+            "Deleted user '{}' (source={}, purge_data={})",
+            existing.username, existing.auth_source, query.purge_data
+        ),
         serde_json::json!({
             "username": existing.username,
             "role": existing.role,
             "auth_source": existing.auth_source,
+            "purge_data": query.purge_data,
+            "cancelled_jobs": cancelled_jobs,
+            "purged_private_jobs": purged_private_jobs,
+            "purged_private_projects": purged_private_projects,
+            "purged_private_pipelines": purged_private_pipelines,
+            "purged_private_comparisons": purged_private_comparisons,
+            "purged_git_credentials": purged_git_credentials,
+            "disk_purge": purge_report,
         }),
         ip,
     )

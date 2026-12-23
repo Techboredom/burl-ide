@@ -286,11 +286,11 @@ async fn handle_isolated_preview(
         return ApiError(e).into_response();
     }
 
-    match state.manager.store().get_job(job_id).await {
-        Ok(Some(_)) => {}
+    let job = match state.manager.store().get_job(job_id).await {
+        Ok(Some(j)) => j,
         Ok(None) => return ApiError(BurlError::JobNotFound(job_id)).into_response(),
         Err(e) => return ApiError(e).into_response(),
-    }
+    };
 
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
     let secure = is_request_https(&state, req.headers(), peer);
@@ -352,11 +352,39 @@ async fn handle_isolated_preview(
     };
 
     if user_id != Uuid::nil() {
-        if let Ok(Some(user)) = state.manager.store().get_user(user_id).await {
-            if user.disabled {
+        match state.manager.store().get_user(user_id).await {
+            Ok(Some(user)) => {
+                if user.disabled {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "account is disabled" })),
+                    )
+                        .into_response();
+                }
+                if !user
+                    .role
+                    .can_view_job(job.visibility, job.created_by == Some(user_id))
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "you no longer have permission to view this job preview"
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            Ok(None) => {
                 return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "account is disabled" })),
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "account no longer exists" })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "unable to verify preview account status" })),
                 )
                     .into_response();
             }

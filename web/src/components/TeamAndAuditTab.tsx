@@ -290,14 +290,21 @@ export function TeamAndAuditTab({ me }: Props) {
   };
 
   const handleDeleteUser = async (u: UserRecord) => {
-    if (!window.confirm(`Delete user @${u.username}? Their active sessions will be revoked.`)) {
+    if (!window.confirm(`Delete user @${u.username}? Their active jobs will be cancelled and sessions revoked.`)) {
       return;
     }
+    const purgeData = window.confirm(
+      `Also permanently purge @${u.username}'s virtual home drive, private projects, personal repos, and private jobs from disk?\n\nClick OK to purge all user data, or Cancel to keep files on disk.`
+    );
     setError(null);
     setNotice(null);
     try {
-      await api.deleteUser(u.id);
-      setNotice(`Deleted user @${u.username}.`);
+      await api.deleteUser(u.id, purgeData);
+      setNotice(
+        purgeData
+          ? `Deleted user @${u.username} and purged their home drive & private data.`
+          : `Deleted user @${u.username}.`
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete user");

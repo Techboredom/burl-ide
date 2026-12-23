@@ -110,6 +110,10 @@ spec:
             - name: BURL_DISABLE_HOST_LSP
               value: "true"
             {{- end }}
+            {{- if .Values.config.maxUserStorageMb }}
+            - name: BURL_MAX_USER_STORAGE_MB
+              value: {{ .Values.config.maxUserStorageMb | quote }}
+            {{- end }}
             {{- if .Values.config.projectsDir }}
             - name: BURL_PROJECTS_DIR
               value: {{ .Values.config.projectsDir | quote }}

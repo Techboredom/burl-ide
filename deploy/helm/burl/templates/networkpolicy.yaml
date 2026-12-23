@@ -16,7 +16,19 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if .Values.networkPolicy.allowPreviewIngress }}
+  ingress:
+    # Allow authenticated Live App Preview proxying strictly from burl-server Pods
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "burl.selectorLabels" . | nindent 14 }}
+  {{- else }}
   ingress: []
+  {{- end }}
   egress:
     # Allow DNS resolution strictly to kube-system
     - to:

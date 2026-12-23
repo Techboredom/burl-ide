@@ -619,6 +619,24 @@ impl SettingsService {
         Ok(plain)
     }
 
+    /// Derives a deterministic preview ticket/session signing secret shared across HA replicas.
+    /// Honors explicit `BURL_PREVIEW_SIGNING_SECRET` when set; otherwise derives via HMAC from
+    /// the shared master encryption key (`BURL_ENCRYPTION_KEY`).
+    pub fn derive_preview_signing_secret(&self) -> String {
+        if let Ok(explicit) = std::env::var("BURL_PREVIEW_SIGNING_SECRET") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                self.redactor.register_secret(trimmed);
+                return trimmed.to_string();
+            }
+        }
+        let derived = self
+            .secret_box
+            .hmac_hex("burl-preview-signing-v1", "preview-ticket-session-key");
+        self.redactor.register_secret(&derived);
+        derived
+    }
+
     /// Derives a job-scoped ephemeral container-exec token (deterministic across HA replicas).
     pub fn derive_job_exec_token(&self, job_id: Uuid) -> String {
         let tok = format!(
@@ -966,6 +984,29 @@ impl SettingsService {
             }
         }
         self.store.delete_setting(NS_GIT_CREDENTIALS, id).await
+    }
+
+    /// Removes all personal Git credentials owned strictly by `user_id` during user offboarding.
+    /// Team-global credentials (`owner_user_id == None`) and other users' credentials are never touched.
+    pub async fn purge_user_git_credentials(&self, user_id: Uuid) -> usize {
+        let Ok(rows) = self.store.list_settings(NS_GIT_CREDENTIALS).await else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for (key, raw) in rows {
+            if let Ok(rec) = serde_json::from_str::<GitCredentialStored>(&raw) {
+                if rec.owner_user_id == Some(user_id)
+                    && self
+                        .store
+                        .delete_setting(NS_GIT_CREDENTIALS, &key)
+                        .await
+                        .unwrap_or(false)
+                {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     /// Resolves a matching Git credential for `remote_url` (or explicit `credential_id`),

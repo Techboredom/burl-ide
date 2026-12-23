@@ -21,6 +21,9 @@ pub struct UserHomeStorageInfo {
     pub scope: &'static str,
     pub used_bytes: u64,
     pub file_count: usize,
+    pub total_used_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
     pub multi_user_mode: bool,
     pub local_sandbox: &'static str,
     pub runner: &'static str,
@@ -60,12 +63,16 @@ pub(super) async fn get_my_storage(
     let (_, scope) = resolve_actor_home_dir(&state, &actor)?;
     let layout = state.layout.clone();
     let uid = actor.user_id;
-    let (used_bytes, file_count) = tokio::task::spawn_blocking(move || match uid {
-        Some(id) => layout.measure_user_home_usage(id),
-        None => (0, 0),
+    let (used_bytes, file_count, total_used_bytes) = tokio::task::spawn_blocking(move || match uid {
+        Some(id) => {
+            let (home_b, home_f) = layout.measure_user_home_usage(id);
+            let (tot_b, _) = layout.measure_user_total_usage(id);
+            (home_b, home_f, tot_b)
+        }
+        None => (0, 0, 0),
     })
     .await
-    .unwrap_or((0, 0));
+    .unwrap_or((0, 0, 0));
 
     Ok(Json(UserHomeStorageInfo {
         home_enabled: true,
@@ -74,6 +81,8 @@ pub(super) async fn get_my_storage(
         scope,
         used_bytes,
         file_count,
+        total_used_bytes,
+        quota_bytes: state.max_user_storage_bytes,
         multi_user_mode: state.multi_user_mode,
         local_sandbox: state.manager.local_sandbox_kind(),
         runner: state.manager.runner_name(),
@@ -115,6 +124,13 @@ pub(super) async fn write_home_file(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
     ensure_not_sensitive_credential(&req.path)?;
+    if let (Some(uid), Some(quota)) = (actor.user_id, state.max_user_storage_bytes) {
+        let layout = state.layout.clone();
+        let extra = req.content.len() as u64;
+        tokio::task::spawn_blocking(move || layout.check_user_quota(uid, extra, Some(quota)))
+            .await
+            .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+    }
     let (home_dir, _) = resolve_actor_home_dir(&state, &actor)?;
     workspace::write_workspace_file(&home_dir, &req)?;
     Ok(Json(serde_json::json!({ "ok": true, "path": req.path })))

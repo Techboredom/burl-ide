@@ -376,11 +376,38 @@ export function HomeDriveView({
 
         <div className="flex flex-wrap items-center gap-2">
           {storage && (
-            <div className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300">
+            <div className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300">
               <HardDrive className="h-3.5 w-3.5 text-zinc-400" />
               <span className="font-mono">{formatBytes(storage.used_bytes)}</span>
               <span className="text-zinc-500">·</span>
               <span className="text-zinc-400">{storage.file_count} files</span>
+              {storage.quota_bytes ? (
+                <>
+                  <span className="text-zinc-500">·</span>
+                  <div className="flex items-center gap-1.5" title="Total usage across Home, Private Projects, Personal Repos, and Worktrees">
+                    <div className="h-1.5 w-16 overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className={`h-full rounded-full ${
+                          storage.total_used_bytes / storage.quota_bytes >= 0.9
+                            ? "bg-rose-500"
+                            : storage.total_used_bytes / storage.quota_bytes >= 0.75
+                              ? "bg-amber-400"
+                              : "bg-emerald-400"
+                        }`}
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round((storage.total_used_bytes / storage.quota_bytes) * 100)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <span className="font-mono text-[10px] text-zinc-400">
+                      {formatBytes(storage.total_used_bytes)} / {formatBytes(storage.quota_bytes)}
+                    </span>
+                  </div>
+                </>
+              ) : null}
             </div>
           )}
           <button

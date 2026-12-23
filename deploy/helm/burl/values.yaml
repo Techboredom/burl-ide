@@ -3,7 +3,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/burl-dev/burl
   pullPolicy: IfNotPresent
-  tag: "1.6.7"
+  tag: "1.6.8"
 
 serviceAccount:
   create: true
@@ -80,6 +80,8 @@ config:
   defaultVisibility: "auto"
   # Disable unsandboxed host LSP servers
   disableHostLsp: false
+  # Optional per-user disk storage quota in MiB across home drive, private projects, repos, and worktrees (empty = unlimited)
+  maxUserStorageMb: ""
 
   # Concurrency & cost/turn guardrails
   maxConcurrentJobs: 4
@@ -103,7 +105,7 @@ config:
   k8s:
     # Leave empty to use the Helm release namespace
     namespace: ""
-    image: ghcr.io/burl-dev/burl-agent:1.6.7
+    image: ghcr.io/burl-dev/burl-agent:1.6.8
     serviceAccount: ""
     # Secret containing LLM API keys / git tokens mounted via envFrom into spawned agent Pods
     secretName: ""
@@ -136,3 +138,6 @@ networkPolicy:
   enabled: true
   # Block cloud instance metadata service (169.254.169.254/32) from agent Pods
   blockMetadataIp: true
+  # Allow burl-server Pods to reach agent Pods for authenticated Live App Preview proxying
+  # (all other inbound Pod-to-Pod and external traffic remains blocked)
+  allowPreviewIngress: true

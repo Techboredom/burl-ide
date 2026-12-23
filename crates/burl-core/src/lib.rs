@@ -41,7 +41,7 @@ pub use job::{
 };
 pub use layout::{
     ensure_private_dir, is_sensitive_home_credential_path, move_managed_dir,
-    prepare_home_subdirs, DataLayout, LayoutMigrationReport, ManagedPathOwner,
+    prepare_home_subdirs, DataLayout, LayoutMigrationReport, ManagedPathOwner, UserPurgeReport,
 };
 pub use node::{
     node_allows_user, node_matches_assignment, node_matches_queue, node_matches_required_tags,

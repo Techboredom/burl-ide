@@ -82,6 +82,7 @@ pub struct AppState {
     pub default_visibility: JobVisibility,
     pub ephemeral_job_home: bool,
     pub disable_host_lsp: bool,
+    pub max_user_storage_bytes: Option<u64>,
 }
 
 impl AppState {
@@ -903,6 +904,8 @@ struct ServerInfoResponse {
     multi_user_mode: bool,
     default_visibility: &'static str,
     ephemeral_job_home: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_user_storage_mb: Option<u64>,
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
@@ -967,6 +970,7 @@ async fn server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> 
         multi_user_mode: state.multi_user_mode,
         default_visibility: state.default_visibility.as_str(),
         ephemeral_job_home: state.ephemeral_job_home,
+        max_user_storage_mb: state.max_user_storage_bytes.map(|b| b / (1024 * 1024)),
     })
 }
 

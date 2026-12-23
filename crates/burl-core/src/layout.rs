@@ -16,6 +16,16 @@ pub enum ManagedPathOwner {
     External,
 }
 
+/// Summary of per-user on-disk data removed during user offboarding purge.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UserPurgeReport {
+    pub removed_home: bool,
+    pub removed_projects: bool,
+    pub removed_repos: bool,
+    pub removed_worktrees: bool,
+    pub removed_legacy_auth: bool,
+}
+
 /// Summary of legacy on-disk items migrated to the structured v2 layout on startup.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutMigrationReport {
@@ -444,6 +454,74 @@ impl DataLayout {
         }
         measure_dir_usage(&home, 0, 20_000)
     }
+
+    /// Computes total `(bytes, file_count)` across ALL per-user directories
+    /// (`home`, `projects`, `repos`, and `worktrees`) for storage quota enforcement.
+    pub fn measure_user_total_usage(&self, user_id: Uuid) -> (u64, usize) {
+        let mut total_bytes = 0u64;
+        let mut total_files = 0usize;
+        for dir in [
+            self.user_home_dir(user_id),
+            self.user_projects_dir(user_id),
+            self.user_repos_dir(user_id),
+            self.user_worktrees_dir(user_id),
+        ] {
+            if dir.is_dir() {
+                let (b, f) = measure_dir_usage(&dir, 0, 50_000);
+                total_bytes = total_bytes.saturating_add(b);
+                total_files = total_files.saturating_add(f);
+            }
+        }
+        (total_bytes, total_files)
+    }
+
+    /// Checks whether adding `additional_bytes` would exceed `quota_bytes` for `user_id`.
+    /// Returns `Ok(())` when `quota_bytes` is `None` or `Some(0)` (unlimited).
+    pub fn check_user_quota(
+        &self,
+        user_id: Uuid,
+        additional_bytes: u64,
+        quota_bytes: Option<u64>,
+    ) -> Result<()> {
+        let Some(limit) = quota_bytes.filter(|&q| q > 0) else {
+            return Ok(());
+        };
+        let (used, _) = self.measure_user_total_usage(user_id);
+        let projected = used.saturating_add(additional_bytes);
+        if projected > limit {
+            let used_mb = used as f64 / (1024.0 * 1024.0);
+            let limit_mb = limit as f64 / (1024.0 * 1024.0);
+            return Err(BurlError::InvalidRequest(format!(
+                "user storage quota exceeded ({used_mb:.1} MiB used of {limit_mb:.1} MiB limit); delete unused files, projects, or repos and retry"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Removes all on-disk directories belonging strictly to `user_id` (`users/<uid>`) across
+    /// virtual home drives, projects, repos, worktrees, and legacy `provider-auth`.
+    pub fn purge_user_data(&self, user_id: Uuid) -> Result<UserPurgeReport> {
+        let mut report = UserPurgeReport::default();
+        let remove_if_exists = |dir: PathBuf| -> Result<bool> {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+        report.removed_home = remove_if_exists(self.user_home_dir(user_id))?;
+        report.removed_projects = remove_if_exists(self.user_projects_dir(user_id))?;
+        report.removed_repos = remove_if_exists(self.user_repos_dir(user_id))?;
+        report.removed_worktrees = remove_if_exists(self.user_worktrees_dir(user_id))?;
+        let legacy_auth = self
+            .storage_root
+            .join("provider-auth")
+            .join("users")
+            .join(user_id.to_string());
+        report.removed_legacy_auth = remove_if_exists(legacy_auth)?;
+        Ok(report)
+    }
 }
 
 /// Ensures standard XDG and CLI subdirectories exist inside a virtual home drive (`0700`).
@@ -736,6 +814,49 @@ mod tests {
         // Second run is a clean idempotent no-op
         let report2 = layout.migrate_legacy_layout().unwrap();
         assert!(!report2.any_changes());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_per_user_storage_quota_and_purges_only_target_user() {
+        let tmp = std::env::temp_dir().join(format!("burl-quota-purge-test-{}", Uuid::new_v4()));
+        let layout = DataLayout::new(tmp.join("data"), None, None, None, None, None, None);
+        layout.ensure_base_dirs().unwrap();
+
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let alice_home = layout.ensure_user_home(alice).unwrap();
+        let bob_home = layout.ensure_user_home(bob).unwrap();
+        let alice_proj = layout.user_projects_dir(alice).join("app");
+        let shared_proj = layout.shared_projects_dir().join("team-app");
+        std::fs::create_dir_all(&alice_proj).unwrap();
+        std::fs::create_dir_all(&shared_proj).unwrap();
+
+        std::fs::write(alice_home.join("notes.txt"), vec![b'a'; 1000]).unwrap();
+        std::fs::write(alice_proj.join("main.rs"), vec![b'b'; 2000]).unwrap();
+        std::fs::write(bob_home.join("keep.txt"), vec![b'c'; 500]).unwrap();
+        std::fs::write(shared_proj.join("README.md"), b"shared").unwrap();
+
+        let (used, files) = layout.measure_user_total_usage(alice);
+        assert_eq!(used, 3000);
+        assert_eq!(files, 2);
+
+        // Within quota and unlimited both pass
+        assert!(layout.check_user_quota(alice, 500, None).is_ok());
+        assert!(layout.check_user_quota(alice, 500, Some(0)).is_ok());
+        assert!(layout.check_user_quota(alice, 500, Some(4000)).is_ok());
+        // Exceeding quota fails cleanly
+        assert!(layout.check_user_quota(alice, 1500, Some(4000)).is_err());
+
+        // Purge Alice: removes Alice's directories only, leaves Bob and shared untouched
+        let report = layout.purge_user_data(alice).unwrap();
+        assert!(report.removed_home);
+        assert!(report.removed_projects);
+        assert!(!layout.user_home_dir(alice).exists());
+        assert!(!layout.user_projects_dir(alice).exists());
+        assert!(bob_home.join("keep.txt").is_file());
+        assert!(shared_proj.join("README.md").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

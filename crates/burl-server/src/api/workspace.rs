@@ -669,6 +669,12 @@ pub(super) async fn clone_repo(
         state.layout.shared_repos_dir()
     } else {
         let uid = actor.user_id.expect("checked above");
+        if let Some(quota) = state.max_user_storage_bytes {
+            let layout = state.layout.clone();
+            tokio::task::spawn_blocking(move || layout.check_user_quota(uid, 0, Some(quota)))
+                .await
+                .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+        }
         let d = state.layout.user_repos_dir(uid);
         burl_core::ensure_private_dir(&d)?;
         d
@@ -804,6 +810,15 @@ pub(super) async fn repo_write_file(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_create_jobs(&actor)?;
     let (_, ws) = resolve_repo_path(&state, &actor, &repo_id).await?;
+    if let Some(quota) = state.max_user_storage_bytes {
+        if let burl_core::ManagedPathOwner::User(uid) = state.layout.owner_of_path(&ws) {
+            let layout = state.layout.clone();
+            let extra = req.content.len() as u64;
+            tokio::task::spawn_blocking(move || layout.check_user_quota(uid, extra, Some(quota)))
+                .await
+                .map_err(|e| BurlError::Runner(format!("quota check task failed: {e}")))??;
+        }
+    }
     workspace::write_workspace_file(&ws, &req)?;
     Ok(Json(serde_json::json!({ "ok": true, "path": req.path })))
 }
