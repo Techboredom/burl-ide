@@ -61,6 +61,8 @@ export interface Job {
   thinking_token_budget?: number | null;
   orchestrator_model?: string | null;
   orchestrator_thinking_token_budget?: number | null;
+  system_prompt?: string | null;
+  system_prompt_replace?: boolean;
   created_by?: string | null;
   created_by_name?: string | null;
   visibility?: JobVisibility;
@@ -115,6 +117,8 @@ export interface CreateJobRequest {
   thinking_token_budget?: number;
   orchestrator_model?: string;
   orchestrator_thinking_token_budget?: number;
+  system_prompt?: string;
+  system_prompt_replace?: boolean;
   visibility?: JobVisibility;
   project_id?: string;
   task_id?: string;
@@ -501,12 +505,23 @@ export interface DiscoveredModel {
   qualified_id: string;
 }
 
+export interface NativeSystemPromptDefaults {
+  profile: string;
+  custom_prompt?: string | null;
+  replace_default: boolean;
+  effective_prompt: string;
+  builtin_prompts: Record<string, string>;
+}
+
 export interface RuntimeConfigPublic {
   kind: AgentKind;
   binary_path: string | null;
   default_model: string | null;
   orchestrator_model?: string | null;
   orchestrator_thinking_token_budget?: number | null;
+  system_prompt_profile?: string | null;
+  system_prompt?: string | null;
+  system_prompt_replace?: boolean;
   extra_args: string[];
   env_vars: Record<string, string>;
   secret_env_keys: string[];
@@ -518,6 +533,9 @@ export interface UpsertRuntimeConfigRequest {
   default_model?: string | null;
   orchestrator_model?: string | null;
   orchestrator_thinking_token_budget?: number | null;
+  system_prompt_profile?: string | null;
+  system_prompt?: string | null;
+  system_prompt_replace?: boolean;
   extra_args: string[];
   env_vars: Record<string, string>;
   secret_env_vars: Record<string, string>;
@@ -852,6 +870,8 @@ export interface UserJobTemplate {
   thinking_token_budget?: number | null;
   orchestrator_model?: string | null;
   orchestrator_thinking_token_budget?: number | null;
+  system_prompt?: string | null;
+  system_prompt_replace?: boolean;
   visibility: JobVisibility;
   created_at: string;
   updated_at: string;

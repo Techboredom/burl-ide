@@ -1354,6 +1354,8 @@ impl PipelineManager {
                 thinking_token_budget: step_def.thinking_token_budget,
                 orchestrator_model: step_def.orchestrator_model.clone(),
                 orchestrator_thinking_token_budget: step_def.orchestrator_thinking_token_budget,
+                system_prompt: None,
+                system_prompt_replace: false,
                 visibility: Some(run.visibility),
                 project_id: pipeline.project_id,
                 task_id: None,

@@ -208,6 +208,13 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
         .try_get::<Option<i64>, _>("orchestrator_thinking_token_budget")
         .ok()
         .flatten();
+    let system_prompt: Option<String> = row
+        .try_get::<Option<String>, _>("system_prompt")
+        .ok()
+        .flatten();
+    let system_prompt_replace: i64 = row
+        .try_get::<i64, _>("system_prompt_replace")
+        .unwrap_or(0);
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -225,6 +232,8 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
         orchestrator_model,
         orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
             .and_then(|v| u32::try_from(v).ok()),
+        system_prompt,
+        system_prompt_replace: system_prompt_replace != 0,
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -249,6 +258,13 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
         .try_get::<Option<i32>, _>("orchestrator_thinking_token_budget")
         .ok()
         .flatten();
+    let system_prompt: Option<String> = row
+        .try_get::<Option<String>, _>("system_prompt")
+        .ok()
+        .flatten();
+    let system_prompt_replace: bool = row
+        .try_get::<bool, _>("system_prompt_replace")
+        .unwrap_or(false);
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -266,6 +282,8 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
         orchestrator_model,
         orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
             .and_then(|v| u32::try_from(v).ok()),
+        system_prompt,
+        system_prompt_replace,
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -1113,8 +1131,9 @@ pub async fn sqlite_upsert_user_template(
         INSERT INTO user_templates (
             id, user_id, name, description, agent, prompt, model,
             require_approval, max_turns, max_cost_usd, thinking_token_budget,
-            orchestrator_model, orchestrator_thinking_token_budget, visibility, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            orchestrator_model, orchestrator_thinking_token_budget,
+            system_prompt, system_prompt_replace, visibility, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
         ON CONFLICT(user_id, id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
@@ -1127,6 +1146,8 @@ pub async fn sqlite_upsert_user_template(
             thinking_token_budget = excluded.thinking_token_budget,
             orchestrator_model = excluded.orchestrator_model,
             orchestrator_thinking_token_budget = excluded.orchestrator_thinking_token_budget,
+            system_prompt = excluded.system_prompt,
+            system_prompt_replace = excluded.system_prompt_replace,
             visibility = excluded.visibility,
             updated_at = excluded.updated_at
         "#,
@@ -1144,6 +1165,8 @@ pub async fn sqlite_upsert_user_template(
     .bind(tpl.thinking_token_budget.map(|v| v as i64))
     .bind(&tpl.orchestrator_model)
     .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i64))
+    .bind(&tpl.system_prompt)
+    .bind(if tpl.system_prompt_replace { 1_i64 } else { 0_i64 })
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())
@@ -2017,8 +2040,9 @@ pub async fn pg_upsert_user_template(
         INSERT INTO user_templates (
             id, user_id, name, description, agent, prompt, model,
             require_approval, max_turns, max_cost_usd, thinking_token_budget,
-            orchestrator_model, orchestrator_thinking_token_budget, visibility, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            orchestrator_model, orchestrator_thinking_token_budget,
+            system_prompt, system_prompt_replace, visibility, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         ON CONFLICT (user_id, id) DO UPDATE SET
             name = EXCLUDED.name,
             description = EXCLUDED.description,
@@ -2031,6 +2055,8 @@ pub async fn pg_upsert_user_template(
             thinking_token_budget = EXCLUDED.thinking_token_budget,
             orchestrator_model = EXCLUDED.orchestrator_model,
             orchestrator_thinking_token_budget = EXCLUDED.orchestrator_thinking_token_budget,
+            system_prompt = EXCLUDED.system_prompt,
+            system_prompt_replace = EXCLUDED.system_prompt_replace,
             visibility = EXCLUDED.visibility,
             updated_at = EXCLUDED.updated_at
         "#,
@@ -2048,6 +2074,8 @@ pub async fn pg_upsert_user_template(
     .bind(tpl.thinking_token_budget.map(|v| v as i32))
     .bind(&tpl.orchestrator_model)
     .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i32))
+    .bind(&tpl.system_prompt)
+    .bind(tpl.system_prompt_replace)
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())

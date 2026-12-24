@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.9] - 2026-12-24
+
+### Added
+- **Editable Native System Prompt (Settings Default & Per-Job Override):** Added a **Default System Prompt** editor in **Settings -> Runtimes -> Native** (profile selector, Append vs. Replace mode, built-in prompt preview, copy-to-edit, and reset) plus a collapsible per-job **System Prompt Override** in **New Job** (persisted via schema migration `v18` on `jobs` and `user_templates`, carried over on Edit & Retry, and available via `burl run --system-prompt` / `--system-prompt-replace`).
+- **Anti-Spinning Loop-Recovery Engine:** Upgraded the Native Rust Agent loop guard to detect period-1/2/3 tool-call oscillations (`A->B->A->B`), consecutive failing tool turns, and read-only exploration spinning — injecting mid-run `[System guidance]` course-correction nudges before triggering tighter fail-safe stops with saved checkpoints.
+
+### Changed
+- **Stronger Native Agent Default Prompts & Tool Feedback:** Upgraded built-in `default`, `reviewer`, `researcher`, `minimal`, Orchestrator, and Worker system prompts with structured workflow, anti-spinning rules, and clear stopping criteria; exposed `update_plan` in standard Native mode; added `lines start-end of total` headers to `read_file`; and added closest-line hints to `edit_file` / `apply_patch` match failures.
+
 ## [1.6.8] - 2026-12-23
 
 ### Added

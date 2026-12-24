@@ -12,6 +12,8 @@ export interface JobTemplate {
   thinking_token_budget?: number | null;
   orchestrator_model?: string | null;
   orchestrator_thinking_token_budget?: number | null;
+  system_prompt?: string | null;
+  system_prompt_replace?: boolean;
   require_approval?: boolean;
   visibility?: JobVisibility;
 }

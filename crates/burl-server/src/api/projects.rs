@@ -1038,6 +1038,8 @@ pub(super) async fn launch_project_task_job(
         thinking_token_budget: req.thinking_token_budget,
         orchestrator_model: req.orchestrator_model,
         orchestrator_thinking_token_budget: req.orchestrator_thinking_token_budget,
+        system_prompt: None,
+        system_prompt_replace: false,
         visibility: Some(req.visibility.unwrap_or(project.visibility)),
         project_id: Some(project_id),
         task_id: Some(task_id),

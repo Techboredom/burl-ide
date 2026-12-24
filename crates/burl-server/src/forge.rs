@@ -938,6 +938,8 @@ impl ForgeService {
             thinking_token_budget: None,
             orchestrator_model: None,
             orchestrator_thinking_token_budget: None,
+            system_prompt: None,
+            system_prompt_replace: false,
             visibility: Some(JobVisibility::Shared),
             project_id: None,
             task_id: None,

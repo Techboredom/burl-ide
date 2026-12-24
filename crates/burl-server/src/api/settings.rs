@@ -176,7 +176,14 @@ pub(super) async fn list_runtimes(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_system_admin(&actor)?;
     let runtimes = state.settings.list_runtime_configs().await?;
-    Ok(Json(serde_json::json!({ "runtimes": runtimes })))
+    let default_system_prompts: std::collections::BTreeMap<&'static str, &'static str> =
+        burl_agent::native::builtin_system_prompt_profiles()
+            .into_iter()
+            .collect();
+    Ok(Json(serde_json::json!({
+        "runtimes": runtimes,
+        "default_system_prompts": default_system_prompts,
+    })))
 }
 
 pub(super) async fn upsert_runtime(

@@ -106,6 +106,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub orchestrator_thinking_token_budget: Option<u32>,
 
+    /// Optional custom system prompt for the Native Rust Agent
+    #[arg(long)]
+    pub system_prompt: Option<String>,
+
+    /// Replace the built-in default system prompt instead of appending `--system-prompt`
+    #[arg(long, default_value_t = false)]
+    pub system_prompt_replace: bool,
+
     /// Optional runner node tag requirements (repeatable or comma-separated, e.g. `--tag gpu --tag linux` or `--tag node:gpu-01`)
     #[arg(long = "tag", value_delimiter = ',')]
     pub tags: Vec<String>,
@@ -683,6 +691,8 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         thinking_token_budget: args.thinking_token_budget,
         orchestrator_model: args.orchestrator_model,
         orchestrator_thinking_token_budget: args.orchestrator_thinking_token_budget,
+        system_prompt: args.system_prompt,
+        system_prompt_replace: args.system_prompt_replace,
         visibility: None,
         project_id: args.project,
         task_id: args.task,
@@ -1457,6 +1467,8 @@ mod tests {
             thinking_token_budget: None,
             orchestrator_model: None,
             orchestrator_thinking_token_budget: None,
+            system_prompt: None,
+            system_prompt_replace: false,
             created_by: None,
             created_by_name: None,
             visibility: burl_core::JobVisibility::Shared,

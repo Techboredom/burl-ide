@@ -411,6 +411,29 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "update_plan",
+            "description": "Publish or update a concise step-by-step execution plan shown to the user as milestones progress.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "entries": {
+                        "type": "array",
+                        "description": "Ordered list of plan steps with current status",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string", "description": "Short imperative step description" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                "priority": { "type": "string", "description": "Optional priority label (e.g. high, medium, low)" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["entries"]
+            }
+        }),
+        json!({
             "name": "spawn_subagent",
             "description": "Delegate a focused read-only research, codebase exploration, or verification task to an isolated sub-agent with its own context window. Returns a concise summary report.",
             "input_schema": {
@@ -719,11 +742,15 @@ fn tool_read_file(workspace_root: &Path, input: &Value) -> Result<String> {
         .unwrap_or(lines.len())
         .min(lines.len());
 
-    if start > lines.len() && !lines.is_empty() {
-        return Ok(format!("File has only {} lines.", lines.len()));
+    if lines.is_empty() {
+        return Ok(format!("# {rel} (empty file)\n"));
     }
 
-    let mut out = String::new();
+    if start > lines.len() {
+        return Ok(format!("File '{rel}' has only {} lines.", lines.len()));
+    }
+
+    let mut out = format!("# {rel} (lines {start}-{end} of {})\n", lines.len());
     for idx in start..=end {
         if let Some(line) = lines.get(idx - 1) {
             out.push_str(&format!("{idx:>4}: {line}\n"));
@@ -765,9 +792,14 @@ fn apply_exact_edit(
         "; provide more surrounding context"
     };
     if count == 0 {
+        let hint = find_closest_line_hint(content, old_text);
         return Err(BurlError::Agent(format!(
-            "{prefix}old_text not found in '{rel}'{}",
-            if context.is_some() { " (file left unchanged)" } else { "" }
+            "{prefix}old_text not found in '{rel}'{}{hint}",
+            if context.is_some() {
+                " (file left unchanged)"
+            } else {
+                ""
+            }
         )));
     }
     if count > 1 {
@@ -776,6 +808,35 @@ fn apply_exact_edit(
         )));
     }
     Ok(content.replacen(old_text, new_text, 1))
+}
+
+fn find_closest_line_hint(content: &str, old_text: &str) -> String {
+    let first_non_empty = old_text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() >= 4);
+    let Some(needle) = first_non_empty else {
+        return " — re-read the exact target lines with read_file before retrying".to_string();
+    };
+    let matches: Vec<usize> = content
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.trim().contains(needle))
+        .map(|(i, _)| i + 1)
+        .take(3)
+        .collect();
+    if matches.is_empty() {
+        " — re-read the target section with read_file to verify exact text/indentation".to_string()
+    } else {
+        let locs = matches
+            .iter()
+            .map(|n| format!("L{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            " (similar line(s) near {locs} — re-read that narrow line range with read_file before editing)"
+        )
+    }
 }
 
 fn tool_edit_file(workspace_root: &Path, input: &Value) -> Result<String> {

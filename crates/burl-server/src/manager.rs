@@ -2078,6 +2078,13 @@ impl JobManager {
         let thinking_token_budget = req.thinking_token_budget.filter(|&b| b > 0);
         let orchestrator_thinking_token_budget =
             req.orchestrator_thinking_token_budget.filter(|&b| b > 0);
+        let system_prompt = req
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let system_prompt_replace = req.system_prompt_replace && system_prompt.is_some();
 
         let job = Job {
             id: Uuid::new_v4(),
@@ -2109,6 +2116,8 @@ impl JobManager {
             thinking_token_budget,
             orchestrator_model,
             orchestrator_thinking_token_budget,
+            system_prompt,
+            system_prompt_replace,
             created_by: actor.user_id,
             created_by_name: Some(actor.display_name.clone()),
             visibility: req.visibility.unwrap_or_else(|| {
@@ -2473,6 +2482,8 @@ impl JobManager {
                 thinking_token_budget: req.thinking_token_budget,
                 orchestrator_model: req.orchestrator_model.clone(),
                 orchestrator_thinking_token_budget: req.orchestrator_thinking_token_budget,
+                system_prompt: None,
+                system_prompt_replace: false,
                 visibility: Some(resolved_cmp_visibility),
                 project_id: req.project_id,
                 task_id: None,
@@ -3923,10 +3934,20 @@ impl JobManager {
         let (control, mut approval_rx, policy) =
             self.register_control(job_id, job.require_approval).await;
 
-        let routing_override = self
+        let mut routing_override = self
             .settings
             .resolve_native_routing(job.model.as_deref(), job.orchestrator_model.as_deref())
             .await;
+        if let (Some(ref mut r), Some(sp)) = (
+            routing_override.as_mut(),
+            job.system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            r.custom_system_prompt = Some(sp.to_string());
+            r.system_prompt_replace = job.system_prompt_replace;
+        }
         let mcp_servers = self
             .settings
             .resolve_enabled_mcp_servers()
@@ -5170,6 +5191,8 @@ impl JobManager {
             thinking_token_budget: existing.thinking_token_budget,
             orchestrator_model: existing.orchestrator_model,
             orchestrator_thinking_token_budget: existing.orchestrator_thinking_token_budget,
+            system_prompt: existing.system_prompt,
+            system_prompt_replace: existing.system_prompt_replace,
             visibility: Some(existing.visibility),
             project_id: existing.project_id,
             task_id: existing.task_id,

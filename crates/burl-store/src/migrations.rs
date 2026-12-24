@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 17;
+pub const LATEST_SCHEMA_VERSION: i64 = 18;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -1138,6 +1138,69 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         );
     }
 
+    if !applied.contains(&18) {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 18 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        if !job_cols.contains("system_prompt") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN system_prompt TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 18 (jobs.system_prompt) failed: {e}"))
+                })?;
+        }
+        if !job_cols.contains("system_prompt_replace") {
+            sqlx::query(
+                "ALTER TABLE jobs ADD COLUMN system_prompt_replace INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 18 (jobs.system_prompt_replace) failed: {e}"
+                ))
+            })?;
+        }
+
+        let tpl_cols = sqlite_table_columns(&mut tx, "user_templates").await?;
+        if !tpl_cols.contains("system_prompt") {
+            sqlx::query("ALTER TABLE user_templates ADD COLUMN system_prompt TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 18 (user_templates.system_prompt) failed: {e}"
+                    ))
+                })?;
+        }
+        if !tpl_cols.contains("system_prompt_replace") {
+            sqlx::query(
+                "ALTER TABLE user_templates ADD COLUMN system_prompt_replace INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 18 (user_templates.system_prompt_replace) failed: {e}"
+                ))
+            })?;
+        }
+
+        record_sqlite_migration(&mut tx, 18, "0018_system_prompt").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 18 failed: {e}")))?;
+        info!(
+            version = 18,
+            name = "0018_system_prompt",
+            "applied SQLite schema migration"
+        );
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1835,6 +1898,25 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         info!(
             version = 17,
             name = "0017_orchestrator_model",
+            "applied PostgreSQL schema migration"
+        );
+    }
+
+    if !applied.contains(&18) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS system_prompt TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS system_prompt_replace BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS system_prompt TEXT",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS system_prompt_replace BOOLEAN NOT NULL DEFAULT FALSE",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 18 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 18, "0018_system_prompt").await?;
+        info!(
+            version = 18,
+            name = "0018_system_prompt",
             "applied PostgreSQL schema migration"
         );
     }

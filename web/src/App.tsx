@@ -945,6 +945,8 @@ export function App() {
         thinking_token_budget: tpl.thinking_token_budget,
         orchestrator_model: tpl.orchestrator_model,
         orchestrator_thinking_token_budget: tpl.orchestrator_thinking_token_budget,
+        system_prompt: tpl.system_prompt,
+        system_prompt_replace: tpl.system_prompt_replace,
         require_approval: tpl.require_approval,
         visibility: tpl.visibility ?? "shared",
       })
@@ -1064,6 +1066,8 @@ export function App() {
       thinkingTokenBudget: job.thinking_token_budget ?? null,
       orchestratorModel: job.orchestrator_model ?? null,
       orchestratorThinkingTokenBudget: job.orchestrator_thinking_token_budget ?? null,
+      systemPrompt: job.system_prompt ?? null,
+      systemPromptReplace: job.system_prompt_replace ?? false,
       runnerTags: job.runner_tags ?? null,
       queueName: job.queue ?? null,
     });

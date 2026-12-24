@@ -336,6 +336,10 @@ pub struct UserJobTemplate {
     pub orchestrator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub system_prompt_replace: bool,
     #[serde(default)]
     pub visibility: JobVisibility,
     pub created_at: DateTime<Utc>,

@@ -212,6 +212,11 @@ export function SettingsDrawer({
   const [rtModel, setRtModel] = useState("");
   const [rtOrchestratorModel, setRtOrchestratorModel] = useState("");
   const [rtOrchestratorThinking, setRtOrchestratorThinking] = useState("");
+  const [rtSystemPromptProfile, setRtSystemPromptProfile] = useState("default");
+  const [rtSystemPrompt, setRtSystemPrompt] = useState("");
+  const [rtSystemPromptReplace, setRtSystemPromptReplace] = useState(false);
+  const [rtBuiltinPrompts, setRtBuiltinPrompts] = useState<Record<string, string>>({});
+  const [rtShowBuiltinPrompt, setRtShowBuiltinPrompt] = useState(false);
   const [rtArgs, setRtArgs] = useState("");
   const [rtEnvText, setRtEnvText] = useState("");
   const [rtNewSecretsText, setRtNewSecretsText] = useState("");
@@ -270,6 +275,9 @@ export function SettingsDrawer({
           ? String(cfg.orchestrator_thinking_token_budget)
           : ""
       );
+      setRtSystemPromptProfile(cfg?.system_prompt_profile?.trim() || "default");
+      setRtSystemPrompt(cfg?.system_prompt ?? "");
+      setRtSystemPromptReplace(Boolean(cfg?.system_prompt_replace));
       setRtArgs((cfg?.extra_args ?? []).join(" "));
       setRtEnvText(formatKeyValueLines(cfg?.env_vars ?? {}));
       setRtSecretKeys(cfg?.secret_env_keys ?? []);
@@ -298,8 +306,10 @@ export function SettingsDrawer({
   const loadRuntimes = useCallback(
     async (keepKind?: AgentKind) => {
       try {
-        const list = await api.listRuntimes();
+        const { runtimes: list, default_system_prompts } =
+          await api.listRuntimesWithPrompts();
         setRuntimes(list);
+        setRtBuiltinPrompts(default_system_prompts);
         hydrateRuntimeForm(keepKind ?? selectedRuntime, list);
       } catch (err) {
         setRtErr(err instanceof Error ? err.message : "Failed to load runtimes");
@@ -533,6 +543,14 @@ export function SettingsDrawer({
           selectedRuntime === "native" ? rtOrchestratorModel.trim() || null : null,
         orchestrator_thinking_token_budget:
           selectedRuntime === "native" ? parsedOrchThinking : null,
+        system_prompt_profile:
+          selectedRuntime === "native" ? rtSystemPromptProfile || "default" : null,
+        system_prompt:
+          selectedRuntime === "native" ? rtSystemPrompt.trim() || null : null,
+        system_prompt_replace:
+          selectedRuntime === "native"
+            ? Boolean(rtSystemPromptReplace && rtSystemPrompt.trim())
+            : false,
         extra_args: parseExtraArgs(rtArgs),
         env_vars: parseKeyValueLines(rtEnvText),
         secret_env_vars: parseKeyValueLines(rtNewSecretsText),
@@ -1614,6 +1632,134 @@ export function SettingsDrawer({
                           />
                         </label>
                       </div>
+                    </div>
+                  )}
+
+                  {selectedRuntime === "native" && (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-950/10 p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[11px] font-semibold text-amber-200">
+                            Default System Prompt (Native Rust Agent)
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-zinc-400">
+                            Applies to all Native jobs unless overridden per job. Repository{" "}
+                            <code className="text-zinc-300">AGENTS.md</code> is still loaded
+                            automatically.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setRtShowBuiltinPrompt((v) => !v)}
+                            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
+                          >
+                            {rtShowBuiltinPrompt ? "Hide built-in" : "Preview built-in"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const builtin =
+                                rtBuiltinPrompts[rtSystemPromptProfile] ??
+                                rtBuiltinPrompts.default ??
+                                "";
+                              if (builtin) {
+                                setRtSystemPrompt(builtin);
+                                setRtSystemPromptReplace(true);
+                              }
+                            }}
+                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                            title="Copy the built-in default prompt into the editor in Replace mode so you can edit it directly"
+                          >
+                            Edit built-in copy
+                          </button>
+                          {(rtSystemPrompt.trim() ||
+                            rtSystemPromptReplace ||
+                            rtSystemPromptProfile !== "default") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRtSystemPromptProfile("default");
+                                setRtSystemPrompt("");
+                                setRtSystemPromptReplace(false);
+                              }}
+                              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400 hover:text-rose-300"
+                            >
+                              Reset to default
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-zinc-400">Built-in Prompt Profile</span>
+                          <select
+                            value={rtSystemPromptProfile}
+                            onChange={(e) => setRtSystemPromptProfile(e.target.value)}
+                            className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
+                          >
+                            <option value="default">default (engineering workflow + anti-spin)</option>
+                            <option value="reviewer">reviewer (code review &amp; diff focus)</option>
+                            <option value="researcher">researcher (codebase analysis)</option>
+                            <option value="minimal">minimal (terse)</option>
+                          </select>
+                        </label>
+                        <div className="space-y-1">
+                          <span className="block text-[11px] text-zinc-400">Custom Prompt Mode</span>
+                          <div className="inline-flex w-full rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setRtSystemPromptReplace(false)}
+                              className={`flex-1 rounded px-2 py-1 transition ${
+                                !rtSystemPromptReplace
+                                  ? "bg-amber-500/20 text-amber-200 font-medium"
+                                  : "text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              Append to built-in
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRtSystemPromptReplace(true)}
+                              className={`flex-1 rounded px-2 py-1 transition ${
+                                rtSystemPromptReplace
+                                  ? "bg-amber-500/20 text-amber-200 font-medium"
+                                  : "text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              Replace built-in
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {rtShowBuiltinPrompt && (
+                        <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-md border border-zinc-800 bg-zinc-950/90 p-2.5 font-mono text-[11px] text-zinc-300">
+                          {rtBuiltinPrompts[rtSystemPromptProfile] ??
+                            rtBuiltinPrompts.default ??
+                            "Built-in prompt preview unavailable."}
+                        </pre>
+                      )}
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-zinc-400">
+                          {rtSystemPromptReplace
+                            ? "Replacement Default System Prompt"
+                            : "Additional Default System Instructions (appended to built-in prompt)"}
+                        </span>
+                        <textarea
+                          rows={5}
+                          value={rtSystemPrompt}
+                          onChange={(e) => setRtSystemPrompt(e.target.value)}
+                          placeholder={
+                            rtSystemPromptReplace
+                              ? "Enter the full replacement system prompt (or click 'Edit built-in copy' above)..."
+                              : "Leave blank to use the built-in default prompt as-is, or add team-wide rules (e.g. coding style, test commands, commit conventions)..."
+                          }
+                          className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                        />
+                      </label>
                     </div>
                   )}
 

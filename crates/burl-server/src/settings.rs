@@ -425,6 +425,12 @@ struct RuntimeConfigStored {
     orchestrator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     orchestrator_thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    system_prompt_replace: bool,
     #[serde(default)]
     extra_args: Vec<String>,
     #[serde(default)]
@@ -443,6 +449,12 @@ pub struct RuntimeConfigPublic {
     pub orchestrator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_thinking_token_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub system_prompt_replace: bool,
     pub extra_args: Vec<String>,
     pub env_vars: BTreeMap<String, String>,
     pub secret_env_keys: Vec<String>,
@@ -457,6 +469,12 @@ pub struct UpsertRuntimeConfigRequest {
     pub orchestrator_model: Option<String>,
     #[serde(default)]
     pub orchestrator_thinking_token_budget: Option<u32>,
+    #[serde(default)]
+    pub system_prompt_profile: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub system_prompt_replace: bool,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
@@ -473,6 +491,9 @@ pub struct ResolvedRuntimeConfig {
     pub default_model: Option<String>,
     pub orchestrator_model: Option<String>,
     pub orchestrator_thinking_token_budget: Option<u32>,
+    pub system_prompt_profile: Option<String>,
+    pub system_prompt: Option<String>,
+    pub system_prompt_replace: bool,
     pub extra_args: Vec<String>,
     pub env_vars: BTreeMap<String, String>,
 }
@@ -1733,11 +1754,28 @@ impl SettingsService {
                 }
             }
         }
-        if let Some(prof) = rt_env("BURL_AGENT_PROFILE") {
+        if let Some(prof) = native_rt
+            .as_ref()
+            .and_then(|rt| rt.system_prompt_profile.clone())
+            .or_else(|| rt_env("BURL_AGENT_PROFILE"))
+        {
             cfg.system_prompt_profile = Some(prof);
         }
-        if let Some(custom) = rt_env("BURL_NATIVE_SYSTEM_PROMPT") {
+        if let Some(custom) = native_rt
+            .as_ref()
+            .and_then(|rt| rt.system_prompt.clone())
+            .or_else(|| rt_env("BURL_NATIVE_SYSTEM_PROMPT"))
+        {
             cfg.custom_system_prompt = Some(custom);
+        }
+        if native_rt
+            .as_ref()
+            .is_some_and(|rt| rt.system_prompt_replace)
+            || rt_env("BURL_NATIVE_SYSTEM_PROMPT_REPLACE").is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        {
+            cfg.system_prompt_replace = true;
         }
 
         Some(cfg)
@@ -1771,6 +1809,9 @@ impl SettingsService {
                     default_model: rec.default_model,
                     orchestrator_model: rec.orchestrator_model,
                     orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
+                    system_prompt_profile: rec.system_prompt_profile,
+                    system_prompt: rec.system_prompt,
+                    system_prompt_replace: rec.system_prompt_replace,
                     extra_args: rec.extra_args,
                     env_vars: rec.env_vars,
                     secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
@@ -1783,6 +1824,9 @@ impl SettingsService {
                     default_model: None,
                     orchestrator_model: None,
                     orchestrator_thinking_token_budget: None,
+                    system_prompt_profile: None,
+                    system_prompt: None,
+                    system_prompt_replace: false,
                     extra_args: Vec::new(),
                     env_vars: BTreeMap::new(),
                     secret_env_keys: Vec::new(),
@@ -1857,6 +1901,19 @@ impl SettingsService {
             orchestrator_thinking_token_budget: req
                 .orchestrator_thinking_token_budget
                 .filter(|&b| b > 0),
+            system_prompt_profile: req
+                .system_prompt_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            system_prompt: req
+                .system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            system_prompt_replace: req.system_prompt_replace,
             extra_args: req
                 .extra_args
                 .into_iter()
@@ -1880,6 +1937,9 @@ impl SettingsService {
             default_model: rec.default_model,
             orchestrator_model: rec.orchestrator_model,
             orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
+            system_prompt_profile: rec.system_prompt_profile,
+            system_prompt: rec.system_prompt,
+            system_prompt_replace: rec.system_prompt_replace,
             extra_args: rec.extra_args,
             env_vars: rec.env_vars,
             secret_env_keys: rec.secret_env_enc.keys().cloned().collect(),
@@ -1911,6 +1971,9 @@ impl SettingsService {
             default_model: rec.default_model,
             orchestrator_model: rec.orchestrator_model,
             orchestrator_thinking_token_budget: rec.orchestrator_thinking_token_budget,
+            system_prompt_profile: rec.system_prompt_profile,
+            system_prompt: rec.system_prompt,
+            system_prompt_replace: rec.system_prompt_replace,
             extra_args: rec.extra_args,
             env_vars,
         })

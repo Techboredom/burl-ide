@@ -48,6 +48,10 @@ export interface SuggestedJobDraft {
   orchestratorModel?: string | null;
   /** Carried over when re-running a failed/edited job (orchestrator thinking token budget). */
   orchestratorThinkingTokenBudget?: number | null;
+  /** Carried over when re-running a failed/edited job (Native custom system prompt). */
+  systemPrompt?: string | null;
+  /** Carried over when re-running a failed/edited job (replace vs append system prompt). */
+  systemPromptReplace?: boolean;
   /** Carried over when re-running a failed/edited job (runner tags). */
   runnerTags?: string[] | null;
   /** Carried over when re-running a failed/edited job (queue name). */
@@ -175,6 +179,8 @@ export function SuggestedActionsPanel({
       thinkingTokenBudget: job.thinking_token_budget ?? null,
       orchestratorModel: job.orchestrator_model ?? null,
       orchestratorThinkingTokenBudget: job.orchestrator_thinking_token_budget ?? null,
+      systemPrompt: job.system_prompt ?? null,
+      systemPromptReplace: job.system_prompt_replace ?? false,
     };
   };
 

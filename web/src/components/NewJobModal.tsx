@@ -24,6 +24,7 @@ import type {
   DiscoveredModel,
   GitCredentialPublic,
   JobVisibility,
+  NativeSystemPromptDefaults,
   ProjectSummary,
   ProjectTask,
   RepoSummary,
@@ -92,6 +93,11 @@ export function NewJobModal({
   const [orchestratorModel, setOrchestratorModel] = useState("");
   const [orchestratorThinkingBudget, setOrchestratorThinkingBudget] = useState("");
   const [customOrchestratorOpen, setCustomOrchestratorOpen] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [systemPromptReplace, setSystemPromptReplace] = useState(false);
+  const [systemPromptOpen, setSystemPromptOpen] = useState(false);
+  const [nativePromptDefaults, setNativePromptDefaults] =
+    useState<NativeSystemPromptDefaults | null>(null);
   const [requireApproval, setRequireApproval] = useState(false);
   const [visibility, setVisibility] = useState<JobVisibility>(defaultVisibility);
   const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
@@ -140,6 +146,9 @@ export function NewJobModal({
         ? String(tpl.orchestrator_thinking_token_budget)
         : ""
     );
+    setSystemPrompt(tpl.system_prompt ?? "");
+    setSystemPromptReplace(Boolean(tpl.system_prompt_replace));
+    setSystemPromptOpen(Boolean(tpl.system_prompt?.trim()));
     setRequireApproval(Boolean(tpl.require_approval));
     setVisibility(tpl.visibility ?? "shared");
   };
@@ -189,6 +198,9 @@ export function NewJobModal({
       setOrchestratorModel("");
       setCustomOrchestratorOpen(false);
       setOrchestratorThinkingBudget("");
+      setSystemPrompt("");
+      setSystemPromptReplace(false);
+      setSystemPromptOpen(false);
       setRequireApproval(false);
       setVisibility("shared");
       setRunnerTagsRaw("");
@@ -274,6 +286,9 @@ export function NewJobModal({
           ? String(initialDraft.orchestratorThinkingTokenBudget)
           : ""
       );
+      setSystemPrompt(initialDraft.systemPrompt ?? "");
+      setSystemPromptReplace(Boolean(initialDraft.systemPromptReplace));
+      setSystemPromptOpen(Boolean(initialDraft.systemPrompt?.trim()));
       setRunnerTagsRaw((initialDraft.runnerTags ?? []).join(", "));
       setQueueName(initialDraft.queueName ?? "");
       setError(null);
@@ -318,7 +333,8 @@ export function NewJobModal({
       api.listGitCredentials().catch(() => []),
       api.listRunnerNodes().catch(() => []),
       api.listRuntimes().catch(() => []),
-    ]).then(([repoList, modelList, credList, nodeList, runtimeList]) => {
+      api.agentsWithDefaults().catch(() => null),
+    ]).then(([repoList, modelList, credList, nodeList, runtimeList, agentsInfo]) => {
       if (cancelled) return;
       setRepos(repoList);
       setDiscoveredModels(modelList);
@@ -330,6 +346,7 @@ export function NewJobModal({
       setNativeDefaultOrchestratorThinking(
         nativeRuntime?.orchestrator_thinking_token_budget ?? null
       );
+      setNativePromptDefaults(agentsInfo?.native_system_prompt ?? null);
     });
     return () => {
       cancelled = true;
@@ -422,6 +439,10 @@ export function NewJobModal({
         agent === "native" && parsedOrchThinking && parsedOrchThinking > 0
           ? parsedOrchThinking
           : undefined,
+      system_prompt:
+        agent === "native" && systemPrompt.trim() ? systemPrompt.trim() : undefined,
+      system_prompt_replace:
+        agent === "native" && systemPrompt.trim() ? systemPromptReplace : false,
       require_approval: supportsHitl ? requireApproval : false,
       visibility,
     });
@@ -504,6 +525,10 @@ export function NewJobModal({
           agent === "native" && orchestratorModel.trim() ? orchestratorModel.trim() : undefined,
         orchestrator_thinking_token_budget:
           agent === "native" ? parsedOrchThinking : undefined,
+        system_prompt:
+          agent === "native" && systemPrompt.trim() ? systemPrompt.trim() : undefined,
+        system_prompt_replace:
+          agent === "native" && systemPrompt.trim() ? systemPromptReplace : undefined,
         visibility,
         project_id: projectId || undefined,
         task_id: projectId && taskId ? taskId : undefined,
@@ -519,6 +544,9 @@ export function NewJobModal({
       setOrchestratorModel("");
       setCustomOrchestratorOpen(false);
       setOrchestratorThinkingBudget("");
+      setSystemPrompt("");
+      setSystemPromptReplace(false);
+      setSystemPromptOpen(false);
       setRunnerTagsRaw("");
       setQueueName("");
       setRequireApproval(false);
@@ -1125,6 +1153,105 @@ export function NewJobModal({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Per-Job System Prompt Override (Native Rust Agent) */}
+          {agent === "native" && (
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSystemPromptOpen((v) => !v)}
+                  className="flex items-center gap-2 text-left text-xs font-medium text-zinc-200 hover:text-amber-200"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  <span>System Prompt Override</span>
+                  <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
+                    {systemPrompt.trim()
+                      ? systemPromptReplace
+                        ? "Custom (Replace)"
+                        : "Custom (Append)"
+                      : `Inheriting default (${nativePromptDefaults?.profile ?? "default"})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSystemPromptOpen((v) => !v)}
+                  className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                >
+                  {systemPromptOpen ? "Hide" : "Customize"}
+                </button>
+              </div>
+
+              {systemPromptOpen && (
+                <div className="space-y-2 pt-1 border-t border-zinc-800/80">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setSystemPromptReplace(false)}
+                        className={`rounded px-2.5 py-0.5 transition ${
+                          !systemPromptReplace
+                            ? "bg-amber-500/20 text-amber-200 font-medium"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Append to default
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSystemPromptReplace(true)}
+                        className={`rounded px-2.5 py-0.5 transition ${
+                          systemPromptReplace
+                            ? "bg-amber-500/20 text-amber-200 font-medium"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Replace default
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {nativePromptDefaults?.effective_prompt && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSystemPrompt(nativePromptDefaults.effective_prompt);
+                            setSystemPromptReplace(true);
+                          }}
+                          className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                          title="Load the active default prompt into this editor (Replace mode) so you can tweak it for this job"
+                        >
+                          Load default prompt
+                        </button>
+                      )}
+                      {systemPrompt.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSystemPrompt("");
+                            setSystemPromptReplace(false);
+                          }}
+                          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-400 hover:text-rose-300"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={systemPrompt}
+                    onChange={(e) => setSystemPrompt(e.target.value)}
+                    placeholder={
+                      systemPromptReplace
+                        ? "Full replacement system prompt for this job (click 'Load default prompt' to start from the server default)..."
+                        : "Optional extra instructions for this job (appended to the Settings/built-in default prompt)..."
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500/70 focus:outline-none"
+                  />
+                </div>
+              )}
             </div>
           )}
 

@@ -277,6 +277,15 @@ export const api = {
     const res = await apiFetch<{ agents: AgentPresetInfo[] }>("/api/v1/agents");
     return res.agents;
   },
+  agentsWithDefaults: async (): Promise<{
+    agents: AgentPresetInfo[];
+    native_system_prompt?: import("./types").NativeSystemPromptDefaults;
+  }> => {
+    return apiFetch<{
+      agents: AgentPresetInfo[];
+      native_system_prompt?: import("./types").NativeSystemPromptDefaults;
+    }>("/api/v1/agents");
+  },
   createJob: async (req: CreateJobRequest): Promise<Job> => {
     const res = await apiFetch<{ job: Job }>("/api/v1/jobs", {
       method: "POST",
@@ -578,6 +587,19 @@ export const api = {
     const res = await apiFetch<{ runtimes: RuntimeConfigPublic[] }>("/api/v1/settings/runtimes");
     return res.runtimes;
   },
+  listRuntimesWithPrompts: async (): Promise<{
+    runtimes: RuntimeConfigPublic[];
+    default_system_prompts: Record<string, string>;
+  }> => {
+    const res = await apiFetch<{
+      runtimes: RuntimeConfigPublic[];
+      default_system_prompts?: Record<string, string>;
+    }>("/api/v1/settings/runtimes");
+    return {
+      runtimes: res.runtimes,
+      default_system_prompts: res.default_system_prompts ?? {},
+    };
+  },
   upsertRuntime: async (
     kind: AgentKind,
     req: UpsertRuntimeConfigRequest
@@ -766,6 +788,8 @@ export const api = {
     thinking_token_budget?: number | null;
     orchestrator_model?: string | null;
     orchestrator_thinking_token_budget?: number | null;
+    system_prompt?: string | null;
+    system_prompt_replace?: boolean;
     visibility?: "shared" | "private";
   }): Promise<UserJobTemplate> => {
     const res = await apiFetch<{ template: UserJobTemplate }>("/api/v1/me/templates", {

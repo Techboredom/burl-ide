@@ -1043,8 +1043,46 @@ async fn list_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
         ));
     }
 
+    let native_rt = runtime_cfgs.iter().find(|c| c.kind == AgentKind::Native);
+    let active_profile = native_rt
+        .and_then(|c| c.system_prompt_profile.as_deref())
+        .or_else(|| {
+            native_routing
+                .as_ref()
+                .and_then(|r| r.system_prompt_profile.as_deref())
+        })
+        .unwrap_or("default")
+        .to_string();
+    let custom_default = native_rt
+        .and_then(|c| c.system_prompt.clone())
+        .or_else(|| {
+            native_routing
+                .as_ref()
+                .and_then(|r| r.custom_system_prompt.clone())
+        });
+    let replace_default = native_rt
+        .map(|c| c.system_prompt_replace)
+        .unwrap_or_else(|| native_routing.as_ref().is_some_and(|r| r.system_prompt_replace));
+    let builtin_prompt = burl_agent::native::default_system_prompt_for_profile(&active_profile);
+    let effective_default_prompt = match custom_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) if replace_default => custom.to_string(),
+        Some(custom) => format!("{builtin_prompt}\n\n## Custom Instructions\n{custom}"),
+        None => builtin_prompt.to_string(),
+    };
+    let builtin_system_prompts: std::collections::BTreeMap<&'static str, &'static str> =
+        burl_agent::native::builtin_system_prompt_profiles()
+            .into_iter()
+            .collect();
+
     Json(serde_json::json!({
         "agents": presets,
+        "native_system_prompt": {
+            "profile": active_profile,
+            "custom_prompt": custom_default,
+            "replace_default": replace_default,
+            "effective_prompt": effective_default_prompt,
+            "builtin_prompts": builtin_system_prompts,
+        },
     }))
 }
 

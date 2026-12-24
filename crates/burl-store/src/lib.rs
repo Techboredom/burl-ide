@@ -1430,6 +1430,7 @@ impl SqliteStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             ) VALUES (
@@ -1439,7 +1440,7 @@ impl SqliteStore {
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24, ?25,
                 ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
             )
             "#,
         )
@@ -1470,6 +1471,8 @@ impl SqliteStore {
         .bind(job.thinking_token_budget.map(|v| v as i64))
         .bind(&job.orchestrator_model)
         .bind(job.orchestrator_thinking_token_budget.map(|v| v as i64))
+        .bind(&job.system_prompt)
+        .bind(if job.system_prompt_replace { 1_i64 } else { 0_i64 })
         .bind(job.created_by.map(|u| u.to_string()))
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
@@ -1499,6 +1502,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1524,6 +1528,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1548,6 +1553,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1574,6 +1580,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1600,6 +1607,7 @@ impl SqliteStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -2139,6 +2147,13 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         .try_get::<Option<i64>, _>("orchestrator_thinking_token_budget")
         .ok()
         .flatten();
+    let system_prompt: Option<String> = row
+        .try_get::<Option<String>, _>("system_prompt")
+        .ok()
+        .flatten();
+    let system_prompt_replace: i64 = row
+        .try_get::<i64, _>("system_prompt_replace")
+        .unwrap_or(0);
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -2175,6 +2190,8 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
         orchestrator_model,
         orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
             .and_then(|v| u32::try_from(v).ok()),
+        system_prompt,
+        system_prompt_replace: system_prompt_replace != 0,
         created_by: row
             .try_get::<Option<String>, _>("created_by")
             .ok()
@@ -2299,6 +2316,8 @@ mod tests {
             thinking_token_budget: None,
             orchestrator_model: None,
             orchestrator_thinking_token_budget: None,
+            system_prompt: None,
+            system_prompt_replace: false,
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
@@ -2711,6 +2730,8 @@ mod tests {
             thinking_token_budget: Some(8196),
             orchestrator_model: Some("anthropic/claude-opus-4".into()),
             orchestrator_thinking_token_budget: Some(16384),
+            system_prompt: Some("Be extra concise.".into()),
+            system_prompt_replace: true,
             visibility: JobVisibility::Private,
             created_at: now,
             updated_at: now,
@@ -3296,6 +3317,8 @@ steps:
         job.thinking_token_budget = Some(8192);
         job.orchestrator_model = Some("anthropic/claude-opus-4".into());
         job.orchestrator_thinking_token_budget = Some(16384);
+        job.system_prompt = Some("Focus on minimal diffs.".into());
+        job.system_prompt_replace = true;
         store.create_job(&job).await.unwrap();
         store
             .set_job_assigned_node(job.id, Some(node_id), Some("gpu-box-01"))
@@ -3310,6 +3333,11 @@ steps:
             Some("anthropic/claude-opus-4")
         );
         assert_eq!(loaded.orchestrator_thinking_token_budget, Some(16384));
+        assert_eq!(
+            loaded.system_prompt.as_deref(),
+            Some("Focus on minimal diffs.")
+        );
+        assert!(loaded.system_prompt_replace);
         assert_eq!(loaded.assigned_node_id, Some(node_id));
         assert_eq!(loaded.assigned_node_name.as_deref(), Some("gpu-box-01"));
 

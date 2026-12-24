@@ -824,6 +824,10 @@ pub(super) struct UpsertTemplateRequest {
     orchestrator_model: Option<String>,
     orchestrator_thinking_token_budget: Option<u32>,
     #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    system_prompt_replace: bool,
+    #[serde(default)]
     visibility: JobVisibility,
 }
 
@@ -882,6 +886,13 @@ pub(super) async fn upsert_my_template(
         orchestrator_thinking_token_budget: req
             .orchestrator_thinking_token_budget
             .filter(|&b| b > 0),
+        system_prompt: req
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        system_prompt_replace: req.system_prompt_replace,
         visibility: req.visibility,
         created_at: now,
         updated_at: now,

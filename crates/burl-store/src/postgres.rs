@@ -341,6 +341,7 @@ impl PostgresStore {
                 finished_at, last_seq, turns, input_tokens, output_tokens,
                 estimated_cost_usd, require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             ) VALUES (
@@ -350,7 +351,7 @@ impl PostgresStore {
                 $16, $17, $18, $19, $20,
                 $21, $22, $23, $24, $25,
                 $26, $27, $28, $29, $30,
-                $31, $32, $33, $34, $35, $36, $37, $38
+                $31, $32, $33, $34, $35, $36, $37, $38, $39, $40
             )
             "#,
         )
@@ -381,6 +382,8 @@ impl PostgresStore {
         .bind(job.thinking_token_budget.map(|v| v as i32))
         .bind(&job.orchestrator_model)
         .bind(job.orchestrator_thinking_token_budget.map(|v| v as i32))
+        .bind(&job.system_prompt)
+        .bind(job.system_prompt_replace)
         .bind(job.created_by.map(|u| u.to_string()))
         .bind(&job.created_by_name)
         .bind(job.visibility.as_str())
@@ -412,6 +415,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -437,6 +441,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -461,6 +466,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -487,6 +493,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -513,6 +520,7 @@ impl PostgresStore {
                 estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
                 require_approval, max_turns, max_cost_usd, thinking_token_budget,
                 orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
                 project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
             FROM jobs
@@ -1067,6 +1075,13 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
         .try_get::<Option<i32>, _>("orchestrator_thinking_token_budget")
         .ok()
         .flatten();
+    let system_prompt: Option<String> = row
+        .try_get::<Option<String>, _>("system_prompt")
+        .ok()
+        .flatten();
+    let system_prompt_replace: bool = row
+        .try_get::<bool, _>("system_prompt_replace")
+        .unwrap_or(false);
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -1103,6 +1118,8 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
         orchestrator_model,
         orchestrator_thinking_token_budget: orchestrator_thinking_token_budget
             .and_then(|v| u32::try_from(v).ok()),
+        system_prompt,
+        system_prompt_replace,
         created_by: row
             .try_get::<Option<String>, _>("created_by")
             .ok()

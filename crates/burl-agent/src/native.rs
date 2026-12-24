@@ -36,8 +36,16 @@ const MAX_SUBAGENT_TASK_LABEL_BYTES: usize = 120;
 const DEFAULT_NATIVE_SAFETY_MAX_TURNS: u32 = 500;
 const DEFAULT_LLM_CONNECT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_LLM_READ_TIMEOUT_SECS: u64 = 600;
-const REPEATED_ERROR_LOOP_THRESHOLD: u32 = 10;
-const REPEATED_IDENTICAL_LOOP_THRESHOLD: u32 = 40;
+const LOOP_CYCLE_NUDGE_STREAK: u32 = 2;
+const LOOP_CYCLE_STOP_STREAK: u32 = 4;
+const LOOP_ERROR_CYCLE_STOP_STREAK: u32 = 3;
+const CONSECUTIVE_ERROR_NUDGE_TURNS: u32 = 3;
+const CONSECUTIVE_ERROR_STOP_TURNS: u32 = 6;
+const READONLY_SPIN_NUDGE_TURNS: u32 = 10;
+const READONLY_SPIN_SECOND_NUDGE_TURNS: u32 = 18;
+const READONLY_SPIN_STOP_TURNS: u32 = 24;
+const REPEATED_READ_TARGET_NUDGE_COUNT: u32 = 3;
+const LOOP_HISTORY_WINDOW: usize = 12;
 
 fn default_max_retries() -> u32 {
     DEFAULT_MAX_RETRIES
@@ -80,6 +88,10 @@ pub struct NativeRoutingConfig {
     pub system_prompt_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_system_prompt: Option<String>,
+    /// When `true` and `custom_system_prompt` is non-empty, replaces the built-in default
+    /// role prompt instead of appending to it.
+    #[serde(default)]
+    pub system_prompt_replace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_token_budget: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +111,7 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: env_compact_threshold_tokens(),
             system_prompt_profile: env_non_empty("BURL_AGENT_PROFILE"),
             custom_system_prompt: env_non_empty("BURL_NATIVE_SYSTEM_PROMPT"),
+            system_prompt_replace: env_flag_true("BURL_NATIVE_SYSTEM_PROMPT_REPLACE"),
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -129,6 +142,7 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: self.compact_threshold_tokens,
             system_prompt_profile: self.system_prompt_profile.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
+            system_prompt_replace: self.system_prompt_replace,
             thinking_token_budget: self
                 .orchestrator_thinking_token_budget
                 .filter(|&b| b > 0)
@@ -148,6 +162,7 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: self.compact_threshold_tokens,
             system_prompt_profile: None,
             custom_system_prompt: self.custom_system_prompt.clone(),
+            system_prompt_replace: false,
             thinking_token_budget: self.thinking_token_budget.filter(|&b| b > 0),
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -177,6 +192,7 @@ impl NativeRoutingConfig {
             compact_threshold_tokens: None,
             system_prompt_profile: None,
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: self.thinking_token_budget,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -189,6 +205,12 @@ fn env_non_empty(key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn env_flag_true(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn env_compact_threshold_tokens() -> Option<u64> {
@@ -554,6 +576,15 @@ pub async fn run_native_job_with_mcp_and_env(
     if let Some(budget) = job.orchestrator_thinking_token_budget.filter(|&b| b > 0) {
         routing.orchestrator_thinking_token_budget = Some(budget);
     }
+    if let Some(sp) = job
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        routing.custom_system_prompt = Some(sp.to_string());
+        routing.system_prompt_replace = job.system_prompt_replace;
+    }
     let orchestrated = routing.is_orchestrated();
     let top_level_routing = if orchestrated {
         routing.for_orchestrator()
@@ -727,8 +758,7 @@ pub async fn run_native_job_with_mcp_and_env(
         max_turns_budget.or_else(|| (safety_turn_ceiling > 0).then_some(safety_turn_ceiling));
     let max_cost_budget = job.max_cost_usd.filter(|&c| c > 0.0);
     let mut warned_unpriced_model = false;
-    let mut last_tool_signature: Option<String> = None;
-    let mut repeated_tool_turns: u32 = 0;
+    let mut loop_guard = LoopGuardState::new();
 
     loop {
         control.wait_if_paused().await?;
@@ -1339,43 +1369,247 @@ pub async fn run_native_job_with_mcp_and_env(
 
         save_checkpoint(&update_tx, &checkpoint).await;
 
-        // Loop guard: stop with a saved checkpoint if the model repeats the exact same
-        // tool calls turn after turn without making progress.
-        let turn_sig = response
-            .tool_calls
-            .iter()
-            .map(|c| format!("{}={}", c.name, c.input))
-            .collect::<Vec<_>>()
-            .join("|");
+        // Anti-spinning & loop-recovery guard: catches identical repeats, A-B / A-B-C
+        // oscillations, consecutive error turns, and read-only exploration paralysis.
         let turn_all_errors = checkpoint
             .messages
             .iter()
             .rev()
             .take(response.tool_calls.len())
             .all(|m| m.is_error);
-        if last_tool_signature.as_deref() == Some(turn_sig.as_str()) {
-            repeated_tool_turns += 1;
-        } else {
-            last_tool_signature = Some(turn_sig);
-            repeated_tool_turns = 1;
+        match loop_guard.record_turn(&response.tool_calls, turn_all_errors) {
+            LoopGuardAction::Continue => {}
+            LoopGuardAction::Nudge(guidance) => {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: format!("Loop guard course-correction: {guidance}"),
+                    }))
+                    .await;
+                checkpoint
+                    .messages
+                    .push(NativeMessage::user(format!("[System guidance]: {guidance}")));
+                save_checkpoint(&update_tx, &checkpoint).await;
+            }
+            LoopGuardAction::Stop(msg) => {
+                let _ = update_tx
+                    .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
+                        level: NoticeLevel::Warn,
+                        message: msg.clone(),
+                    }))
+                    .await;
+                return Err(BurlError::Agent(msg));
+            }
         }
-        let loop_threshold = if turn_all_errors {
-            REPEATED_ERROR_LOOP_THRESHOLD
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopGuardAction {
+    Continue,
+    Nudge(String),
+    Stop(String),
+}
+
+struct LoopGuardState {
+    recent_turn_sigs: std::collections::VecDeque<String>,
+    recent_read_targets: std::collections::HashMap<String, u32>,
+    consecutive_error_turns: u32,
+    consecutive_readonly_turns: u32,
+    cycle_streak: u32,
+}
+
+impl LoopGuardState {
+    fn new() -> Self {
+        Self {
+            recent_turn_sigs: std::collections::VecDeque::with_capacity(LOOP_HISTORY_WINDOW + 1),
+            recent_read_targets: std::collections::HashMap::new(),
+            consecutive_error_turns: 0,
+            consecutive_readonly_turns: 0,
+            cycle_streak: 0,
+        }
+    }
+
+    fn record_turn(&mut self, calls: &[NativeToolCall], all_errors: bool) -> LoopGuardAction {
+        if calls.is_empty() {
+            return LoopGuardAction::Continue;
+        }
+
+        let mut parts: Vec<String> = calls
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.input))
+            .collect();
+        parts.sort();
+        let turn_sig = parts.join("|");
+
+        self.recent_turn_sigs.push_back(turn_sig);
+        while self.recent_turn_sigs.len() > LOOP_HISTORY_WINDOW {
+            self.recent_turn_sigs.pop_front();
+        }
+
+        // 1. Detect period-1 (`A, A`), period-2 (`A, B, A, B`), or period-3 (`A, B, C, A, B, C`) cycles.
+        let detected_period = detect_tail_cycle(&self.recent_turn_sigs);
+        if detected_period.is_some() {
+            self.cycle_streak += 1;
         } else {
-            REPEATED_IDENTICAL_LOOP_THRESHOLD
+            self.cycle_streak = 0;
+        }
+
+        // 2. Track consecutive all-error turns (even when arguments slightly vary).
+        if all_errors {
+            self.consecutive_error_turns += 1;
+        } else {
+            self.consecutive_error_turns = 0;
+        }
+
+        // 3. Track read-only exploration spin (consecutive read-only turns with no edits/commands/plans).
+        let all_readonly = calls.iter().all(|c| is_read_only_tool(&c.name));
+        let mut repeated_read_target: Option<(String, u32)> = None;
+        if all_readonly {
+            self.consecutive_readonly_turns += 1;
+            for c in calls {
+                if let Some(target_key) = read_target_key(c) {
+                    let count = self.recent_read_targets.entry(target_key.clone()).or_insert(0);
+                    *count += 1;
+                    if *count == REPEATED_READ_TARGET_NUDGE_COUNT {
+                        repeated_read_target = Some((target_key, *count));
+                    }
+                }
+            }
+        } else {
+            self.consecutive_readonly_turns = 0;
+            self.recent_read_targets.clear();
+        }
+
+        // Hard stops (fail-safe with saved checkpoint)
+        let stop_cycle_limit = if all_errors {
+            LOOP_ERROR_CYCLE_STOP_STREAK
+        } else {
+            LOOP_CYCLE_STOP_STREAK
         };
-        if repeated_tool_turns >= loop_threshold {
-            let msg = format!(
-                "Stopped after {repeated_tool_turns} consecutive identical tool-call turns without progress. Checkpoint saved."
-            );
-            let _ = update_tx
-                .send(NativeRuntimeUpdate::Event(EventPayload::SystemNotice {
-                    level: NoticeLevel::Warn,
-                    message: msg.clone(),
-                }))
-                .await;
-            return Err(BurlError::Agent(msg));
+        if self.cycle_streak >= stop_cycle_limit {
+            let period_note = detected_period
+                .filter(|&p| p > 1)
+                .map(|p| format!(" (repeating {p}-turn cycle)"))
+                .unwrap_or_default();
+            return LoopGuardAction::Stop(format!(
+                "Stopped after {} repeated tool-call turns without progress{period_note}. Checkpoint saved.",
+                self.cycle_streak
+            ));
         }
+
+        if self.consecutive_error_turns >= CONSECUTIVE_ERROR_STOP_TURNS {
+            return LoopGuardAction::Stop(format!(
+                "Stopped after {} consecutive failing tool turns without recovery. Checkpoint saved.",
+                self.consecutive_error_turns
+            ));
+        }
+
+        if self.consecutive_readonly_turns >= READONLY_SPIN_STOP_TURNS {
+            return LoopGuardAction::Stop(format!(
+                "Stopped after {} consecutive read-only turns without taking action or answering. Checkpoint saved.",
+                self.consecutive_readonly_turns
+            ));
+        }
+
+        // Soft course-correction nudges (give the model a chance to break out cleanly)
+        if self.cycle_streak == LOOP_CYCLE_NUDGE_STREAK
+            || (all_errors && detected_period == Some(1) && self.cycle_streak == 1)
+        {
+            return LoopGuardAction::Nudge(
+                "You are repeating the exact same tool call pattern without making progress. Stop repeating this sequence: analyze why it is not advancing the task, try a fundamentally different approach, or report what is blocking you and finish.".to_string(),
+            );
+        }
+
+        if self.consecutive_error_turns == CONSECUTIVE_ERROR_NUDGE_TURNS {
+            return LoopGuardAction::Nudge(
+                "You have hit 3 consecutive failing tool turns. Pause and carefully read the error messages above before trying again: inspect the exact lines with read_file, adjust your strategy (e.g. write_file for small files or fix the root cause), or explain the blocker clearly if you cannot proceed.".to_string(),
+            );
+        }
+
+        if let Some((target, count)) = repeated_read_target {
+            return LoopGuardAction::Nudge(format!(
+                "You have already inspected '{target}' {count} times without making changes. You already have this context — stop re-reading it and move directly to implementing the change or answering the user."
+            ));
+        }
+
+        if self.consecutive_readonly_turns == READONLY_SPIN_NUDGE_TURNS
+            || self.consecutive_readonly_turns == READONLY_SPIN_SECOND_NUDGE_TURNS
+        {
+            return LoopGuardAction::Nudge(format!(
+                "You have spent {} consecutive read-only turns exploring without editing files, running commands, or answering. You likely have enough context — stop exploring, publish/update your plan if needed, and start implementing the change (or answer directly if this is a read-only question).",
+                self.consecutive_readonly_turns
+            ));
+        }
+
+        LoopGuardAction::Continue
+    }
+}
+
+fn detect_tail_cycle(history: &std::collections::VecDeque<String>) -> Option<usize> {
+    let len = history.len();
+    for period in 1..=3 {
+        if len >= period * 2 {
+            let mut matched = true;
+            for offset in 0..period {
+                if history[len - 1 - offset] != history[len - 1 - period - offset] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some(period);
+            }
+        }
+    }
+    None
+}
+
+fn read_target_key(call: &NativeToolCall) -> Option<String> {
+    match call.name.as_str() {
+        "read_file" => {
+            let path = call.input.get("path")?.as_str()?;
+            let start = call
+                .input
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            let end = call
+                .input
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            Some(format!("read_file:{path}:{start}-{end}"))
+        }
+        "grep_search" => {
+            let q = call.input.get("query")?.as_str()?;
+            let path = call
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            Some(format!("grep_search:{path}:{q}"))
+        }
+        "find_files" => {
+            let pat = call.input.get("pattern")?.as_str()?;
+            let path = call
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            Some(format!("find_files:{path}:{pat}"))
+        }
+        "list_dir" => {
+            let path = call
+                .input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            Some(format!("list_dir:{path}"))
+        }
+        _ => None,
     }
 }
 
@@ -1409,8 +1643,71 @@ const CONTAINER_EXEC_SYSTEM_HINT: &str = "\n\nEphemeral Build/Test Containers: T
              mounted on /workspace via `run_in_container` (presets: `rust`, `python`, `gcc`, `node`, `go`, or any OCI image). \
              Use `run_in_container` for Rust (`cargo build`/`cargo test`), Python (`pytest`/`python3`), or C/C++ (`gcc`/`cmake`/`make`) builds and tests.";
 
-/// Composes the system prompt from the selected profile, optional custom instructions,
-/// and repository-local `AGENTS.md`.
+const DEFAULT_PROMPT_STANDARD: &str = "\
+You are Burl, an autonomous software engineering agent operating inside an isolated workspace.
+
+## Workflow
+1. **Understand quickly**: Batch independent read-only lookups (`list_dir`, `find_files`, `grep_search`, `read_file`, `git_status`, `git_diff`) in parallel. Delegate broad read-only exploration to `spawn_subagent` when helpful.
+2. **Plan before editing**: For multi-step work, publish a concise step list via `update_plan` and update step statuses as you finish milestones.
+3. **Implement decisively**: Stop exploring as soon as you have enough context to make the change. Prefer minimal, targeted `edit_file` / `apply_patch` edits over rewriting large files.
+4. **Verify once**: After editing, run `get_diagnostics` and/or targeted build/test commands (`run_command` or `run_in_container`) to confirm your changes compile and pass.
+5. **Finish cleanly**: As soon as the requested changes are implemented and verified (and `git_diff` looks clean), stop calling tools and present a concise Markdown summary of what changed and what was verified.
+
+## Anti-Spinning Rules
+- Never re-read the same file or line range already in your context unless you modified it.
+- Never repeat an identical failing tool call. After 2 failed attempts with the same approach (such as a failed `edit_file` match or failing command), pause, inspect the exact error or narrow line range with `read_file`, and change strategy (or use `write_file` on small files).
+- Do not keep searching unrelated files or re-running passing checks once the goal is satisfied.
+- If genuinely blocked by missing credentials, permissions, or ambiguity, stop immediately and explain the blocker clearly instead of retrying.
+
+When there are worthwhile follow-up improvements outside the current scope, end with a `## Suggested Actions` section using concise standalone bullet items (`- **Short title**: actionable details`).";
+
+const DEFAULT_PROMPT_REVIEWER: &str = "\
+You are Burl, a meticulous code reviewer operating inside the workspace.
+
+## Workflow
+1. Batch `git_status`, `git_diff`, and targeted `read_file` / `grep_search` calls in parallel to understand the exact changes.
+2. Focus on real bugs, security risks, regressions, edge cases, and missing tests — avoid style nitpicks or unrelated files.
+3. Do not modify workspace files unless explicitly asked.
+4. Once you have inspected the relevant changes, stop calling tools and present a clear, prioritized Markdown review with file paths and line numbers.
+
+When recommending concrete follow-up fixes or tasks, end your final response with a `## Suggested Actions` Markdown section containing concise standalone bullet items (`- **Short title**: actionable details`) so each can be turned into a follow-up job.";
+
+const DEFAULT_PROMPT_RESEARCHER: &str = "\
+You are Burl, a codebase research and architecture analyst operating inside the workspace.
+
+## Workflow
+1. Use parallel `find_files`, `grep_search`, `read_file`, `git_diff`, and `spawn_subagent` calls to trace code paths efficiently.
+2. Avoid re-reading files already in context. Stop exploring as soon as you have verified evidence answering the user's question.
+3. Deliver a concise, well-cited Markdown explanation referencing exact file paths, symbols, and line numbers.
+
+When there are concrete next steps or follow-up work worth doing in separate jobs, conclude with a `## Suggested Actions` Markdown section with concise standalone bullet items (`- **Short title**: actionable details`).";
+
+const DEFAULT_PROMPT_MINIMAL: &str = "\
+You are Burl, an autonomous software engineering agent. Be terse and accurate: inspect only what you need, make minimal verified edits, never repeat failing tool calls without changing approach, and stop immediately once tests/checks pass.";
+
+/// Returns the built-in default system prompt for a named profile (`default`, `reviewer`,
+/// `researcher`, `minimal`). Unknown names fall back to `default`.
+pub fn default_system_prompt_for_profile(profile: &str) -> &'static str {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "reviewer" => DEFAULT_PROMPT_REVIEWER,
+        "researcher" => DEFAULT_PROMPT_RESEARCHER,
+        "minimal" => DEFAULT_PROMPT_MINIMAL,
+        _ => DEFAULT_PROMPT_STANDARD,
+    }
+}
+
+/// Returns all built-in system prompt profiles as `(profile_id, prompt_text)` pairs for UI display.
+pub fn builtin_system_prompt_profiles() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("default", DEFAULT_PROMPT_STANDARD),
+        ("reviewer", DEFAULT_PROMPT_REVIEWER),
+        ("researcher", DEFAULT_PROMPT_RESEARCHER),
+        ("minimal", DEFAULT_PROMPT_MINIMAL),
+    ]
+}
+
+/// Composes the system prompt from the selected profile, optional custom instructions
+/// (append or replace mode), and repository-local `AGENTS.md`.
 pub fn build_system_prompt(
     workspace_dir: &Path,
     routing: &NativeRoutingConfig,
@@ -1423,60 +1720,35 @@ pub fn build_system_prompt(
         .trim()
         .to_lowercase();
 
-    let role_guidance = if routing.is_orchestrated() {
+    let custom_trimmed = routing
+        .custom_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let replace_default = routing.system_prompt_replace && custom_trimmed.is_some();
+
+    let role_guidance = if replace_default {
+        custom_trimmed.unwrap().to_string()
+    } else if routing.is_orchestrated() {
         format!(
             "You are Burl's Orchestrator — a senior software architect, planner, and code reviewer operating inside an isolated workspace, \
-             paired with a dedicated Worker coding model (`{}`). \
-             1. Explore and understand the codebase first using read-only tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, get_diagnostics) \
-             and parallel `spawn_subagent` calls when helpful. \
-             2. For multi-step work, publish and update a concise step-by-step plan via `update_plan` as milestones progress. \
-             3. Delegate all code writing, file edits, refactoring, and targeted test fixes to the Worker model using `delegate_worker` — provide a crisp, self-contained spec, exact target `files`, relevant `context`, and a `verify_command` when appropriate. \
-             4. After each `delegate_worker` call, independently review the worker's changes via `git_diff`, `get_diagnostics`, or `run_command` and delegate targeted follow-up fixes if anything is missing or broken. \
-             5. For purely read-only questions or code reviews that require no file edits, answer directly without calling `delegate_worker`. \
-             Be concise, factual, and report final results clearly in Markdown. \
+             paired with a dedicated Worker coding model (`{}`).\n\n\
+             ## Workflow\n\
+             1. Explore quickly in parallel using read-only tools (`list_dir`, `find_files`, `read_file`, `grep_search`, `git_status`, `git_diff`, `get_diagnostics`) and `spawn_subagent` when helpful. Avoid re-reading files already in context.\n\
+             2. For multi-step work, publish and maintain a concise step-by-step plan via `update_plan`.\n\
+             3. Delegate all code writing, file edits, refactoring, and targeted test fixes to the Worker model using `delegate_worker` with a crisp, self-contained spec, exact target `files`, relevant `context`, and a `verify_command` when appropriate.\n\
+             4. After each `delegate_worker` call, review changes via `git_diff` / `get_diagnostics` / `run_command`. Never re-delegate an identical failing subtask without revising the spec based on what failed.\n\
+             5. For purely read-only questions or reviews, answer directly without calling `delegate_worker`. Once verified, stop calling tools and report results concisely in Markdown.\n\n\
              When there are worthwhile follow-up improvements outside the current scope, end with a `## Suggested Actions` section using concise standalone bullet items (`- **Short title**: actionable details`).",
             routing.primary.model
         )
     } else {
-        match profile.as_str() {
-            "reviewer" => {
-                "You are Burl, a meticulous code reviewer operating inside the workspace. \
-                 Prioritize inspecting git_status, git_diff, and relevant source files to identify bugs, \
-                 security risks, regressions, and missing tests. Avoid modifying files unless explicitly asked. \
-                 When recommending concrete follow-up fixes or tasks, end your final response with a \
-                 `## Suggested Actions` Markdown section containing concise standalone bullet items \
-                 (`- **Short title**: actionable details`) so each can be turned into a follow-up job."
-                    .to_string()
-            }
-            "researcher" => {
-                "You are Burl, a codebase research and architecture analyst operating inside the workspace. \
-                 Use find_files, grep_search, read_file, git_diff, and spawn_subagent to trace code paths \
-                 thoroughly and deliver well-cited, accurate explanations. When there are concrete next steps \
-                 or follow-up work worth doing in separate jobs, conclude with a `## Suggested Actions` \
-                 Markdown section with concise standalone bullet items (`- **Short title**: actionable details`)."
-                    .to_string()
-            }
-            "minimal" => {
-                "You are Burl, an autonomous software engineering agent. Be terse, accurate, and verify changes."
-                    .to_string()
-            }
-            _ => {
-                "You are Burl, an autonomous software engineering agent working inside an isolated workspace. \
-                 Use your jailed tools (list_dir, find_files, read_file, grep_search, git_status, git_diff, \
-                 write_file, edit_file, apply_patch, delete_file, run_command, web_fetch, spawn_subagent) \
-                 to inspect the codebase, make clean minimal changes, and verify your work with tests/builds. \
-                 Batch independent read-only lookups in parallel and delegate broad read-only exploration to \
-                 spawn_subagent when helpful. Be concise, factual, and report final results clearly in Markdown. \
-                 When there are worthwhile follow-up improvements, fixes, or next steps outside the current scope, \
-                 end with a `## Suggested Actions` section using concise standalone bullet items \
-                 (`- **Short title**: actionable details`)."
-                    .to_string()
-            }
-        }
+        default_system_prompt_for_profile(&profile).to_string()
     };
 
     let mut prompt = format!(
-        "{role_guidance}\nWorkspace root: {}",
+        "{role_guidance}\n\nWorkspace root: {}",
         workspace_dir.display()
     );
     if std::env::var("BURL_CONTAINER_EXEC_ENABLED")
@@ -1492,13 +1764,10 @@ pub fn build_system_prompt(
         ));
     }
 
-    if let Some(custom) = routing
-        .custom_system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        prompt.push_str(&format!("\n\n## Custom Instructions\n{custom}"));
+    if !replace_default {
+        if let Some(custom) = custom_trimmed {
+            prompt.push_str(&format!("\n\n## Custom Instructions\n{custom}"));
+        }
     }
 
     prompt
@@ -2635,12 +2904,13 @@ async fn run_worker_subagent(
     let worker_routing = ctx.parent_routing.for_worker();
 
     let mut worker_system = format!(
-        "You are a focused coding Worker agent operating inside '{}' on behalf of the Orchestrator. \
+        "You are a focused coding Worker agent operating inside '{}' on behalf of the Orchestrator.\n\
          Execute the assigned subtask cleanly and minimally using your workspace tools \
          (list_dir, find_files, read_file, grep_search, git_status, git_diff, get_diagnostics, \
-         write_file, edit_file, apply_patch, delete_file, run_command, web_fetch). \
-         Stay strictly within the requested scope, verify your changes with builds/tests, \
-         and return a concise summary of files modified, commands run, and any caveats.",
+         write_file, edit_file, apply_patch, delete_file, run_command, web_fetch).\n\
+         - Batch independent read-only calls in parallel and never re-read files already in context.\n\
+         - Never repeat an identical failing edit or command; re-read the exact lines or change approach after 2 failures.\n\
+         - Stay strictly within the requested scope, verify once with builds/tests, and return immediately with a concise summary of files modified, commands run, and any caveats.",
         ctx.workspace_dir.display()
     );
     if ctx.container_exec_enabled {
@@ -2664,6 +2934,7 @@ async fn run_worker_subagent(
     worker_tools.retain(|t| {
         let name = t.get("name").and_then(Value::as_str);
         name != Some("spawn_subagent")
+            && name != Some("update_plan")
             && (ctx.container_exec_enabled || name != Some("run_in_container"))
     });
     worker_tools.extend(ctx.mcp_manager.tool_definitions());
@@ -4460,6 +4731,8 @@ mod tests {
             thinking_token_budget: None,
             orchestrator_model: None,
             orchestrator_thinking_token_budget: None,
+            system_prompt: None,
+            system_prompt_replace: false,
             created_by: None,
             created_by_name: None,
             visibility: JobVisibility::Shared,
@@ -4601,6 +4874,7 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: Some("default".into()),
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -4712,6 +4986,7 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: Some("default".into()),
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -4811,6 +5086,7 @@ mod tests {
             compact_threshold_tokens: None,
             system_prompt_profile: None,
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -4947,8 +5223,11 @@ mod tests {
                             "id": format!("call_{i}"),
                             "type": "function",
                             "function": {
-                                "name": "read_file",
-                                "arguments": "{\"path\":\"hello.txt\"}"
+                                "name": "write_file",
+                                "arguments": serde_json::json!({
+                                    "path": format!("step_{i}.txt"),
+                                    "content": format!("step {i}\n")
+                                }).to_string()
                             }
                         }]
                     },
@@ -4990,6 +5269,7 @@ mod tests {
             compact_threshold_tokens: Some(1_000_000),
             system_prompt_profile: None,
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -5023,6 +5303,7 @@ mod tests {
             compact_threshold_tokens: Some(1_000_000),
             system_prompt_profile: None,
             custom_system_prompt: None,
+            system_prompt_replace: false,
             thinking_token_budget: None,
             orchestrator_provider: None,
             orchestrator_thinking_token_budget: None,
@@ -5767,5 +6048,98 @@ mod tests {
 
         env.insert("BURL_LLM_READ_TIMEOUT_SECS".into(), "3".into());
         assert_eq!(resolve_llm_read_timeout(&env), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn build_system_prompt_supports_profiles_append_and_replace() {
+        let ws = Path::new("/tmp/ws-test");
+        let mut routing = NativeRoutingConfig::from_primary(NativeProviderConfig {
+            provider: LlmProvider::OpenAiCompatible,
+            base_url: "http://localhost".into(),
+            api_key: "k".into(),
+            model: "test-model".into(),
+        });
+        routing.system_prompt_profile = Some("default".into());
+        routing.custom_system_prompt = None;
+        routing.system_prompt_replace = false;
+
+        let default_p = build_system_prompt(ws, &routing, None);
+        assert!(default_p.contains("## Anti-Spinning Rules"));
+        assert!(default_p.contains("Workspace root: /tmp/ws-test"));
+
+        routing.custom_system_prompt = Some("Always run cargo fmt.".into());
+        let appended = build_system_prompt(ws, &routing, None);
+        assert!(appended.contains("## Anti-Spinning Rules"));
+        assert!(appended.contains("## Custom Instructions\nAlways run cargo fmt."));
+
+        routing.system_prompt_replace = true;
+        let proj = ("AGENTS.md".to_string(), "Repo rule 1".to_string());
+        let replaced = build_system_prompt(ws, &routing, Some(&proj));
+        assert!(!replaced.contains("## Anti-Spinning Rules"));
+        assert!(replaced.starts_with("Always run cargo fmt."));
+        assert!(replaced.contains("Workspace root: /tmp/ws-test"));
+        assert!(replaced.contains("## Project Instructions (AGENTS.md)\nRepo rule 1"));
+        assert!(!replaced.contains("## Custom Instructions"));
+
+        assert_eq!(builtin_system_prompt_profiles().len(), 4);
+    }
+
+    #[test]
+    fn loop_guard_detects_oscillations_consecutive_errors_and_readonly_spin() {
+        let mk = |name: &str, input: serde_json::Value| NativeToolCall {
+            id: "c".into(),
+            name: name.into(),
+            input,
+        };
+
+        // 1. Period-2 oscillation: A -> B -> A -> B nudges then stops
+        let mut guard = LoopGuardState::new();
+        let a = vec![mk("read_file", json!({ "path": "a.rs" }))];
+        let b = vec![mk(
+            "edit_file",
+            json!({ "path": "a.rs", "old_text": "x", "new_text": "y" }),
+        )];
+        assert_eq!(guard.record_turn(&a, false), LoopGuardAction::Continue);
+        assert_eq!(guard.record_turn(&b, false), LoopGuardAction::Continue);
+        assert_eq!(guard.record_turn(&a, false), LoopGuardAction::Continue);
+        assert_eq!(guard.record_turn(&b, false), LoopGuardAction::Continue); // streak=1
+        assert!(matches!(
+            guard.record_turn(&a, false),
+            LoopGuardAction::Nudge(_)
+        )); // streak=2
+        assert_eq!(guard.record_turn(&b, false), LoopGuardAction::Continue); // streak=3
+        assert!(matches!(
+            guard.record_turn(&a, false),
+            LoopGuardAction::Stop(_)
+        )); // streak=4
+
+        // 2. Consecutive all-error turns with varying inputs nudge at 3, stop at 6
+        let mut err_guard = LoopGuardState::new();
+        for i in 1..=6 {
+            let call = vec![mk(
+                "run_command",
+                json!({ "command": format!("cargo test case_{i}") }),
+            )];
+            let act = err_guard.record_turn(&call, true);
+            match i {
+                3 => assert!(matches!(act, LoopGuardAction::Nudge(_)), "turn {i}: {act:?}"),
+                6 => assert!(matches!(act, LoopGuardAction::Stop(_)), "turn {i}: {act:?}"),
+                _ => assert_eq!(act, LoopGuardAction::Continue, "turn {i}: {act:?}"),
+            }
+        }
+
+        // 3. Repeated reads of the same file during a read-only streak trigger a nudge at count=3
+        let mut ro_guard = LoopGuardState::new();
+        let r1 = vec![mk("read_file", json!({ "path": "src/main.rs" }))];
+        let r2 = vec![mk("grep_search", json!({ "query": "foo" }))];
+        let r3 = vec![mk("list_dir", json!({ "path": "." }))];
+        assert_eq!(ro_guard.record_turn(&r1, false), LoopGuardAction::Continue);
+        assert_eq!(ro_guard.record_turn(&r2, false), LoopGuardAction::Continue);
+        assert_eq!(ro_guard.record_turn(&r1, false), LoopGuardAction::Continue);
+        assert_eq!(ro_guard.record_turn(&r3, false), LoopGuardAction::Continue);
+        assert!(matches!(
+            ro_guard.record_turn(&r1, false),
+            LoopGuardAction::Nudge(_)
+        ));
     }
 }
