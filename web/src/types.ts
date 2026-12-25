@@ -466,6 +466,7 @@ export type ModelProviderKind =
   | "ollama"
   | "lm-studio"
   | "vllm"
+  | "bifrost"
   | "openai-compatible"
   | "anthropic";
 

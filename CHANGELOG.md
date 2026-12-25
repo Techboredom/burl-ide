@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.10] - 2026-12-25
+
+### Added
+- **Bifrost AI Gateway Provider Support:** Added `ModelProviderKind::Bifrost` (`bifrost`) and `LlmProvider::Bifrost` across `burl-agent`, `burl-server`, and **Settings -> Model Providers**, with `x-bf-vk` virtual key authentication for `/v1/models` discovery and `/v1/chat/completions`, `BIFROST_BASE_URL` / `BIFROST_VIRTUAL_KEY` / `BIFROST_API_KEY` env var detection, slash-preserving model routing (`bifrost/<provider>/<model>`), OpenCode/Pi CLI header sync, and `X-Bf-Vk` secret redaction.
+
 ## [1.6.9] - 2026-12-24
 
 ### Added

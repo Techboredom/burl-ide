@@ -355,6 +355,7 @@ pub enum ModelProviderKind {
     Ollama,
     LmStudio,
     Vllm,
+    Bifrost,
     OpenaiCompatible,
     Anthropic,
 }
@@ -1371,6 +1372,10 @@ impl SettingsService {
             if let Some(k) = api_key.as_deref() {
                 req = req.header("x-api-key", k);
             }
+        } else if rec.kind == ModelProviderKind::Bifrost {
+            if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                req = req.header("x-bf-vk", k);
+            }
         } else if let Some(k) = api_key.as_deref() {
             req = req.bearer_auth(k);
         }
@@ -1454,6 +1459,11 @@ impl SettingsService {
                         "Environment (Anthropic)".to_string(),
                         "anthropic",
                     ),
+                    LlmProvider::Bifrost => (
+                        ModelProviderKind::Bifrost,
+                        "Environment (Bifrost)".to_string(),
+                        "bifrost",
+                    ),
                     LlmProvider::OpenAiCompatible => (
                         ModelProviderKind::OpenaiCompatible,
                         "Environment (OpenAI-Compatible)".to_string(),
@@ -1479,6 +1489,10 @@ impl SettingsService {
             .iter()
             .filter(|p| p.kind == ModelProviderKind::Anthropic)
             .count();
+        let bifrost_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::Bifrost)
+            .count();
 
         // Fetch models from all configured providers concurrently with a per-provider timeout
         // so one slow or unreachable endpoint never blocks the model picker.
@@ -1500,6 +1514,7 @@ impl SettingsService {
             let prefix = match rec.kind {
                 ModelProviderKind::Ollama if ollama_count == 1 => "ollama",
                 ModelProviderKind::Anthropic if anthropic_count == 1 => "anthropic",
+                ModelProviderKind::Bifrost if bifrost_count == 1 => "bifrost",
                 _ => rec.id.as_str(),
             };
 
@@ -1564,6 +1579,9 @@ impl SettingsService {
                         "anthropic" => providers
                             .iter()
                             .find(|p| p.kind == ModelProviderKind::Anthropic),
+                        "bifrost" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::Bifrost),
                         "openai" => providers.iter().find(|p| {
                             matches!(
                                 p.kind,
@@ -1620,6 +1638,7 @@ impl SettingsService {
             });
         let provider = match rec.kind {
             ModelProviderKind::Anthropic => LlmProvider::Anthropic,
+            ModelProviderKind::Bifrost => LlmProvider::Bifrost,
             _ => LlmProvider::OpenAiCompatible,
         };
         let base_url = ensure_v1_url(&rec.base_url, rec.kind);
@@ -1629,6 +1648,7 @@ impl SettingsService {
             .unwrap_or_else(|| match rec.kind {
                 ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
                 ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
+                ModelProviderKind::Bifrost => "openai/gpt-4o-mini".to_string(),
                 _ => "gpt-4o-mini".to_string(),
             });
         NativeProviderConfig {
@@ -2707,7 +2727,14 @@ impl SettingsService {
                 let mut opts = json!({ "baseURL": ensure_v1_url(&p.base_url, p.kind) });
                 if let Some(enc) = p.api_key_enc.as_deref() {
                     if let Ok(plain) = self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &p.id) {
-                        opts["apiKey"] = json!(plain);
+                        if p.kind == ModelProviderKind::Bifrost {
+                            if !plain.trim().is_empty() {
+                                opts["apiKey"] = json!(plain);
+                                opts["headers"] = json!({ "x-bf-vk": plain });
+                            }
+                        } else {
+                            opts["apiKey"] = json!(plain);
+                        }
                     }
                 }
                 let mut models = serde_json::Map::new();
@@ -2738,24 +2765,27 @@ impl SettingsService {
 
             for p in providers {
                 let slug = slugify_id(&p.name);
-                let api_key = p
+                let raw_key = p
                     .api_key_enc
                     .as_deref()
-                    .and_then(|enc| self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &p.id).ok())
-                    .unwrap_or_else(|| "local".to_string());
+                    .and_then(|enc| self.secret_box.decrypt_with_aad(enc, NS_MODEL_PROVIDERS, &p.id).ok());
+                let api_key = raw_key.clone().unwrap_or_else(|| "local".to_string());
                 let models = match p.default_model.as_deref() {
                     Some(dm) => json!([{ "id": dm }]),
                     None => json!([]),
                 };
-                prov_obj.insert(
-                    slug,
-                    json!({
-                        "baseUrl": ensure_v1_url(&p.base_url, p.kind),
-                        "api": if p.kind == ModelProviderKind::Anthropic { "anthropic-messages" } else { "openai-completions" },
-                        "apiKey": api_key,
-                        "models": models,
-                    }),
-                );
+                let mut entry = json!({
+                    "baseUrl": ensure_v1_url(&p.base_url, p.kind),
+                    "api": if p.kind == ModelProviderKind::Anthropic { "anthropic-messages" } else { "openai-completions" },
+                    "apiKey": api_key,
+                    "models": models,
+                });
+                if p.kind == ModelProviderKind::Bifrost {
+                    if let Some(vk) = raw_key.filter(|s| !s.trim().is_empty()) {
+                        entry["headers"] = json!({ "x-bf-vk": vk });
+                    }
+                }
+                prov_obj.insert(slug, entry);
             }
         } else {
             return Err(BurlError::InvalidRequest(format!(
@@ -3991,6 +4021,87 @@ mod tests {
         assert_eq!(resolved.model, "qwen2.5-coder:32b");
         assert!(svc.delete_provider(&prov.id).await.unwrap());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bifrost_provider_discovers_models_with_virtual_key_and_preserves_slashes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let has_vk = req_text
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("x-bf-vk: sk-bf-test-virtual-key"));
+            let has_auth = req_text
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+            let body = if has_vk && !has_auth {
+                r#"{"object":"list","data":[{"id":"paddock/nemochonk-nano-95b-a7b"},{"id":"vllm/muse-glimmer-1.5-30b"}]}"#
+            } else {
+                r#"{"error":{"message":"missing x-bf-vk"}}"#
+            };
+            let status = if has_vk && !has_auth { "200 OK" } else { "401 Unauthorized" };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        burl_core::init_tls_provider();
+        let dir = std::env::temp_dir().join(format!("burl-bifrost-{}", Uuid::new_v4()));
+        let store = JobStore::connect_sqlite(&dir.join("burl.db")).await.unwrap();
+        let sb = SecretBox::from_env_or_data_dir(Some("unit-test-secret"), &dir).unwrap();
+        let redactor = Arc::new(SecretRedactor::new(Vec::new()));
+        let svc = SettingsService::new(store, sb, redactor).await.unwrap();
+
+        let prov = svc
+            .upsert_provider(UpsertModelProviderRequest {
+                id: None,
+                name: "Bifrost Gateway".to_string(),
+                kind: ModelProviderKind::Bifrost,
+                base_url: format!("http://{addr}"),
+                api_key: Some("sk-bf-test-virtual-key".to_string()),
+                default_model: Some("paddock/nemochonk-nano-95b-a7b".to_string()),
+                is_default: true,
+            })
+            .await
+            .unwrap();
+
+        let discovered = svc.discover_models().await.unwrap();
+        server_task.await.unwrap();
+        let qids: Vec<&str> = discovered.iter().map(|m| m.qualified_id.as_str()).collect();
+        assert_eq!(
+            qids,
+            vec![
+                "bifrost/paddock/nemochonk-nano-95b-a7b",
+                "bifrost/vllm/muse-glimmer-1.5-30b",
+            ]
+        );
+
+        let resolved = svc
+            .resolve_native_provider(Some("bifrost/paddock/nemochonk-nano-95b-a7b"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.provider, LlmProvider::Bifrost);
+        assert_eq!(resolved.base_url, format!("http://{addr}/v1"));
+        assert_eq!(resolved.api_key, "sk-bf-test-virtual-key");
+        assert_eq!(resolved.model, "paddock/nemochonk-nano-95b-a7b");
+
+        let resolved_unqualified = svc
+            .resolve_native_provider(Some("vllm/muse-glimmer-1.5-30b"))
+            .await
+            .unwrap();
+        assert_eq!(resolved_unqualified.provider, LlmProvider::Bifrost);
+        assert_eq!(resolved_unqualified.model, "vllm/muse-glimmer-1.5-30b");
+
+        assert!(svc.delete_provider(&prov.id).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

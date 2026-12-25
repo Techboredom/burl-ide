@@ -60,6 +60,7 @@ fn default_base_backoff_ms() -> u64 {
 pub enum LlmProvider {
     Anthropic,
     OpenAiCompatible,
+    Bifrost,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,7 +323,7 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
         _ => (req, false),
     };
 
-    // Explicit provider prefixes: `anthropic/<model>`, `openai/<model>`, `ollama/<model>`
+    // Explicit provider prefixes: `anthropic/<model>`, `openai/<model>`, `ollama/<model>`, `bifrost/<model>`
     if !skip_prefix_strip {
         if let Some(m) = req {
             if let Some(model) = m.strip_prefix("anthropic/") {
@@ -331,6 +332,27 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
                     .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
                 return Some(NativeProviderConfig {
                     provider: LlmProvider::Anthropic,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m.strip_prefix("bifrost/") {
+                let raw_url = env_non_empty("BIFROST_BASE_URL")
+                    .or_else(|| env_non_empty("BURL_LLM_BASE_URL"))
+                    .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_string());
+                let clean = raw_url.trim_end_matches('/');
+                let base_url = if clean.ends_with("/v1") {
+                    clean.to_string()
+                } else {
+                    format!("{clean}/v1")
+                };
+                let api_key = env_non_empty("BIFROST_VIRTUAL_KEY")
+                    .or_else(|| env_non_empty("BIFROST_API_KEY"))
+                    .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+                    .unwrap_or_default();
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::Bifrost,
                     base_url,
                     api_key,
                     model: model.to_string(),
@@ -371,6 +393,26 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
             .or_else(|| env_non_empty("BURL_LLM_MODEL"))
             .unwrap_or_else(|| default.to_string())
     };
+
+    // Bifrost AI Gateway (OpenAI-compatible with x-bf-vk virtual key auth)
+    if let Some(raw_url) = env_non_empty("BIFROST_BASE_URL") {
+        let clean = raw_url.trim_end_matches('/');
+        let base_url = if clean.ends_with("/v1") {
+            clean.to_string()
+        } else {
+            format!("{clean}/v1")
+        };
+        let api_key = env_non_empty("BIFROST_VIRTUAL_KEY")
+            .or_else(|| env_non_empty("BIFROST_API_KEY"))
+            .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+            .unwrap_or_default();
+        return Some(NativeProviderConfig {
+            provider: LlmProvider::Bifrost,
+            base_url,
+            api_key,
+            model: pick_model("openai/gpt-4o-mini"),
+        });
+    }
 
     // Custom OpenAI-compatible endpoint (e.g., OpenRouter, vLLM, LiteLLM, local Ollama)
     if let Some(base_url) = env_non_empty("BURL_LLM_BASE_URL") {
@@ -3382,7 +3424,7 @@ async fn call_llm_with_routing<'a>(
                         )
                         .await
                     }
-                    LlmProvider::OpenAiCompatible => {
+                    LlmProvider::OpenAiCompatible | LlmProvider::Bifrost => {
                         call_openai(
                             client,
                             cfg,
@@ -3996,7 +4038,11 @@ async fn call_openai(
 
     let mut req = client.post(&url).json(&body);
     if !config.api_key.is_empty() {
-        req = req.bearer_auth(&config.api_key);
+        if config.provider == LlmProvider::Bifrost {
+            req = req.header("x-bf-vk", &config.api_key);
+        } else {
+            req = req.bearer_auth(&config.api_key);
+        }
     }
 
     let (resp, is_sse) = send_llm_request(req, "LLM", "OpenAI-compatible API error").await?;
@@ -6048,6 +6094,60 @@ mod tests {
 
         env.insert("BURL_LLM_READ_TIMEOUT_SECS".into(), "3".into());
         assert_eq!(resolve_llm_read_timeout(&env), Some(Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn call_openai_sends_x_bf_vk_header_for_bifrost_provider() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let has_vk = req_text
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("x-bf-vk: sk-bf-agent-key"));
+            let has_auth = req_text
+                .lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+            assert!(has_vk, "expected x-bf-vk header in request:\n{req_text}");
+            assert!(!has_auth, "unexpected Authorization header for Bifrost:\n{req_text}");
+            assert!(
+                req_text.contains("paddock/nemochonk-nano-95b-a7b"),
+                "expected Bifrost prefixed model in body:\n{req_text}"
+            );
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        burl_core::init_tls_provider();
+        let client = reqwest::Client::new();
+        let cfg = NativeProviderConfig {
+            provider: LlmProvider::Bifrost,
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-bf-agent-key".into(),
+            model: "paddock/nemochonk-nano-95b-a7b".into(),
+        };
+        let turn = call_openai(
+            &client,
+            &cfg,
+            "You are a test.",
+            &[NativeMessage::user("hi")],
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("call_openai failed: {}", e.message()));
+        server_task.await.unwrap();
+        assert_eq!(turn.text.as_deref(), Some("OK"));
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn redact_rules() -> &'static [RedactRule] {
             },
             RedactRule {
                 regex: Regex::new(
-                    r"(?i)((?:PRIVATE-TOKEN|X-Api-Key|X-Burl-Webhook-Secret|X-Gitlab-Token):\s*)[^\s\x22']+",
+                    r"(?i)((?:PRIVATE-TOKEN|X-Api-Key|X-Bf-Vk|X-Burl-Webhook-Secret|X-Gitlab-Token):\s*)[^\s\x22']+",
                 )
                 .unwrap(),
                 replacement: "${1}[REDACTED]",
@@ -124,6 +124,8 @@ impl SecretRedactor {
         for env_key in burl_core::CONTROL_PLANE_SECRET_ENVS.iter().copied().chain([
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
+            "BIFROST_API_KEY",
+            "BIFROST_VIRTUAL_KEY",
             "BURL_LLM_API_KEY",
             "GITHUB_TOKEN",
             "GH_TOKEN",
@@ -418,5 +420,14 @@ mod tests {
         let redacted = r.redact_str(truncated);
         assert!(!redacted.contains("MIIEpAIBAAKCAQEAtokenpartwithoutend"));
         assert!(redacted.contains("[REDACTED:PRIVATE_KEY]"));
+    }
+
+    #[test]
+    fn redacts_bifrost_virtual_key_header() {
+        let r = SecretRedactor::new(Vec::<String>::new());
+        let line = "curl -H 'x-bf-vk: sk-bf-secret-virtual-key-123' http://bifrost:8080/v1/models";
+        let redacted = r.redact_str(line);
+        assert!(!redacted.contains("sk-bf-secret-virtual-key-123"), "{redacted}");
+        assert!(redacted.contains("x-bf-vk: [REDACTED]"), "{redacted}");
     }
 }

@@ -304,7 +304,7 @@ Download the archive matching your Linux architecture from **GitHub Releases** a
 
 ```bash
 REPO="burl-dev/BurlIDE" # replace with your GitHub org/repo if forked
-VERSION="v1.6.9"
+VERSION="v1.6.10"
 ARCH="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 ARCHIVE="burl-${VERSION}-${ARCH}.tar.gz"
 

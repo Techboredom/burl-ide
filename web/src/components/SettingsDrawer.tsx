@@ -110,6 +110,14 @@ const PROVIDER_PRESETS: Array<{
     needsKey: false,
   },
   {
+    kind: "bifrost",
+    label: "Bifrost",
+    defaultName: "Bifrost Gateway",
+    defaultUrl: "http://127.0.0.1:8080/v1",
+    placeholderModel: "paddock/nemochonk-nano-95b-a7b",
+    needsKey: true,
+  },
+  {
     kind: "openai-compatible",
     label: "OpenAI-Compat",
     defaultName: "OpenAI / OpenRouter",
@@ -1265,8 +1273,8 @@ export function SettingsDrawer({
 
                 {providers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
-                    No model providers configured yet. Add Ollama, LM Studio, vLLM, OpenAI, or
-                    Anthropic below.
+                    No model providers configured yet. Add Ollama, LM Studio, vLLM, Bifrost,
+                    OpenAI, or Anthropic below.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1460,7 +1468,9 @@ export function SettingsDrawer({
 
                 <label className="block space-y-1">
                   <span className="text-[11px] text-zinc-400">
-                    API Key {activePreset.needsKey ? "(encrypted at rest)" : "(optional for local)"}
+                    {provKind === "bifrost"
+                      ? "Virtual Key (sent as x-bf-vk, encrypted at rest)"
+                      : `API Key ${activePreset.needsKey ? "(encrypted at rest)" : "(optional for local)"}`}
                   </span>
                   <input
                     type="password"
@@ -1471,9 +1481,11 @@ export function SettingsDrawer({
                     placeholder={
                       editingProviderId
                         ? "Leave blank to keep existing key"
-                        : activePreset.needsKey
-                          ? "sk-..."
-                          : "Not required for local Ollama / LM Studio"
+                        : provKind === "bifrost"
+                          ? "sk-bf-... (optional if Bifrost auth is disabled)"
+                          : activePreset.needsKey
+                            ? "sk-..."
+                            : "Not required for local Ollama / LM Studio"
                     }
                     className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
                   />
