@@ -18,6 +18,7 @@ burl-core = { path = "../burl-core" }
 burl-runner-container = { path = "../burl-runner-container" }
 burl-runner-k8s = { path = "../burl-runner-k8s" }
 burl-runner-local = { path = "../burl-runner-local" }
+burl-runner-slurm = { path = "../burl-runner-slurm" }
 burl-store = { path = "../burl-store" }
 chrono.workspace = true
 clap.workspace = true

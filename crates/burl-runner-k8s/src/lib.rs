@@ -797,6 +797,8 @@ fn build_ephemeral_container_pod_spec(
             && !is_control_plane_secret_env(k)
             && !is_blocked_child_env(k)
             && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+            && !k.eq_ignore_ascii_case("BURL_JOB_SPAWN_TOKEN")
+            && !k.eq_ignore_ascii_case("BURL_JOB_SLURM_TOKEN")
             && !v.contains('\0')
         {
             env_map.insert(k.clone(), v.clone());

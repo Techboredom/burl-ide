@@ -122,6 +122,22 @@ pub struct RunArgs {
     #[arg(short = 'q', long)]
     pub queue: Option<String>,
 
+    /// Enable Auto-Create Jobs (allows agent to spawn child jobs & auto-launch follow-ups on completion)
+    #[arg(long, default_value_t = false, conflicts_with = "no_auto_spawn")]
+    pub auto_spawn: bool,
+
+    /// Explicitly disable Auto-Create Jobs even if enabled by default in server Settings
+    #[arg(long, default_value_t = false, conflicts_with = "auto_spawn")]
+    pub no_auto_spawn: bool,
+
+    /// Optional maximum recursion depth when Auto-Create Jobs is enabled
+    #[arg(long)]
+    pub auto_spawn_max_depth: Option<u32>,
+
+    /// Optional maximum child jobs per parent when Auto-Create Jobs is enabled
+    #[arg(long)]
+    pub auto_spawn_max_children: Option<u32>,
+
     /// Stream live logs until the job reaches a terminal state
     #[arg(short, long, default_value_t = false)]
     pub follow: bool,
@@ -237,6 +253,159 @@ pub struct ContainerRunArgs {
     /// Shell command to execute inside the ephemeral container (pass after `--`)
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct SpawnJobArgs {
+    /// Short, descriptive title for the spawned child job
+    #[arg(short, long)]
+    pub title: Option<String>,
+
+    /// Self-contained prompt / instructions for the child job
+    #[arg(short, long)]
+    pub prompt: String,
+
+    /// Optional agent runtime override (defaults to parent job's agent)
+    #[arg(short, long)]
+    pub agent: Option<AgentKind>,
+
+    /// Optional model override (defaults to parent job's model)
+    #[arg(short, long)]
+    pub model: Option<String>,
+
+    /// Optional base git branch for the child job
+    #[arg(short, long)]
+    pub branch: Option<String>,
+
+    /// Optional priority (`low`, `medium`, `high`, `urgent`) when linked to a Project task
+    #[arg(long)]
+    pub priority: Option<String>,
+
+    /// Do not create a Project Task for this spawned job even when parent belongs to a Project
+    #[arg(long, default_value_t = false)]
+    pub no_task: bool,
+
+    /// Control-plane base URL (auto-populated inside Burl jobs via BURL_CONTROL_PLANE_URL)
+    #[arg(long, env = "BURL_CONTROL_PLANE_URL")]
+    pub control_plane_url: String,
+
+    /// Parent Job UUID (auto-populated inside Burl jobs via BURL_JOB_ID)
+    #[arg(long, env = "BURL_JOB_ID")]
+    pub job_id: Uuid,
+
+    /// Scoped job spawn token (auto-populated inside Burl jobs via BURL_JOB_SPAWN_TOKEN)
+    #[arg(long, env = "BURL_JOB_SPAWN_TOKEN")]
+    pub spawn_token: String,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+
+    /// Optional PEM CA certificate file for verifying the control-plane TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification when connecting to a self-signed control plane
+    #[arg(short = 'k', long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct SlurmArgs {
+    /// Control-plane base URL (auto-populated inside Burl jobs via BURL_CONTROL_PLANE_URL)
+    #[arg(long, env = "BURL_CONTROL_PLANE_URL")]
+    pub control_plane_url: String,
+
+    /// Parent Job UUID (auto-populated inside Burl jobs via BURL_JOB_ID)
+    #[arg(long, env = "BURL_JOB_ID")]
+    pub job_id: Uuid,
+
+    /// Scoped job SLURM token (auto-populated inside Burl jobs via BURL_JOB_SLURM_TOKEN)
+    #[arg(long, env = "BURL_JOB_SLURM_TOKEN")]
+    pub slurm_token: String,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+
+    /// Optional PEM CA certificate file for verifying the control-plane TLS certificate
+    #[arg(long, env = "BURL_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Skip TLS certificate verification when connecting to a self-signed control plane
+    #[arg(short = 'k', long = "insecure", env = "BURL_TLS_INSECURE", default_value_t = false)]
+    pub insecure: bool,
+
+    #[command(subcommand)]
+    pub action: SlurmAction,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct SlurmSubmitArgs {
+    /// Optional SLURM job name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Optional workspace-relative subdirectory
+    #[arg(short, long)]
+    pub workdir: Option<String>,
+    /// Optional SLURM partition override
+    #[arg(short, long)]
+    pub partition: Option<String>,
+    /// Optional SLURM account override
+    #[arg(long)]
+    pub account: Option<String>,
+    /// Optional SLURM QoS override
+    #[arg(long)]
+    pub qos: Option<String>,
+    /// Optional wall-clock limit (e.g. `00:30:00`)
+    #[arg(long)]
+    pub time: Option<String>,
+    /// Optional memory allocation (e.g. `16G`)
+    #[arg(long)]
+    pub mem: Option<String>,
+    /// Optional CPUs per task
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// Optional node count
+    #[arg(long)]
+    pub nodes: Option<u32>,
+    /// Optional GPU allocation (e.g. `1` or `a100:2`)
+    #[arg(long)]
+    pub gpus: Option<String>,
+    /// Optional generic resources (e.g. `gpu:a100:1`)
+    #[arg(long)]
+    pub gres: Option<String>,
+    /// Optional Apptainer/Singularity image
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Seconds to wait inline for completion before returning (0 = async, max 300)
+    #[arg(long, default_value_t = 0)]
+    pub wait: u64,
+    /// Shell command to execute on the SLURM compute node (pass after `--`)
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(clap::Subcommand, Clone, Debug)]
+pub enum SlurmAction {
+    /// Submit a test/build/benchmark command to the SLURM cluster
+    Submit(Box<SlurmSubmitArgs>),
+    /// Check status of a submitted SLURM job (optionally waiting up to `--wait` seconds)
+    Status {
+        slurm_job_id: String,
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Fetch stdout/stderr logs for a submitted SLURM job
+    Logs {
+        slurm_job_id: String,
+        #[arg(short = 'n', long, default_value_t = 200)]
+        tail: usize,
+    },
+    /// Cancel a submitted SLURM job
+    Cancel { slurm_job_id: String },
+    /// List SLURM jobs submitted by this Burl job
+    List,
 }
 
 #[derive(Debug, Deserialize)]
@@ -698,6 +867,15 @@ pub async fn cmd_run(args: RunArgs) -> Result<()> {
         task_id: args.task,
         runner_tags: args.tags,
         queue: args.queue,
+        auto_spawn_jobs: if args.auto_spawn {
+            Some(true)
+        } else if args.no_auto_spawn {
+            Some(false)
+        } else {
+            None
+        },
+        auto_spawn_max_depth: args.auto_spawn_max_depth,
+        auto_spawn_max_children: args.auto_spawn_max_children,
     };
 
     let job = client.create_job(&req).await?;
@@ -1432,6 +1610,226 @@ pub async fn cmd_container_run(args: ContainerRunArgs) -> Result<()> {
     Ok(())
 }
 
+pub async fn cmd_spawn_job(args: SpawnJobArgs) -> Result<()> {
+    let base = normalize_base_url(&args.control_plane_url)?;
+    let url = format!("{base}/api/v1/worker/jobs/{}/spawn-job", args.job_id);
+    let tls_opts = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
+    let client = crate::tls::configure_reqwest_tls(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)),
+        &tls_opts,
+    )?
+    .build()
+    .context("failed to build HTTP client")?;
+
+    let payload = burl_core::SpawnChildJobRequest {
+        title: args.title,
+        prompt: args.prompt,
+        agent: args.agent,
+        model: args.model,
+        base_branch: args.branch,
+        create_project_task: Some(!args.no_task),
+        priority: args.priority,
+        queue: None,
+        runner_tags: None,
+    };
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(args.spawn_token.trim())
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("failed to contact Burl control plane at {url}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("spawn-job failed ({status}): {text}");
+    }
+
+    let res: burl_core::SpawnChildJobResponse = resp
+        .json()
+        .await
+        .context("failed to parse spawn-job response")?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "Spawned child job {} ({}) — {} [depth {}, {} slot(s) remaining]",
+            short_id(res.job_id),
+            res.job_id,
+            res.title,
+            res.spawn_depth,
+            res.remaining_children
+        );
+    }
+    Ok(())
+}
+
+pub async fn cmd_slurm(args: SlurmArgs) -> Result<()> {
+    let base = normalize_base_url(&args.control_plane_url)?;
+    let tls_opts = crate::tls::ClientTlsOptions::new(args.ca_cert.clone(), args.insecure);
+    let client = crate::tls::configure_reqwest_tls(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(360)),
+        &tls_opts,
+    )?
+    .build()
+    .context("failed to build HTTP client")?;
+    let tok = args.slurm_token.trim();
+
+    match args.action {
+        SlurmAction::Submit(sub) => {
+            let SlurmSubmitArgs {
+                name,
+                workdir,
+                partition,
+                account,
+                qos,
+                time,
+                mem,
+                cpus,
+                nodes,
+                gpus,
+                gres,
+                image,
+                wait,
+                command,
+            } = *sub;
+            let cmd_str = if command.len() == 1 {
+                command[0].clone()
+            } else {
+                command
+                    .iter()
+                    .map(|a| burl_core::shell_single_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let url = format!("{base}/api/v1/worker/jobs/{}/slurm/submit", args.job_id);
+            let payload = burl_core::SlurmSubmitRequest {
+                command: cmd_str,
+                name,
+                workdir,
+                partition,
+                account,
+                qos,
+                time_limit: time,
+                mem,
+                cpus,
+                nodes,
+                gpus,
+                gres,
+                container_image: image,
+                env: std::collections::HashMap::new(),
+                wait_secs: (wait > 0).then_some(wait),
+            };
+            let resp = client.post(&url).bearer_auth(tok).json(&payload).send().await?;
+            if !resp.status().is_success() {
+                bail!("slurm submit failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
+            }
+            let info: burl_core::SlurmSubmittedJobInfo = resp.json().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("SLURM job {} ({}) — state: {}", info.slurm_job_id, info.name, info.state);
+                if let Some(code) = info.exit_code {
+                    println!("exit_code: {code}");
+                }
+                if let Some(tail) = info.output_tail {
+                    println!("--- output ---\n{tail}");
+                }
+            }
+        }
+        SlurmAction::Status { slurm_job_id, wait } => {
+            let url = format!(
+                "{base}/api/v1/worker/jobs/{}/slurm/{}/status?wait_secs={}",
+                args.job_id, slurm_job_id, wait
+            );
+            let resp = client.get(&url).bearer_auth(tok).send().await?;
+            if !resp.status().is_success() {
+                bail!("slurm status failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
+            }
+            let info: burl_core::SlurmSubmittedJobInfo = resp.json().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "SLURM job {} ({}) — state: {}{}{}",
+                    info.slurm_job_id,
+                    info.name,
+                    info.state,
+                    info.node_list.as_deref().map(|n| format!(" node={n}")).unwrap_or_default(),
+                    info.exit_code.map(|c| format!(" exit={c}")).unwrap_or_default()
+                );
+                if let Some(tail) = info.output_tail {
+                    println!("--- output ---\n{tail}");
+                }
+            }
+        }
+        SlurmAction::Logs { slurm_job_id, tail } => {
+            let url = format!(
+                "{base}/api/v1/worker/jobs/{}/slurm/{}/logs?tail_lines={}",
+                args.job_id, slurm_job_id, tail
+            );
+            let resp = client.get(&url).bearer_auth(tok).send().await?;
+            if !resp.status().is_success() {
+                bail!("slurm logs failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
+            }
+            let logs: burl_core::SlurmJobLogsResponse = resp.json().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&logs)?);
+            } else {
+                print!("{}", logs.output);
+                if !logs.output.is_empty() && !logs.output.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
+        SlurmAction::Cancel { slurm_job_id } => {
+            let url = format!(
+                "{base}/api/v1/worker/jobs/{}/slurm/{}/cancel",
+                args.job_id, slurm_job_id
+            );
+            let resp = client.post(&url).bearer_auth(tok).send().await?;
+            if !resp.status().is_success() {
+                bail!("slurm cancel failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
+            }
+            let info: burl_core::SlurmSubmittedJobInfo = resp.json().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("Cancelled SLURM job {} (state: {})", info.slurm_job_id, info.state);
+            }
+        }
+        SlurmAction::List => {
+            let url = format!("{base}/api/v1/worker/jobs/{}/slurm/jobs", args.job_id);
+            let resp = client.get(&url).bearer_auth(tok).send().await?;
+            if !resp.status().is_success() {
+                bail!("slurm list failed ({}): {}", resp.status(), resp.text().await.unwrap_or_default());
+            }
+            let val: serde_json::Value = resp.json().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if let Some(arr) = val.get("jobs").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!("No SLURM jobs submitted by this Burl job.");
+                } else {
+                    for j in arr {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            j.get("slurm_job_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                            j.get("state").and_then(|v| v.as_str()).unwrap_or("-"),
+                            j.get("name").and_then(|v| v.as_str()).unwrap_or("-"),
+                            j.get("node_list").and_then(|v| v.as_str()).unwrap_or("-")
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1479,6 +1877,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         }
     }
 

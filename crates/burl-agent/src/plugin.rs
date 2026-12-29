@@ -600,6 +600,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         }
     }
 

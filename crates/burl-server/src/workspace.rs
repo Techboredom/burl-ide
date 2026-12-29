@@ -978,6 +978,24 @@ pub async fn git_push(
     let out = exec
         .run_git(&["push", "-u", "origin", "--", &branch], auth, &[])
         .await?;
+    if !out.ok && auth.is_none() {
+        let combined = out.combined();
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("could not read username")
+            || lower.contains("terminal prompts disabled")
+            || lower.contains("authentication failed")
+        {
+            let origin_hint = exec
+                .remote_origin_url()
+                .await
+                .and_then(|u| crate::settings::extract_git_host(&u))
+                .map(|h| format!(" for host '{h}'"))
+                .unwrap_or_default();
+            return Err(BurlError::Runner(format!(
+                "{combined}\nHint: No matching Git credential was found{origin_hint}. Open Settings → Git Auth and add an HTTPS PAT credential matching that host (or switch the repo remote to SSH with an SSH Key)."
+            )));
+        }
+    }
     git_action_result(&out, "git push failed", None)
 }
 

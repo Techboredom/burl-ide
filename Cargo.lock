@@ -319,11 +319,12 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burl-agent"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "burl-core",
  "chrono",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
@@ -334,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "burl-core"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -350,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-container"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -363,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-k8s"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -377,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "burl-runner-local"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "async-trait",
  "burl-core",
@@ -387,8 +388,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "burl-runner-slurm"
+version = "1.6.11"
+dependencies = [
+ "async-trait",
+ "burl-core",
+ "burl-runner-local",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "burl-server"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -399,6 +412,7 @@ dependencies = [
  "burl-runner-container",
  "burl-runner-k8s",
  "burl-runner-local",
+ "burl-runner-slurm",
  "burl-store",
  "chrono",
  "clap",
@@ -431,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "burl-store"
-version = "1.6.10"
+version = "1.6.11"
 dependencies = [
  "burl-core",
  "chrono",

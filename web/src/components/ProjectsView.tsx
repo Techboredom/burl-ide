@@ -1036,16 +1036,32 @@ export function ProjectsView({
                                   <ExternalLink className="h-2.5 w-2.5 text-zinc-500" />
                                 </button>
                               ))}
-                              {latestJob && !isActiveStatus(latestJob.status) && canWrite && (
-                                <button
-                                  type="button"
-                                  onClick={() => setApplyJob(latestJob)}
-                                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
-                                >
-                                  <GitMerge className="h-3 w-3" />
-                                  Apply Latest Job to Project
-                                </button>
-                              )}
+                              {latestJob &&
+                                !isActiveStatus(latestJob.status) &&
+                                canWrite &&
+                                (latestJob.applied_to_project_at ? (
+                                  <span
+                                    className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-950/50 px-2 py-0.5 text-[11px] font-medium text-emerald-300/90"
+                                    title={`Applied to project${latestJob.applied_commit_sha ? ` (${latestJob.applied_commit_sha.slice(0, 8)})` : ""} at ${new Date(latestJob.applied_to_project_at).toLocaleString()}`}
+                                  >
+                                    <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                                    Applied to Project
+                                    {latestJob.applied_commit_sha && (
+                                      <span className="font-mono text-[10px] text-emerald-400/80">
+                                        {latestJob.applied_commit_sha.slice(0, 7)}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setApplyJob(latestJob)}
+                                    className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                                  >
+                                    <GitMerge className="h-3 w-3" />
+                                    Apply Latest Job to Project
+                                  </button>
+                                ))}
                             </div>
                           )}
                         </div>
@@ -1130,17 +1146,27 @@ export function ProjectsView({
                           </div>
 
                           <div className="flex items-center gap-1.5">
-                            {canWrite && !isActiveStatus(job.status) && (
-                              <button
-                                type="button"
-                                onClick={() => setApplyJob(job)}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                                title="Merge this job's branch changes back into the project"
-                              >
-                                <GitMerge className="h-3.5 w-3.5" />
-                                Apply to Project
-                              </button>
-                            )}
+                            {canWrite &&
+                              !isActiveStatus(job.status) &&
+                              (job.applied_to_project_at ? (
+                                <span
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/50 px-2.5 py-1.5 text-xs font-medium text-emerald-300/90"
+                                  title={`Applied to project${job.applied_commit_sha ? ` (${job.applied_commit_sha.slice(0, 8)})` : ""} at ${new Date(job.applied_to_project_at).toLocaleString()}`}
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                                  Applied to Project
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setApplyJob(job)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                                  title="Merge this job's branch changes back into the project"
+                                >
+                                  <GitMerge className="h-3.5 w-3.5" />
+                                  Apply to Project
+                                </button>
+                              ))}
                             <button
                               type="button"
                               onClick={() => onOpenJob(job.id)}

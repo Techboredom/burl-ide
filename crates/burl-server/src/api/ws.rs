@@ -687,6 +687,123 @@ pub(super) async fn worker_container_exec(
     Ok(Json(result))
 }
 
+/// Spawns a follow-up or parallel child job on behalf of an active parent job.
+/// Authenticated strictly by the job-scoped HMAC token (`BURL_JOB_SPAWN_TOKEN`).
+pub(super) async fn worker_spawn_job(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<burl_core::SpawnChildJobRequest>,
+) -> Result<Json<burl_core::SpawnChildJobResponse>, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return Err(ApiError(burl_core::BurlError::Unauthorized(
+            "missing job spawn bearer token".to_string(),
+        )));
+    }
+
+    let result = state
+        .manager
+        .spawn_child_job_for_job(id, token, req)
+        .await?;
+
+    Ok(Json(result))
+}
+
+fn extract_bearer_token<'a>(headers: &'a HeaderMap, missing_msg: &str) -> Result<&'a str, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return Err(ApiError(burl_core::BurlError::Unauthorized(
+            missing_msg.to_string(),
+        )));
+    }
+    Ok(token)
+}
+
+#[derive(Deserialize)]
+pub(super) struct SlurmStatusQuery {
+    #[serde(default)]
+    wait_secs: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SlurmLogsQuery {
+    #[serde(default)]
+    tail_lines: Option<usize>,
+}
+
+pub(super) async fn worker_slurm_submit(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<burl_core::SlurmSubmitRequest>,
+) -> Result<Json<burl_core::SlurmSubmittedJobInfo>, ApiError> {
+    let token = extract_bearer_token(&headers, "missing job SLURM bearer token")?;
+    let info = state.manager.slurm_submit_for_job(id, token, req).await?;
+    Ok(Json(info))
+}
+
+pub(super) async fn worker_slurm_list(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = extract_bearer_token(&headers, "missing job SLURM bearer token")?;
+    let jobs = state.manager.slurm_list_for_job(id, token).await?;
+    Ok(Json(serde_json::json!({ "jobs": jobs })))
+}
+
+pub(super) async fn worker_slurm_status(
+    State(state): State<AppState>,
+    Path((id, slurm_job_id)): Path<(Uuid, String)>,
+    Query(query): Query<SlurmStatusQuery>,
+    headers: HeaderMap,
+) -> Result<Json<burl_core::SlurmSubmittedJobInfo>, ApiError> {
+    let token = extract_bearer_token(&headers, "missing job SLURM bearer token")?;
+    let info = state
+        .manager
+        .slurm_status_for_job(id, token, &slurm_job_id, query.wait_secs)
+        .await?;
+    Ok(Json(info))
+}
+
+pub(super) async fn worker_slurm_logs(
+    State(state): State<AppState>,
+    Path((id, slurm_job_id)): Path<(Uuid, String)>,
+    Query(query): Query<SlurmLogsQuery>,
+    headers: HeaderMap,
+) -> Result<Json<burl_core::SlurmJobLogsResponse>, ApiError> {
+    let token = extract_bearer_token(&headers, "missing job SLURM bearer token")?;
+    let res = state
+        .manager
+        .slurm_logs_for_job(id, token, &slurm_job_id, query.tail_lines)
+        .await?;
+    Ok(Json(res))
+}
+
+pub(super) async fn worker_slurm_cancel(
+    State(state): State<AppState>,
+    Path((id, slurm_job_id)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<Json<burl_core::SlurmSubmittedJobInfo>, ApiError> {
+    let token = extract_bearer_token(&headers, "missing job SLURM bearer token")?;
+    let info = state
+        .manager
+        .slurm_cancel_for_job(id, token, &slurm_job_id)
+        .await?;
+    Ok(Json(info))
+}
+
 async fn handle_worker_bridge_socket(
     job_id: Uuid,
     socket: WebSocket,

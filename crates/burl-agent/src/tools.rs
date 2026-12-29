@@ -434,6 +434,78 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "slurm_submit",
+            "description": "Submit a test, build, benchmark, or training command to the configured SLURM HPC cluster (syncing workspace code if remote). Returns the SLURM job ID, live state, and (when wait_secs > 0 and job finishes) exit code and tailed output so you can iterate on failures.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command or multi-line script to run on the SLURM compute node (e.g. 'pytest -q' or 'cargo test --release')" },
+                    "name": { "type": "string", "description": "Optional short SLURM job name" },
+                    "workdir": { "type": "string", "description": "Optional workspace-relative subdirectory" },
+                    "partition": { "type": "string", "description": "Optional SLURM partition override" },
+                    "time_limit": { "type": "string", "description": "Optional wall-clock time limit (e.g. '00:15:00')" },
+                    "mem": { "type": "string", "description": "Optional memory allocation (e.g. '16G')" },
+                    "cpus": { "type": "integer", "description": "Optional CPUs per task" },
+                    "nodes": { "type": "integer", "description": "Optional number of nodes" },
+                    "gpus": { "type": "string", "description": "Optional GPU allocation (e.g. '1' or 'a100:2')" },
+                    "gres": { "type": "string", "description": "Optional GRES specification (e.g. 'gpu:a100:1')" },
+                    "container_image": { "type": "string", "description": "Optional Apptainer/Singularity image path or docker:// ref" },
+                    "wait_secs": { "type": "integer", "description": "Seconds to wait inline for completion before returning (default 30, max 300; use 0 for async submission)" }
+                },
+                "required": ["command"]
+            }
+        }),
+        json!({
+            "name": "slurm_status",
+            "description": "Check live status of a submitted SLURM job (or omit slurm_job_id to list all SLURM jobs submitted by this run). Set wait_secs (up to 300) to wait until the job completes or the timeout elapses.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID returned by slurm_submit (omit to list all submitted SLURM jobs)" },
+                    "wait_secs": { "type": "integer", "description": "Optional seconds to wait for completion before returning (default 0, max 300)" }
+                }
+            }
+        }),
+        json!({
+            "name": "slurm_logs",
+            "description": "Fetch stdout/stderr logs of a submitted SLURM job to inspect test failures, compiler errors, or benchmark results and iterate on fixes.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID returned by slurm_submit" },
+                    "tail_lines": { "type": "integer", "description": "Number of trailing log lines to return (default 200, max 2000)" }
+                },
+                "required": ["slurm_job_id"]
+            }
+        }),
+        json!({
+            "name": "slurm_cancel",
+            "description": "Cancel a pending or running SLURM job via scancel.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID to cancel" }
+                },
+                "required": ["slurm_job_id"]
+            }
+        }),
+        json!({
+            "name": "spawn_job",
+            "description": "Spawn a follow-up or parallel child Burl job (only available when Auto-Create Jobs is enabled). Use for independent follow-up tasks, parallel feature tracks, or multi-step work that should run as its own isolated job; do not use for tiny steps you can complete right now.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short, descriptive title for the child job" },
+                    "prompt": { "type": "string", "description": "Clear, self-contained instructions for the child job" },
+                    "agent": { "type": "string", "description": "Optional agent runtime override (defaults to parent job's agent)" },
+                    "model": { "type": "string", "description": "Optional model override (defaults to parent job's model)" },
+                    "base_branch": { "type": "string", "description": "Optional base git branch for the child job" },
+                    "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"], "description": "Optional priority if linked to a Project task" }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        json!({
             "name": "spawn_subagent",
             "description": "Delegate a focused read-only research, codebase exploration, or verification task to an isolated sub-agent with its own context window. Returns a concise summary report.",
             "input_schema": {
@@ -528,6 +600,78 @@ pub fn orchestrator_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "slurm_submit",
+            "description": "Submit a test, build, benchmark, or training command to the configured SLURM HPC cluster (syncing workspace code if remote). Returns the SLURM job ID, live state, and (when wait_secs > 0 and job finishes) exit code and tailed output so you can iterate on failures.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command or multi-line script to run on the SLURM compute node (e.g. 'pytest -q' or 'cargo test --release')" },
+                    "name": { "type": "string", "description": "Optional short SLURM job name" },
+                    "workdir": { "type": "string", "description": "Optional workspace-relative subdirectory" },
+                    "partition": { "type": "string", "description": "Optional SLURM partition override" },
+                    "time_limit": { "type": "string", "description": "Optional wall-clock time limit (e.g. '00:15:00')" },
+                    "mem": { "type": "string", "description": "Optional memory allocation (e.g. '16G')" },
+                    "cpus": { "type": "integer", "description": "Optional CPUs per task" },
+                    "nodes": { "type": "integer", "description": "Optional number of nodes" },
+                    "gpus": { "type": "string", "description": "Optional GPU allocation (e.g. '1' or 'a100:2')" },
+                    "gres": { "type": "string", "description": "Optional GRES specification (e.g. 'gpu:a100:1')" },
+                    "container_image": { "type": "string", "description": "Optional Apptainer/Singularity image path or docker:// ref" },
+                    "wait_secs": { "type": "integer", "description": "Seconds to wait inline for completion before returning (default 30, max 300; use 0 for async submission)" }
+                },
+                "required": ["command"]
+            }
+        }),
+        json!({
+            "name": "slurm_status",
+            "description": "Check live status of a submitted SLURM job (or omit slurm_job_id to list all SLURM jobs submitted by this run). Set wait_secs (up to 300) to wait until the job completes or the timeout elapses.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID returned by slurm_submit (omit to list all submitted SLURM jobs)" },
+                    "wait_secs": { "type": "integer", "description": "Optional seconds to wait for completion before returning (default 0, max 300)" }
+                }
+            }
+        }),
+        json!({
+            "name": "slurm_logs",
+            "description": "Fetch stdout/stderr logs of a submitted SLURM job to inspect test failures, compiler errors, or benchmark results and iterate on fixes.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID returned by slurm_submit" },
+                    "tail_lines": { "type": "integer", "description": "Number of trailing log lines to return (default 200, max 2000)" }
+                },
+                "required": ["slurm_job_id"]
+            }
+        }),
+        json!({
+            "name": "slurm_cancel",
+            "description": "Cancel a pending or running SLURM job via scancel.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "slurm_job_id": { "type": "string", "description": "SLURM job ID to cancel" }
+                },
+                "required": ["slurm_job_id"]
+            }
+        }),
+        json!({
+            "name": "spawn_job",
+            "description": "Spawn a follow-up or parallel child Burl job (only available when Auto-Create Jobs is enabled). Use for independent follow-up tasks, parallel feature tracks, or multi-step work that should run as its own isolated job; do not use for tiny steps you can complete right now.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short, descriptive title for the child job" },
+                    "prompt": { "type": "string", "description": "Clear, self-contained instructions for the child job" },
+                    "agent": { "type": "string", "description": "Optional agent runtime override (defaults to parent job's agent)" },
+                    "model": { "type": "string", "description": "Optional model override (defaults to parent job's model)" },
+                    "base_branch": { "type": "string", "description": "Optional base git branch for the child job" },
+                    "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"], "description": "Optional priority if linked to a Project task" }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        json!({
             "name": "spawn_subagent",
             "description": "Delegate a focused read-only research or codebase exploration task to an isolated sub-agent. Safe to call in parallel.",
             "input_schema": {
@@ -594,6 +738,11 @@ pub async fn execute_tool_with_env(
         "web_fetch" => tool_web_fetch(input).await,
         "run_command" => tool_run_command(workspace_root, input, extra_env).await,
         "run_in_container" => tool_run_in_container(input, extra_env).await,
+        "spawn_job" => tool_spawn_job(input, extra_env).await,
+        "slurm_submit" => tool_slurm_submit(input, extra_env).await,
+        "slurm_status" => tool_slurm_status(input, extra_env).await,
+        "slurm_logs" => tool_slurm_logs(input, extra_env).await,
+        "slurm_cancel" => tool_slurm_cancel(input, extra_env).await,
         other => Err(BurlError::Agent(format!("unknown tool: {other}"))),
     };
 
@@ -1668,6 +1817,460 @@ async fn tool_run_in_container(
         res.duration_ms as f64 / 1000.0,
         res.output
     ))
+}
+
+async fn tool_spawn_job(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let prompt = input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("spawn_job requires 'prompt'".into()))?;
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_branch = input
+        .get("base_branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let priority = input
+        .get("priority")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let lookup_env = |key: &str| -> Option<String> {
+        extra_env
+            .get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let control_url = lookup_env("BURL_CONTROL_PLANE_URL").ok_or_else(|| {
+        BurlError::InvalidState(
+            "spawn_job is not configured in this environment (missing BURL_CONTROL_PLANE_URL)"
+                .into(),
+        )
+    })?;
+    let job_id = lookup_env("BURL_JOB_ID").ok_or_else(|| {
+        BurlError::InvalidState("spawn_job requires BURL_JOB_ID in environment".into())
+    })?;
+    let spawn_token = lookup_env("BURL_JOB_SPAWN_TOKEN").ok_or_else(|| {
+        BurlError::InvalidState(
+            "spawn_job is disabled for this job (Auto-Create Jobs is off or max depth reached)"
+                .into(),
+        )
+    })?;
+
+    let url = format!(
+        "{}/api/v1/worker/jobs/{}/spawn-job",
+        control_url.trim_end_matches('/'),
+        job_id
+    );
+
+    burl_core::init_tls_provider();
+    let mut client_builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
+    let tls_insecure = lookup_env("BURL_TLS_INSECURE").is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if tls_insecure {
+        client_builder = client_builder.danger_accept_invalid_certs(true);
+    } else if let Some(ca_path) = lookup_env("BURL_CA_CERT") {
+        let pem_bytes = std::fs::read(&ca_path).map_err(|e| {
+            BurlError::Agent(format!("failed to read BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
+            BurlError::Agent(format!("invalid PEM in BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        for cert in certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+    }
+    let client = client_builder
+        .build()
+        .map_err(|e| BurlError::Agent(format!("failed to construct HTTP client: {e}")))?;
+
+    let mut payload = json!({ "prompt": prompt });
+    if let Some(t) = title {
+        payload["title"] = json!(t);
+    }
+    if let Some(a) = agent {
+        payload["agent"] = json!(a);
+    }
+    if let Some(m) = model {
+        payload["model"] = json!(m);
+    }
+    if let Some(b) = base_branch {
+        payload["base_branch"] = json!(b);
+    }
+    if let Some(p) = priority {
+        payload["priority"] = json!(p);
+    }
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(&spawn_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| BurlError::Agent(format!("spawn_job request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(BurlError::Agent(format!(
+            "spawn_job rejected ({status}): {body}"
+        )));
+    }
+
+    let res: burl_core::SpawnChildJobResponse = resp
+        .json()
+        .await
+        .map_err(|e| BurlError::Agent(format!("invalid spawn_job response: {e}")))?;
+
+    let task_line = res
+        .task_id
+        .map(|tid| format!("\nproject_task_id: {tid}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "Spawned child job successfully.\njob_id: {}\ntitle: {}\nstatus: {}\nspawn_depth: {}{}\nremaining_child_slots: {}",
+        res.job_id,
+        res.title,
+        res.status,
+        res.spawn_depth,
+        task_line,
+        res.remaining_children
+    ))
+}
+
+fn build_worker_http_client(
+    extra_env: &std::collections::HashMap<String, String>,
+    timeout_secs: u64,
+) -> Result<(reqwest::Client, String, String)> {
+    let lookup_env = |key: &str| -> Option<String> {
+        extra_env
+            .get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let control_url = lookup_env("BURL_CONTROL_PLANE_URL").ok_or_else(|| {
+        BurlError::InvalidState(
+            "SLURM tools are not configured in this environment (missing BURL_CONTROL_PLANE_URL)"
+                .into(),
+        )
+    })?;
+    let job_id = lookup_env("BURL_JOB_ID").ok_or_else(|| {
+        BurlError::InvalidState("SLURM tools require BURL_JOB_ID in environment".into())
+    })?;
+
+    burl_core::init_tls_provider();
+    let mut client_builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    let tls_insecure = lookup_env("BURL_TLS_INSECURE").is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if tls_insecure {
+        client_builder = client_builder.danger_accept_invalid_certs(true);
+    } else if let Some(ca_path) = lookup_env("BURL_CA_CERT") {
+        let pem_bytes = std::fs::read(&ca_path).map_err(|e| {
+            BurlError::Agent(format!("failed to read BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
+            BurlError::Agent(format!("invalid PEM in BURL_CA_CERT '{ca_path}': {e}"))
+        })?;
+        for cert in certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+    }
+    let client = client_builder
+        .build()
+        .map_err(|e| BurlError::Agent(format!("failed to construct HTTP client: {e}")))?;
+
+    Ok((client, control_url.trim_end_matches('/').to_string(), job_id))
+}
+
+fn lookup_slurm_token(extra_env: &std::collections::HashMap<String, String>) -> Result<String> {
+    extra_env
+        .get("BURL_JOB_SLURM_TOKEN")
+        .cloned()
+        .or_else(|| std::env::var("BURL_JOB_SLURM_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BurlError::InvalidState(
+                "SLURM cluster tools are disabled (configure Settings → SLURM Cluster)".into(),
+            )
+        })
+}
+
+fn format_slurm_job_info(info: &burl_core::SlurmSubmittedJobInfo) -> String {
+    let mut lines = vec![
+        format!("slurm_job_id: {}", info.slurm_job_id),
+        format!("name: {}", info.name),
+        format!("state: {}", info.state),
+        format!("is_terminal: {}", info.is_terminal),
+        format!("succeeded: {}", info.succeeded),
+    ];
+    if let Some(code) = info.exit_code {
+        lines.push(format!("exit_code: {code}"));
+    }
+    if let Some(ref p) = info.partition {
+        lines.push(format!("partition: {p}"));
+    }
+    if let Some(ref n) = info.node_list {
+        lines.push(format!("node_list: {n}"));
+    }
+    if let Some(ref el) = info.elapsed {
+        lines.push(format!("elapsed: {el}"));
+    }
+    if let Some(ref r) = info.reason {
+        lines.push(format!("reason: {r}"));
+    }
+    if !info.log_path.is_empty() {
+        lines.push(format!("log_path: {}", info.log_path));
+    }
+    if let Some(ref tail) = info.output_tail {
+        lines.push(format!("--- output tail ---\n{tail}"));
+    }
+    lines.join("\n")
+}
+
+async fn tool_slurm_submit(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("slurm_submit requires 'command'".into()))?;
+    let wait_secs = input.get("wait_secs").and_then(Value::as_u64).unwrap_or(30).min(300);
+    let token = lookup_slurm_token(extra_env)?;
+    let (client, base, job_id) = build_worker_http_client(extra_env, wait_secs + 60)?;
+
+    let payload = burl_core::SlurmSubmitRequest {
+        command: command.to_string(),
+        name: input.get("name").and_then(Value::as_str).map(ToString::to_string),
+        workdir: input.get("workdir").and_then(Value::as_str).map(ToString::to_string),
+        partition: input.get("partition").and_then(Value::as_str).map(ToString::to_string),
+        account: input.get("account").and_then(Value::as_str).map(ToString::to_string),
+        qos: input.get("qos").and_then(Value::as_str).map(ToString::to_string),
+        time_limit: input.get("time_limit").and_then(Value::as_str).map(ToString::to_string),
+        mem: input.get("mem").and_then(Value::as_str).map(ToString::to_string),
+        cpus: input.get("cpus").and_then(Value::as_u64).map(|v| v as u32),
+        nodes: input.get("nodes").and_then(Value::as_u64).map(|v| v as u32),
+        gpus: input.get("gpus").and_then(Value::as_str).map(ToString::to_string),
+        gres: input.get("gres").and_then(Value::as_str).map(ToString::to_string),
+        container_image: input
+            .get("container_image")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        env: std::collections::HashMap::new(),
+        wait_secs: (wait_secs > 0).then_some(wait_secs),
+    };
+
+    let url = format!("{base}/api/v1/worker/jobs/{job_id}/slurm/submit");
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| BurlError::Agent(format!("slurm_submit request failed: {e}")))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(BurlError::Agent(format!("slurm_submit rejected ({st}): {body}")));
+    }
+    let info: burl_core::SlurmSubmittedJobInfo = resp
+        .json()
+        .await
+        .map_err(|e| BurlError::Agent(format!("invalid slurm_submit response: {e}")))?;
+    Ok(format_slurm_job_info(&info))
+}
+
+async fn tool_slurm_status(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let token = lookup_slurm_token(extra_env)?;
+    let slurm_job_id = input
+        .get("slurm_job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(sid) = slurm_job_id {
+        let wait_secs = input.get("wait_secs").and_then(Value::as_u64).unwrap_or(0).min(300);
+        let (client, base, job_id) = build_worker_http_client(extra_env, wait_secs + 60)?;
+        let url = format!(
+            "{base}/api/v1/worker/jobs/{job_id}/slurm/{sid}/status?wait_secs={wait_secs}"
+        );
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| BurlError::Agent(format!("slurm_status request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(BurlError::Agent(format!("slurm_status rejected ({st}): {body}")));
+        }
+        let info: burl_core::SlurmSubmittedJobInfo = resp
+            .json()
+            .await
+            .map_err(|e| BurlError::Agent(format!("invalid slurm_status response: {e}")))?;
+        Ok(format_slurm_job_info(&info))
+    } else {
+        let (client, base, job_id) = build_worker_http_client(extra_env, 60)?;
+        let url = format!("{base}/api/v1/worker/jobs/{job_id}/slurm/jobs");
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| BurlError::Agent(format!("slurm_status list failed: {e}")))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(BurlError::Agent(format!("slurm_status rejected ({st}): {body}")));
+        }
+        #[derive(serde::Deserialize)]
+        struct ListResp {
+            jobs: Vec<burl_core::SlurmSubmittedJobInfo>,
+        }
+        let res: ListResp = resp
+            .json()
+            .await
+            .map_err(|e| BurlError::Agent(format!("invalid slurm list response: {e}")))?;
+        if res.jobs.is_empty() {
+            return Ok("No SLURM jobs submitted by this Burl job yet.".to_string());
+        }
+        Ok(res
+            .jobs
+            .iter()
+            .map(|j| {
+                format!(
+                    "- {} ({}) state={}{}{}",
+                    j.slurm_job_id,
+                    j.name,
+                    j.state,
+                    j.node_list
+                        .as_deref()
+                        .map(|n| format!(" node={n}"))
+                        .unwrap_or_default(),
+                    j.exit_code
+                        .map(|c| format!(" exit={c}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
+async fn tool_slurm_logs(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let sid = input
+        .get("slurm_job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("slurm_logs requires 'slurm_job_id'".into()))?;
+    let tail_lines = input
+        .get("tail_lines")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, 2000))
+        .unwrap_or(200);
+    let token = lookup_slurm_token(extra_env)?;
+    let (client, base, job_id) = build_worker_http_client(extra_env, 60)?;
+    let url = format!(
+        "{base}/api/v1/worker/jobs/{job_id}/slurm/{sid}/logs?tail_lines={tail_lines}"
+    );
+    let resp = client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| BurlError::Agent(format!("slurm_logs request failed: {e}")))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(BurlError::Agent(format!("slurm_logs rejected ({st}): {body}")));
+    }
+    let logs: burl_core::SlurmJobLogsResponse = resp
+        .json()
+        .await
+        .map_err(|e| BurlError::Agent(format!("invalid slurm_logs response: {e}")))?;
+    let exit_str = logs
+        .exit_code
+        .map(|c| format!("\nexit_code: {c}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "slurm_job_id: {}\nstate: {}\nis_terminal: {}\nsucceeded: {}{}\n--- output ---\n{}",
+        logs.slurm_job_id, logs.state, logs.is_terminal, logs.succeeded, exit_str, logs.output
+    ))
+}
+
+async fn tool_slurm_cancel(
+    input: &Value,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<String> {
+    let sid = input
+        .get("slurm_job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BurlError::InvalidRequest("slurm_cancel requires 'slurm_job_id'".into()))?;
+    let token = lookup_slurm_token(extra_env)?;
+    let (client, base, job_id) = build_worker_http_client(extra_env, 60)?;
+    let url = format!("{base}/api/v1/worker/jobs/{job_id}/slurm/{sid}/cancel");
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| BurlError::Agent(format!("slurm_cancel request failed: {e}")))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(BurlError::Agent(format!("slurm_cancel rejected ({st}): {body}")));
+    }
+    let info: burl_core::SlurmSubmittedJobInfo = resp
+        .json()
+        .await
+        .map_err(|e| BurlError::Agent(format!("invalid slurm_cancel response: {e}")))?;
+    Ok(format_slurm_job_info(&info))
 }
 
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {

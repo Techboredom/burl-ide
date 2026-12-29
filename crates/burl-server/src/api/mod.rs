@@ -77,6 +77,7 @@ pub struct AppState {
     pub lsp_semaphore: Arc<tokio::sync::Semaphore>,
     pub webpush: Arc<WebPushService>,
     pub node_fleet: Arc<crate::nodes::NodeFleet>,
+    pub slurm_cluster: Arc<crate::slurm_cluster::SlurmClusterService>,
     pub layout: Arc<DataLayout>,
     pub multi_user_mode: bool,
     pub default_visibility: JobVisibility,
@@ -198,6 +199,30 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/worker/jobs/{id}/container-exec",
             post(ws::worker_container_exec),
+        )
+        .route(
+            "/worker/jobs/{id}/spawn-job",
+            post(ws::worker_spawn_job),
+        )
+        .route(
+            "/worker/jobs/{id}/slurm/submit",
+            post(ws::worker_slurm_submit),
+        )
+        .route(
+            "/worker/jobs/{id}/slurm/jobs",
+            get(ws::worker_slurm_list),
+        )
+        .route(
+            "/worker/jobs/{id}/slurm/{slurm_job_id}/status",
+            get(ws::worker_slurm_status),
+        )
+        .route(
+            "/worker/jobs/{id}/slurm/{slurm_job_id}/logs",
+            get(ws::worker_slurm_logs),
+        )
+        .route(
+            "/worker/jobs/{id}/slurm/{slurm_job_id}/cancel",
+            post(ws::worker_slurm_cancel),
         )
         .route("/nodes/connect", get(nodes::node_connect_ws))
         .route(
@@ -696,6 +721,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/settings/workspace",
             get(settings::get_workspace_location).put(settings::update_workspace_location),
+        )
+        .route(
+            "/settings/auto-spawn",
+            get(settings::get_auto_spawn_settings).put(settings::update_auto_spawn_settings),
+        )
+        .route(
+            "/settings/slurm",
+            get(settings::get_slurm_settings).put(settings::update_slurm_settings),
+        )
+        .route(
+            "/settings/slurm/test",
+            post(settings::test_slurm_settings),
         )
         .route("/jobs/{id}/terminal", get(ws::terminal_ws))
         .route("/stream", get(ws::dashboard_stream_ws))

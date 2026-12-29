@@ -214,6 +214,38 @@ impl JobStore {
         }
     }
 
+    pub async fn count_child_jobs(&self, parent_job_id: Uuid) -> Result<u64> {
+        match self {
+            Self::Sqlite(s) => s.count_child_jobs(parent_job_id).await,
+            Self::Postgres(p) => p.count_child_jobs(parent_job_id).await,
+        }
+    }
+
+    pub async fn list_child_jobs(&self, parent_job_id: Uuid) -> Result<Vec<Job>> {
+        match self {
+            Self::Sqlite(s) => s.list_child_jobs(parent_job_id).await,
+            Self::Postgres(p) => p.list_child_jobs(parent_job_id).await,
+        }
+    }
+
+    pub async fn mark_job_applied_to_project(
+        &self,
+        job_id: Uuid,
+        applied_at: DateTime<Utc>,
+        commit_sha: Option<&str>,
+    ) -> Result<Option<Job>> {
+        match self {
+            Self::Sqlite(s) => {
+                s.mark_job_applied_to_project(job_id, applied_at, commit_sha)
+                    .await
+            }
+            Self::Postgres(p) => {
+                p.mark_job_applied_to_project(job_id, applied_at, commit_sha)
+                    .await
+            }
+        }
+    }
+
     // --- Projects & Project Tasks ---
 
     pub async fn create_project(&self, project: &Project) -> Result<()> {
@@ -1432,7 +1464,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -1440,7 +1474,8 @@ impl SqliteStore {
                 ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24, ?25,
                 ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
+                ?41, ?42, ?43, ?44, ?45, ?46, ?47
             )
             "#,
         )
@@ -1484,6 +1519,13 @@ impl SqliteStore {
         .bind(&job.queue)
         .bind(job.assigned_node_id.map(|u| u.to_string()))
         .bind(&job.assigned_node_name)
+        .bind(if job.auto_spawn_jobs { 1_i64 } else { 0_i64 })
+        .bind(job.auto_spawn_max_depth.map(|v| v as i64))
+        .bind(job.auto_spawn_max_children.map(|v| v as i64))
+        .bind(job.parent_job_id.map(|u| u.to_string()))
+        .bind(job.spawn_depth as i64)
+        .bind(job.applied_to_project_at.map(|t| t.to_rfc3339()))
+        .bind(&job.applied_commit_sha)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("create_job failed: {e}")))?;
@@ -1504,7 +1546,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE id = ?1
             "#,
@@ -1530,7 +1574,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -1555,7 +1601,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE comparison_id = ?1
             ORDER BY created_at ASC
@@ -1582,7 +1630,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE project_id = ?1
             ORDER BY created_at DESC
@@ -1609,7 +1659,9 @@ impl SqliteStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE task_id = ?1
             ORDER BY created_at DESC
@@ -1621,6 +1673,62 @@ impl SqliteStore {
         .map_err(|e| BurlError::Store(format!("list_jobs_for_task failed: {e}")))?;
 
         rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn count_child_jobs(&self, parent_job_id: Uuid) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE parent_job_id = ?1")
+            .bind(parent_job_id.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| BurlError::Store(format!("count_child_jobs failed: {e}")))?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub async fn list_child_jobs(&self, parent_job_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, title, prompt, agent, repo_path, base_branch,
+                worktree_branch, workspace_path, command_override, model,
+                status, exit_code, error_message, created_at, started_at,
+                finished_at, last_seq, turns, input_tokens, output_tokens,
+                estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
+            FROM jobs
+            WHERE parent_job_id = ?1
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(parent_job_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("list_child_jobs failed: {e}")))?;
+
+        rows.into_iter().map(row_to_job).collect()
+    }
+
+    pub async fn mark_job_applied_to_project(
+        &self,
+        job_id: Uuid,
+        applied_at: DateTime<Utc>,
+        commit_sha: Option<&str>,
+    ) -> Result<Option<Job>> {
+        sqlx::query(
+            "UPDATE jobs SET applied_to_project_at = ?2, applied_commit_sha = ?3 WHERE id = ?1",
+        )
+        .bind(job_id.to_string())
+        .bind(applied_at.to_rfc3339())
+        .bind(commit_sha)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("mark_job_applied_to_project failed: {e}")))?;
+        self.get_job(job_id).await
     }
 
     pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
@@ -2154,6 +2262,32 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
     let system_prompt_replace: i64 = row
         .try_get::<i64, _>("system_prompt_replace")
         .unwrap_or(0);
+    let auto_spawn_jobs: i64 = row.try_get::<i64, _>("auto_spawn_jobs").unwrap_or(0);
+    let auto_spawn_max_depth: Option<i64> = row
+        .try_get::<Option<i64>, _>("auto_spawn_max_depth")
+        .ok()
+        .flatten();
+    let auto_spawn_max_children: Option<i64> = row
+        .try_get::<Option<i64>, _>("auto_spawn_max_children")
+        .ok()
+        .flatten();
+    let parent_job_id = row
+        .try_get::<Option<String>, _>("parent_job_id")
+        .ok()
+        .flatten()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+    let spawn_depth: i64 = row.try_get::<i64, _>("spawn_depth").unwrap_or(0);
+    let applied_to_project_at = row
+        .try_get::<Option<String>, _>("applied_to_project_at")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(parse_dt)
+        .transpose()?;
+    let applied_commit_sha: Option<String> = row
+        .try_get::<Option<String>, _>("applied_commit_sha")
+        .ok()
+        .flatten();
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -2236,6 +2370,13 @@ fn row_to_job(row: sqlx::sqlite::SqliteRow) -> Result<Job> {
             .try_get::<Option<String>, _>("assigned_node_name")
             .ok()
             .flatten(),
+        auto_spawn_jobs: auto_spawn_jobs != 0,
+        auto_spawn_max_depth: auto_spawn_max_depth.and_then(|v| u32::try_from(v).ok()),
+        auto_spawn_max_children: auto_spawn_max_children.and_then(|v| u32::try_from(v).ok()),
+        parent_job_id,
+        spawn_depth: spawn_depth.max(0) as u32,
+        applied_to_project_at,
+        applied_commit_sha,
     })
 }
 
@@ -2328,6 +2469,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         }
     }
 
@@ -2732,6 +2880,9 @@ mod tests {
             orchestrator_thinking_token_budget: Some(16384),
             system_prompt: Some("Be extra concise.".into()),
             system_prompt_replace: true,
+            auto_spawn_jobs: true,
+            auto_spawn_max_depth: Some(3),
+            auto_spawn_max_children: Some(4),
             visibility: JobVisibility::Private,
             created_at: now,
             updated_at: now,
@@ -3319,6 +3470,9 @@ steps:
         job.orchestrator_thinking_token_budget = Some(16384);
         job.system_prompt = Some("Focus on minimal diffs.".into());
         job.system_prompt_replace = true;
+        job.auto_spawn_jobs = true;
+        job.auto_spawn_max_depth = Some(3);
+        job.auto_spawn_max_children = Some(4);
         store.create_job(&job).await.unwrap();
         store
             .set_job_assigned_node(job.id, Some(node_id), Some("gpu-box-01"))
@@ -3338,8 +3492,27 @@ steps:
             Some("Focus on minimal diffs.")
         );
         assert!(loaded.system_prompt_replace);
+        assert!(loaded.auto_spawn_jobs);
+        assert_eq!(loaded.auto_spawn_max_depth, Some(3));
+        assert_eq!(loaded.auto_spawn_max_children, Some(4));
+        assert_eq!(loaded.parent_job_id, None);
+        assert_eq!(loaded.spawn_depth, 0);
         assert_eq!(loaded.assigned_node_id, Some(node_id));
         assert_eq!(loaded.assigned_node_name.as_deref(), Some("gpu-box-01"));
+
+        let mut child = make_job(JobStatus::Queued, Utc::now(), None);
+        child.auto_spawn_jobs = true;
+        child.auto_spawn_max_depth = Some(3);
+        child.auto_spawn_max_children = Some(4);
+        child.parent_job_id = Some(job.id);
+        child.spawn_depth = 1;
+        store.create_job(&child).await.unwrap();
+        assert_eq!(store.count_child_jobs(job.id).await.unwrap(), 1);
+        let children = store.list_child_jobs(job.id).await.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, child.id);
+        assert_eq!(children[0].parent_job_id, Some(job.id));
+        assert_eq!(children[0].spawn_depth, 1);
 
         assert!(store.delete_runner_node(node_id).await.unwrap());
         assert!(store.get_runner_node(node_id).await.unwrap().is_none());

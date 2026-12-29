@@ -57,6 +57,8 @@ import { RuntimePluginsTab } from "./RuntimePluginsTab";
 import { TeamAndAuditTab } from "./TeamAndAuditTab";
 import { JobQueueLimitsSection } from "./JobQueueLimitsSection";
 import { WorkspaceLocationSection } from "./WorkspaceLocationSection";
+import { AutoSpawnSection } from "./AutoSpawnSection";
+import { SlurmClusterSection } from "./SlurmClusterSection";
 import { WebPushAndPwaSection } from "./WebPushAndPwaSection";
 
 export type SettingsTab = "general" | "tokens" | "team" | "nodes" | "providers" | "accounts" | "runtimes" | "plugins" | "mcp-knowledge" | "forge" | "git-auth" | "policies";
@@ -115,6 +117,39 @@ const PROVIDER_PRESETS: Array<{
     defaultName: "Bifrost Gateway",
     defaultUrl: "http://127.0.0.1:8080/v1",
     placeholderModel: "paddock/nemochonk-nano-95b-a7b",
+    needsKey: true,
+  },
+  {
+    kind: "litellm",
+    label: "LiteLLM",
+    defaultName: "LiteLLM Proxy",
+    defaultUrl: "http://127.0.0.1:4000/v1",
+    placeholderModel: "openai/gpt-4o",
+    needsKey: true,
+  },
+  {
+    kind: "aws-bedrock",
+    label: "AWS Bedrock",
+    defaultName: "AWS Bedrock",
+    defaultUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+    placeholderModel: "anthropic.claude-sonnet-4-20250514-v1:0",
+    needsKey: true,
+  },
+  {
+    kind: "azure-foundry",
+    label: "Azure Foundry",
+    defaultName: "Azure AI Foundry",
+    defaultUrl: "https://YOUR-RESOURCE.services.ai.azure.com/openai/v1",
+    placeholderModel: "gpt-4o",
+    needsKey: true,
+  },
+  {
+    kind: "vertex-ai",
+    label: "Vertex AI",
+    defaultName: "Google Vertex AI",
+    defaultUrl:
+      "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/YOUR-PROJECT/locations/us-central1/endpoints/openapi",
+    placeholderModel: "google/gemini-2.5-pro",
     needsKey: true,
   },
   {
@@ -995,6 +1030,18 @@ export function SettingsDrawer({
                 onSaved={onConfigChanged}
               />
 
+              {/* Auto-Create / Autonomous Job Spawning */}
+              <AutoSpawnSection
+                canManageSystem={canManageSystem}
+                onSaved={onConfigChanged}
+              />
+
+              {/* SLURM HPC Cluster Connector (Submit & Iterate) */}
+              <SlurmClusterSection
+                canManageSystem={canManageSystem}
+                onSaved={onConfigChanged}
+              />
+
               {/* Phase 7C: Browser Desktop Alerts */}
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -1274,7 +1321,8 @@ export function SettingsDrawer({
                 {providers.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
                     No model providers configured yet. Add Ollama, LM Studio, vLLM, Bifrost,
-                    OpenAI, or Anthropic below.
+                    LiteLLM, AWS Bedrock, Azure AI Foundry, Google Vertex AI, OpenAI, or Anthropic
+                    below.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1470,7 +1518,15 @@ export function SettingsDrawer({
                   <span className="text-[11px] text-zinc-400">
                     {provKind === "bifrost"
                       ? "Virtual Key (sent as x-bf-vk, encrypted at rest)"
-                      : `API Key ${activePreset.needsKey ? "(encrypted at rest)" : "(optional for local)"}`}
+                      : provKind === "litellm"
+                        ? "LiteLLM Virtual / Master Key (Bearer, encrypted at rest)"
+                        : provKind === "aws-bedrock"
+                          ? "Bedrock API Key (ABSK...) or ACCESS_KEY:SECRET_KEY[:SESSION_TOKEN]"
+                          : provKind === "azure-foundry"
+                            ? "Azure API Key (or bearer:<entra-token>, encrypted at rest)"
+                            : provKind === "vertex-ai"
+                              ? "Vertex OAuth Access Token (or AIza... Express key, encrypted at rest)"
+                              : `API Key ${activePreset.needsKey ? "(encrypted at rest)" : "(optional for local)"}`}
                   </span>
                   <input
                     type="password"
@@ -1483,9 +1539,17 @@ export function SettingsDrawer({
                         ? "Leave blank to keep existing key"
                         : provKind === "bifrost"
                           ? "sk-bf-... (optional if Bifrost auth is disabled)"
-                          : activePreset.needsKey
-                            ? "sk-..."
-                            : "Not required for local Ollama / LM Studio"
+                          : provKind === "litellm"
+                            ? "sk-... (optional if LiteLLM auth is disabled)"
+                            : provKind === "aws-bedrock"
+                              ? "ABSK... or AKIA...:SECRET[:SESSION_TOKEN]"
+                              : provKind === "azure-foundry"
+                                ? "Azure api-key or bearer:<token>"
+                                : provKind === "vertex-ai"
+                                  ? "ya29.... (OAuth token) or AIza... (Express key)"
+                                  : activePreset.needsKey
+                                    ? "sk-..."
+                                    : "Not required for local Ollama / LM Studio"
                     }
                     className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-amber-500/70 focus:outline-none"
                   />

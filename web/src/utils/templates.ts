@@ -14,6 +14,9 @@ export interface JobTemplate {
   orchestrator_thinking_token_budget?: number | null;
   system_prompt?: string | null;
   system_prompt_replace?: boolean;
+  auto_spawn_jobs?: boolean;
+  auto_spawn_max_depth?: number | null;
+  auto_spawn_max_children?: number | null;
   require_approval?: boolean;
   visibility?: JobVisibility;
 }

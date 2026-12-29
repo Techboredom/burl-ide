@@ -7,10 +7,10 @@ use burl_agent::plugin::resolve_plugin_binary;
 use burl_agent::resolve_binary;
 use burl_core::{
     default_policy_rules, is_blocked_child_env, is_cloud_metadata_ip, scrub_std_command_env,
-    validate_runtime_plugin, validate_runtime_plugin_id, ActorContext, AgentKind, BurlError,
-    KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic, McpServerRuntimeConfig,
-    McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget, Result, RuntimePluginDef,
-    RuntimePluginPublic, SpendLimitsConfig, JobQueueLimitsConfig,
+    validate_runtime_plugin, validate_runtime_plugin_id, ActorContext, AgentKind, AutoSpawnConfig,
+    BurlError, JobQueueLimitsConfig, KnowledgeSourceKind, KnowledgeSourcePublic, McpServerPublic,
+    McpServerRuntimeConfig, McpTransport, PolicyAction, PolicyEngine, PolicyRule, PolicyTarget,
+    Result, RuntimePluginDef, RuntimePluginPublic, SpendLimitsConfig,
 };
 use burl_store::JobStore;
 use chrono::{DateTime, Utc};
@@ -41,6 +41,22 @@ const NS_SPEND_LIMITS: &str = "spend_limits";
 const NS_JOB_LIMITS: &str = "job_limits";
 const NS_LDAP_CONFIG: &str = "ldap_config";
 const NS_WORKSPACE_LOCATION: &str = "workspace_location";
+const NS_AUTO_SPAWN: &str = "auto_spawn";
+const NS_SLURM_CLUSTER: &str = "slurm_cluster";
+
+/// Resolved SLURM cluster configuration (public fields + optional decrypted SSH private key).
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSlurmClusterConfig {
+    pub public: burl_core::SlurmClusterConfigPublic,
+    pub ssh_private_key_pem: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SlurmClusterConfigStored {
+    public: burl_core::SlurmClusterConfigPublic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_private_key_enc: Option<String>,
+}
 
 /// Workspace location configuration. `default_workspace` overrides the startup-time
 /// CLI default repo path for new jobs that don't specify their own repo/project.
@@ -336,6 +352,31 @@ pub fn extract_git_host(url: &str) -> Option<String> {
     None
 }
 
+/// Normalizes a user-supplied Git credential host input: accepts plain hostnames
+/// (`quasar.techboredom.com`), wildcard (`*`), host:port (`quasar.techboredom.com:2022`),
+/// or full URLs (`https://quasar.techboredom.com/org/repo`) and returns the lowercase host.
+pub fn normalize_git_credential_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return Some("*".to_string());
+    }
+    if let Some(extracted) = extract_git_host(trimmed) {
+        return Some(extracted);
+    }
+    let without_path = trimmed.split('/').next().unwrap_or("").trim();
+    let host_only = if let Some(bracketed) = without_path.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        without_path.split(':').next().unwrap_or("")
+    };
+    let clean = host_only.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.contains(char::is_whitespace) {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 fn is_ssh_git_url(url: &str) -> bool {
     let t = url.trim();
     t.starts_with("ssh://") || (t.contains('@') && t.contains(':') && !t.starts_with("http"))
@@ -356,6 +397,10 @@ pub enum ModelProviderKind {
     LmStudio,
     Vllm,
     Bifrost,
+    Litellm,
+    AwsBedrock,
+    AzureFoundry,
+    VertexAi,
     OpenaiCompatible,
     Anthropic,
 }
@@ -676,6 +721,40 @@ impl SettingsService {
         burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
     }
 
+    /// Derives a job-scoped auto-spawn token (deterministic across HA replicas).
+    pub fn derive_job_spawn_token(&self, job_id: Uuid) -> String {
+        let tok = format!(
+            "burl_spawn_{}",
+            self.secret_box
+                .hmac_hex("burl-job-spawn-v1", &job_id.to_string())
+        );
+        self.redactor.register_secret(&tok);
+        tok
+    }
+
+    /// Constant-time verification of a job-scoped auto-spawn token.
+    pub fn verify_job_spawn_token(&self, job_id: Uuid, provided: &str) -> bool {
+        let expected = self.derive_job_spawn_token(job_id);
+        burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
+    }
+
+    /// Derives a job-scoped SLURM cluster submission token (deterministic across HA replicas).
+    pub fn derive_job_slurm_token(&self, job_id: Uuid) -> String {
+        let tok = format!(
+            "burl_slurm_{}",
+            self.secret_box
+                .hmac_hex("burl-job-slurm-v1", &job_id.to_string())
+        );
+        self.redactor.register_secret(&tok);
+        tok
+    }
+
+    /// Constant-time verification of a job-scoped SLURM cluster submission token.
+    pub fn verify_job_slurm_token(&self, job_id: Uuid, provided: &str) -> bool {
+        let expected = self.derive_job_slurm_token(job_id);
+        burl_core::constant_time_eq(provided.trim().as_bytes(), expected.as_bytes())
+    }
+
     /// Derives a job-scoped git bundle transfer token for remote compute nodes (`burl node`).
     pub fn derive_job_bundle_token(&self, job_id: Uuid) -> String {
         let tok = format!(
@@ -866,17 +945,16 @@ impl SettingsService {
         can_manage_global: bool,
     ) -> Result<GitCredentialPublic> {
         let name = req.name.trim().to_string();
-        let host = req.host.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err(BurlError::InvalidRequest(
                 "credential name cannot be empty".to_string(),
             ));
         }
-        if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
-            return Err(BurlError::InvalidRequest(
+        let host = normalize_git_credential_host(&req.host).ok_or_else(|| {
+            BurlError::InvalidRequest(
                 "credential host must be a hostname (e.g. github.com) or '*'".to_string(),
-            ));
-        }
+            )
+        })?;
 
         let id = req
             .id
@@ -1066,7 +1144,12 @@ impl SettingsService {
                 creds.iter().filter(|c| c.owner_user_id.is_none()).collect();
             let find_match = |list: &[&GitCredentialStored]| -> Option<GitCredentialStored> {
                 list.iter()
-                    .find(|c| c.kind == want_kind && host.as_deref().is_some_and(|h| c.host == h))
+                    .find(|c| {
+                        c.kind == want_kind
+                            && host.as_deref().is_some_and(|h| {
+                                normalize_git_credential_host(&c.host).as_deref() == Some(h)
+                            })
+                    })
                     .or_else(|| list.iter().find(|c| c.kind == want_kind && c.host == "*"))
                     .map(|c| (*c).clone())
             };
@@ -1168,7 +1251,10 @@ impl SettingsService {
         let find_match = |list: &[&GitCredentialStored]| -> Option<GitCredentialStored> {
             list.iter()
                 .copied()
-                .find(|c| c.host == host_clean)
+                .find(|c| {
+                    normalize_git_credential_host(&c.host).as_deref() == Some(host_clean.as_str())
+                })
+                .or_else(|| list.iter().copied().find(|c| c.host == "*"))
                 .cloned()
         };
 
@@ -1358,12 +1444,114 @@ impl SettingsService {
             }
         }
 
-        let models_url = if rec.kind == ModelProviderKind::Anthropic {
-            format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
-        } else if rec.base_url.trim_end_matches('/').ends_with("/v1") {
-            format!("{}/models", rec.base_url.trim_end_matches('/'))
-        } else {
-            format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
+        if rec.kind == ModelProviderKind::AwsBedrock {
+            let base = burl_agent::native::normalize_bedrock_base_url(&rec.base_url);
+            let region = burl_agent::native::extract_bedrock_region(&base);
+            let control_url = if base.contains("amazonaws.com") {
+                format!("https://bedrock.{region}.amazonaws.com/foundation-models?byOutputModality=TEXT")
+            } else {
+                format!("{base}/foundation-models?byOutputModality=TEXT")
+            };
+            let mut req = self.http.get(&control_url);
+            if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some((ak, sk, st)) = burl_agent::native::parse_aws_sigv4_credentials(k) {
+                    let sig_headers = burl_agent::native::sign_aws_sigv4(
+                        "GET",
+                        &control_url,
+                        &region,
+                        "bedrock",
+                        ak,
+                        sk,
+                        st,
+                        b"",
+                    )?;
+                    for (hk, hv) in sig_headers {
+                        req = req.header(hk, hv);
+                    }
+                } else {
+                    let tok = k
+                        .trim()
+                        .strip_prefix("bearer:")
+                        .or_else(|| k.trim().strip_prefix("Bearer "))
+                        .unwrap_or(k.trim());
+                    req = req.bearer_auth(tok);
+                }
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("connection failed ({control_url}): {e}"))?;
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let mut models: Vec<String> = val
+                        .get("modelSummaries")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    m.get("modelId")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToString::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    models.sort();
+                    models.dedup();
+                    if !models.is_empty() {
+                        return Ok(models);
+                    }
+                }
+            } else if status.as_u16() == 401 {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "HTTP 401 from {control_url}: {}",
+                    txt.chars().take(180).collect::<String>()
+                ));
+            }
+            // Runtime-only Bedrock API keys may lack control-plane ListFoundationModels permission (403);
+            // return a curated catalog of Bedrock Converse models when the endpoint is reachable.
+            return Ok(vec![
+                "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
+                "anthropic.claude-3-7-sonnet-20250219-v1:0".to_string(),
+                "anthropic.claude-3-5-haiku-20241022-v1:0".to_string(),
+                "amazon.nova-pro-v1:0".to_string(),
+                "meta.llama3-3-70b-instruct-v1:0".to_string(),
+            ]);
+        }
+
+        let models_url = match rec.kind {
+            ModelProviderKind::Anthropic => {
+                format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
+            }
+            ModelProviderKind::AzureFoundry => {
+                let clean = rec.base_url.trim().trim_end_matches('/');
+                let (without_q, existing_q) = match clean.split_once('?') {
+                    Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+                    None => (clean, None),
+                };
+                if without_q.ends_with("/openai/v1") || without_q.ends_with("/v1") {
+                    format!("{without_q}/models")
+                } else if without_q.ends_with("/models") {
+                    let q = existing_q.unwrap_or("api-version=2024-05-01-preview");
+                    format!("{without_q}/info?{q}")
+                } else {
+                    let q = existing_q.unwrap_or("api-version=2024-10-21");
+                    format!("{without_q}/openai/deployments?{q}")
+                }
+            }
+            ModelProviderKind::VertexAi => {
+                let norm = burl_agent::native::normalize_vertex_base_url(&rec.base_url);
+                format!("{}/models", norm.trim_end_matches('/'))
+            }
+            _ => {
+                if rec.base_url.trim_end_matches('/').ends_with("/v1") {
+                    format!("{}/models", rec.base_url.trim_end_matches('/'))
+                } else {
+                    format!("{}/v1/models", rec.base_url.trim_end_matches('/'))
+                }
+            }
         };
 
         let mut req = self.http.get(&models_url);
@@ -1376,7 +1564,30 @@ impl SettingsService {
             if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
                 req = req.header("x-bf-vk", k);
             }
-        } else if let Some(k) = api_key.as_deref() {
+        } else if rec.kind == ModelProviderKind::AzureFoundry {
+            if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(tok) = k
+                    .strip_prefix("bearer:")
+                    .or_else(|| k.strip_prefix("Bearer "))
+                {
+                    req = req.bearer_auth(tok.trim());
+                } else {
+                    req = req.header("api-key", k);
+                }
+            }
+        } else if rec.kind == ModelProviderKind::VertexAi {
+            if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                if k.starts_with("AIza") {
+                    req = req.header("x-goog-api-key", k);
+                } else {
+                    let tok = k
+                        .strip_prefix("bearer:")
+                        .or_else(|| k.strip_prefix("Bearer "))
+                        .unwrap_or(k);
+                    req = req.bearer_auth(tok.trim());
+                }
+            }
+        } else if let Some(k) = api_key.as_deref().filter(|s| !s.trim().is_empty()) {
             req = req.bearer_auth(k);
         }
 
@@ -1386,6 +1597,16 @@ impl SettingsService {
             .map_err(|e| format!("connection failed ({models_url}): {e}"))?;
         let status = resp.status();
         if !status.is_success() {
+            // Vertex AI OpenAI-compatible endpoints often return 404 for GET /models; surface
+            // curated Model Garden defaults when reachable while still failing on 401/403.
+            if rec.kind == ModelProviderKind::VertexAi && status.as_u16() == 404 {
+                return Ok(vec![
+                    "google/gemini-2.5-pro".to_string(),
+                    "google/gemini-2.5-flash".to_string(),
+                    "google/gemini-2.0-flash".to_string(),
+                    "anthropic/claude-sonnet-4-20250514".to_string(),
+                ]);
+            }
             let txt = resp.text().await.unwrap_or_default();
             return Err(format!(
                 "HTTP {} from {}: {}",
@@ -1406,12 +1627,18 @@ impl SettingsService {
                 arr.iter()
                     .filter_map(|m| {
                         m.get("id")
+                            .or_else(|| m.get("model"))
                             .and_then(|v| v.as_str())
                             .map(ToString::to_string)
                     })
                     .collect()
             })
             .unwrap_or_default();
+        if models.is_empty() {
+            if let Some(model_name) = val.get("model_name").and_then(|v| v.as_str()) {
+                models.push(model_name.to_string());
+            }
+        }
         models.sort();
         models.dedup();
         Ok(models)
@@ -1464,6 +1691,26 @@ impl SettingsService {
                         "Environment (Bifrost)".to_string(),
                         "bifrost",
                     ),
+                    LlmProvider::Litellm => (
+                        ModelProviderKind::Litellm,
+                        "Environment (LiteLLM)".to_string(),
+                        "litellm",
+                    ),
+                    LlmProvider::AwsBedrock => (
+                        ModelProviderKind::AwsBedrock,
+                        "Environment (AWS Bedrock)".to_string(),
+                        "bedrock",
+                    ),
+                    LlmProvider::AzureFoundry => (
+                        ModelProviderKind::AzureFoundry,
+                        "Environment (Azure AI Foundry)".to_string(),
+                        "azure",
+                    ),
+                    LlmProvider::VertexAi => (
+                        ModelProviderKind::VertexAi,
+                        "Environment (Google Vertex AI)".to_string(),
+                        "vertex",
+                    ),
                     LlmProvider::OpenAiCompatible => (
                         ModelProviderKind::OpenaiCompatible,
                         "Environment (OpenAI-Compatible)".to_string(),
@@ -1493,6 +1740,22 @@ impl SettingsService {
             .iter()
             .filter(|p| p.kind == ModelProviderKind::Bifrost)
             .count();
+        let litellm_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::Litellm)
+            .count();
+        let bedrock_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::AwsBedrock)
+            .count();
+        let azure_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::AzureFoundry)
+            .count();
+        let vertex_count = providers
+            .iter()
+            .filter(|p| p.kind == ModelProviderKind::VertexAi)
+            .count();
 
         // Fetch models from all configured providers concurrently with a per-provider timeout
         // so one slow or unreachable endpoint never blocks the model picker.
@@ -1515,6 +1778,10 @@ impl SettingsService {
                 ModelProviderKind::Ollama if ollama_count == 1 => "ollama",
                 ModelProviderKind::Anthropic if anthropic_count == 1 => "anthropic",
                 ModelProviderKind::Bifrost if bifrost_count == 1 => "bifrost",
+                ModelProviderKind::Litellm if litellm_count == 1 => "litellm",
+                ModelProviderKind::AwsBedrock if bedrock_count == 1 => "bedrock",
+                ModelProviderKind::AzureFoundry if azure_count == 1 => "azure",
+                ModelProviderKind::VertexAi if vertex_count == 1 => "vertex",
                 _ => rec.id.as_str(),
             };
 
@@ -1582,6 +1849,18 @@ impl SettingsService {
                         "bifrost" => providers
                             .iter()
                             .find(|p| p.kind == ModelProviderKind::Bifrost),
+                        "litellm" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::Litellm),
+                        "bedrock" | "aws-bedrock" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::AwsBedrock),
+                        "azure" | "azure-foundry" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::AzureFoundry),
+                        "vertex" | "vertex-ai" => providers
+                            .iter()
+                            .find(|p| p.kind == ModelProviderKind::VertexAi),
                         "openai" => providers.iter().find(|p| {
                             matches!(
                                 p.kind,
@@ -1639,6 +1918,10 @@ impl SettingsService {
         let provider = match rec.kind {
             ModelProviderKind::Anthropic => LlmProvider::Anthropic,
             ModelProviderKind::Bifrost => LlmProvider::Bifrost,
+            ModelProviderKind::Litellm => LlmProvider::Litellm,
+            ModelProviderKind::AwsBedrock => LlmProvider::AwsBedrock,
+            ModelProviderKind::AzureFoundry => LlmProvider::AzureFoundry,
+            ModelProviderKind::VertexAi => LlmProvider::VertexAi,
             _ => LlmProvider::OpenAiCompatible,
         };
         let base_url = ensure_v1_url(&rec.base_url, rec.kind);
@@ -1649,6 +1932,10 @@ impl SettingsService {
                 ModelProviderKind::Anthropic => "claude-sonnet-4-20250514".to_string(),
                 ModelProviderKind::Ollama => "qwen2.5-coder:latest".to_string(),
                 ModelProviderKind::Bifrost => "openai/gpt-4o-mini".to_string(),
+                ModelProviderKind::Litellm => "gpt-4o-mini".to_string(),
+                ModelProviderKind::AwsBedrock => "anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
+                ModelProviderKind::AzureFoundry => "gpt-4o".to_string(),
+                ModelProviderKind::VertexAi => "google/gemini-2.5-pro".to_string(),
                 _ => "gpt-4o-mini".to_string(),
             });
         NativeProviderConfig {
@@ -2493,6 +2780,152 @@ impl SettingsService {
             .upsert_setting(NS_JOB_LIMITS, "config", &encoded)
             .await?;
         Ok(cfg)
+    }
+
+    // --- Auto-Create / Auto-Spawn Jobs ---
+
+    pub async fn get_auto_spawn_config(&self) -> Result<AutoSpawnConfig> {
+        let Some(raw) = self.store.get_setting(NS_AUTO_SPAWN, "config").await? else {
+            return Ok(AutoSpawnConfig::default());
+        };
+        serde_json::from_str::<AutoSpawnConfig>(&raw)
+            .map(AutoSpawnConfig::sanitized)
+            .map_err(|e| BurlError::Store(format!("corrupt auto_spawn setting: {e}")))
+    }
+
+    pub async fn set_auto_spawn_config(&self, cfg: AutoSpawnConfig) -> Result<AutoSpawnConfig> {
+        let sanitized = cfg.sanitized();
+        let encoded = serde_json::to_string(&sanitized)
+            .map_err(|e| BurlError::Store(format!("serialize auto_spawn failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_AUTO_SPAWN, "config", &encoded)
+            .await?;
+        Ok(sanitized)
+    }
+
+    // --- SLURM Cluster Connector ---
+
+    pub async fn get_slurm_cluster_resolved(&self) -> Result<Option<ResolvedSlurmClusterConfig>> {
+        let Some(raw) = self.store.get_setting(NS_SLURM_CLUSTER, "config").await? else {
+            return Ok(None);
+        };
+        let stored: SlurmClusterConfigStored = serde_json::from_str(&raw)
+            .map_err(|e| BurlError::Store(format!("corrupt slurm_cluster setting: {e}")))?;
+        let ssh_private_key_pem = match stored.ssh_private_key_enc.as_deref() {
+            Some(enc) => {
+                let pem = self
+                    .secret_box
+                    .decrypt_with_aad(enc, NS_SLURM_CLUSTER, "config")?;
+                self.redactor.register_secret(&pem);
+                Some(pem)
+            }
+            None => None,
+        };
+        let mut public = stored.public;
+        public.has_ssh_private_key = ssh_private_key_pem.is_some();
+        Ok(Some(ResolvedSlurmClusterConfig {
+            public,
+            ssh_private_key_pem,
+        }))
+    }
+
+    pub async fn set_slurm_cluster_config(
+        &self,
+        req: burl_core::UpsertSlurmClusterConfigRequest,
+    ) -> Result<burl_core::SlurmClusterConfigPublic> {
+        let existing_stored = self
+            .store
+            .get_setting(NS_SLURM_CLUSTER, "config")
+            .await?
+            .and_then(|raw| serde_json::from_str::<SlurmClusterConfigStored>(&raw).ok());
+
+        let clean_opt = |opt: Option<String>| -> Option<String> {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+
+        let ssh_host = clean_opt(req.ssh_host);
+        if req.enabled && req.transport == burl_core::SlurmTransport::Ssh && ssh_host.is_none() {
+            return Err(BurlError::InvalidRequest(
+                "SLURM SSH transport requires an SSH login host".to_string(),
+            ));
+        }
+
+        let ssh_private_key_enc = if req.clear_ssh_private_key {
+            None
+        } else if let Some(pem) = req
+            .ssh_private_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.redactor.register_secret(pem);
+            Some(
+                self.secret_box
+                    .encrypt_with_aad(pem, NS_SLURM_CLUSTER, "config")?,
+            )
+        } else {
+            existing_stored.and_then(|s| s.ssh_private_key_enc)
+        };
+
+        let clean_bin = |val: String, fallback: &str| -> String {
+            let t = val.trim();
+            if t.is_empty() {
+                fallback.to_string()
+            } else {
+                t.to_string()
+            }
+        };
+
+        let public = burl_core::SlurmClusterConfigPublic {
+            enabled: req.enabled,
+            transport: req.transport,
+            ssh_host,
+            ssh_port: if req.ssh_port == 0 { 22 } else { req.ssh_port },
+            ssh_user: clean_opt(req.ssh_user),
+            has_ssh_private_key: ssh_private_key_enc.is_some(),
+            remote_workdir: clean_opt(req.remote_workdir),
+            partition: clean_opt(req.partition),
+            account: clean_opt(req.account),
+            qos: clean_opt(req.qos),
+            time_limit: clean_opt(req.time_limit),
+            mem: clean_opt(req.mem),
+            cpus: req.cpus.filter(|&c| c > 0),
+            gpus: clean_opt(req.gpus),
+            gres: clean_opt(req.gres),
+            container_image: clean_opt(req.container_image),
+            container_runtime: clean_opt(req.container_runtime),
+            extra_sbatch_args: req
+                .extra_sbatch_args
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            allowed_partitions: req
+                .allowed_partitions
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            sbatch_bin: clean_bin(req.sbatch_bin, "sbatch"),
+            squeue_bin: clean_bin(req.squeue_bin, "squeue"),
+            sacct_bin: clean_bin(req.sacct_bin, "sacct"),
+            scancel_bin: clean_bin(req.scancel_bin, "scancel"),
+            sinfo_bin: clean_bin(req.sinfo_bin, "sinfo"),
+        };
+
+        let stored = SlurmClusterConfigStored {
+            public: public.clone(),
+            ssh_private_key_enc,
+        };
+        let encoded = serde_json::to_string(&stored)
+            .map_err(|e| BurlError::Store(format!("serialize slurm_cluster failed: {e}")))?;
+        self.store
+            .upsert_setting(NS_SLURM_CLUSTER, "config", &encoded)
+            .await?;
+        Ok(public)
     }
 
     // --- Workspace Location ---
@@ -3882,11 +4315,18 @@ fn default_policy_enabled() -> bool {
 }
 
 fn ensure_v1_url(base_url: &str, kind: ModelProviderKind) -> String {
-    let clean = base_url.trim_end_matches('/');
-    if kind == ModelProviderKind::Anthropic || clean.ends_with("/v1") {
-        clean.to_string()
-    } else {
-        format!("{clean}/v1")
+    let clean = base_url.trim().trim_end_matches('/');
+    match kind {
+        ModelProviderKind::AwsBedrock => burl_agent::native::normalize_bedrock_base_url(clean),
+        ModelProviderKind::VertexAi => burl_agent::native::normalize_vertex_base_url(clean),
+        ModelProviderKind::AzureFoundry | ModelProviderKind::Anthropic => clean.to_string(),
+        _ => {
+            if clean.ends_with("/v1") {
+                clean.to_string()
+            } else {
+                format!("{clean}/v1")
+            }
+        }
     }
 }
 
@@ -3945,6 +4385,16 @@ mod tests {
             extract_git_host("ssh://git@code.internal.dev:2222/repo.git").as_deref(),
             Some("code.internal.dev")
         );
+        assert_eq!(
+            normalize_git_credential_host("quasar.techboredom.com:2022").as_deref(),
+            Some("quasar.techboredom.com")
+        );
+        assert_eq!(
+            normalize_git_credential_host("https://quasar.techboredom.com/Helve/Helve-App.git")
+                .as_deref(),
+            Some("quasar.techboredom.com")
+        );
+        assert_eq!(normalize_git_credential_host("*").as_deref(), Some("*"));
     }
 
     #[tokio::test]

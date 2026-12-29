@@ -63,6 +63,10 @@ import type {
   ServerInfo,
   JobLimitsResponse,
   JobQueueLimitsConfig,
+  AutoSpawnConfig,
+  SlurmClusterConfigPublic,
+  UpsertSlurmClusterConfigRequest,
+  SlurmClusterTestResult,
   SpendLimitsConfig,
   SpendLimitsResponse,
   TestWebPushResponse,
@@ -790,6 +794,9 @@ export const api = {
     orchestrator_thinking_token_budget?: number | null;
     system_prompt?: string | null;
     system_prompt_replace?: boolean;
+    auto_spawn_jobs?: boolean;
+    auto_spawn_max_depth?: number | null;
+    auto_spawn_max_children?: number | null;
     visibility?: "shared" | "private";
   }): Promise<UserJobTemplate> => {
     const res = await apiFetch<{ template: UserJobTemplate }>("/api/v1/me/templates", {
@@ -1124,6 +1131,28 @@ export const api = {
         body: JSON.stringify(cfg),
       }
     ),
+  getAutoSpawnSettings: (): Promise<{ config: AutoSpawnConfig }> =>
+    apiFetch<{ config: AutoSpawnConfig }>("/api/v1/settings/auto-spawn"),
+  updateAutoSpawnSettings: (
+    cfg: AutoSpawnConfig
+  ): Promise<{ config: AutoSpawnConfig }> =>
+    apiFetch<{ config: AutoSpawnConfig }>("/api/v1/settings/auto-spawn", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  getSlurmSettings: (): Promise<{ config: SlurmClusterConfigPublic }> =>
+    apiFetch<{ config: SlurmClusterConfigPublic }>("/api/v1/settings/slurm"),
+  updateSlurmSettings: (
+    cfg: UpsertSlurmClusterConfigRequest
+  ): Promise<{ config: SlurmClusterConfigPublic }> =>
+    apiFetch<{ config: SlurmClusterConfigPublic }>("/api/v1/settings/slurm", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  testSlurmSettings: (): Promise<SlurmClusterTestResult> =>
+    apiFetch<SlurmClusterTestResult>("/api/v1/settings/slurm/test", {
+      method: "POST",
+    }),
 
   // --- Phase 20: PWA & Mobile Web Push Subscriptions (VAPID) ---
   listMyPushSubscriptions: (): Promise<PushSubscriptionsResponse> =>

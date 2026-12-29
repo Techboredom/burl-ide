@@ -61,6 +61,10 @@ pub enum LlmProvider {
     Anthropic,
     OpenAiCompatible,
     Bifrost,
+    Litellm,
+    AwsBedrock,
+    AzureFoundry,
+    VertexAi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,7 +327,7 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
         _ => (req, false),
     };
 
-    // Explicit provider prefixes: `anthropic/<model>`, `openai/<model>`, `ollama/<model>`, `bifrost/<model>`
+    // Explicit provider prefixes: `anthropic/`, `openai/`, `ollama/`, `bifrost/`, `litellm/`, `bedrock/`, `azure/`, `vertex/`
     if !skip_prefix_strip {
         if let Some(m) = req {
             if let Some(model) = m.strip_prefix("anthropic/") {
@@ -353,6 +357,81 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
                     .unwrap_or_default();
                 return Some(NativeProviderConfig {
                     provider: LlmProvider::Bifrost,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m.strip_prefix("litellm/") {
+                let raw_url = env_non_empty("LITELLM_BASE_URL")
+                    .or_else(|| env_non_empty("BURL_LLM_BASE_URL"))
+                    .unwrap_or_else(|| "http://127.0.0.1:4000/v1".to_string());
+                let clean = raw_url.trim_end_matches('/');
+                let base_url = if clean.ends_with("/v1") {
+                    clean.to_string()
+                } else {
+                    format!("{clean}/v1")
+                };
+                let api_key = env_non_empty("LITELLM_API_KEY")
+                    .or_else(|| env_non_empty("LITELLM_MASTER_KEY"))
+                    .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+                    .unwrap_or_default();
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::Litellm,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m
+                .strip_prefix("bedrock/")
+                .or_else(|| m.strip_prefix("aws-bedrock/"))
+            {
+                let region = env_non_empty("AWS_BEDROCK_REGION")
+                    .or_else(|| env_non_empty("AWS_REGION"))
+                    .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+                    .unwrap_or_else(|| "us-east-1".to_string());
+                let base_url = env_non_empty("AWS_BEDROCK_ENDPOINT")
+                    .map(|u| normalize_bedrock_base_url(&u))
+                    .unwrap_or_else(|| normalize_bedrock_base_url(&region));
+                let api_key = detect_bedrock_env_credentials().unwrap_or_default();
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::AwsBedrock,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m
+                .strip_prefix("azure/")
+                .or_else(|| m.strip_prefix("azure-foundry/"))
+            {
+                let base_url = env_non_empty("AZURE_AI_FOUNDRY_ENDPOINT")
+                    .or_else(|| env_non_empty("AZURE_OPENAI_ENDPOINT"))
+                    .or_else(|| env_non_empty("BURL_LLM_BASE_URL"))
+                    .unwrap_or_default();
+                let api_key = env_non_empty("AZURE_AI_FOUNDRY_API_KEY")
+                    .or_else(|| env_non_empty("AZURE_OPENAI_API_KEY"))
+                    .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+                    .unwrap_or_default();
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::AzureFoundry,
+                    base_url,
+                    api_key,
+                    model: model.to_string(),
+                });
+            }
+            if let Some(model) = m
+                .strip_prefix("vertex/")
+                .or_else(|| m.strip_prefix("vertex-ai/"))
+            {
+                let base_url = detect_vertex_env_base_url().unwrap_or_default();
+                let api_key = env_non_empty("VERTEX_AI_API_KEY")
+                    .or_else(|| env_non_empty("GOOGLE_OAUTH_ACCESS_TOKEN"))
+                    .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+                    .unwrap_or_default();
+                return Some(NativeProviderConfig {
+                    provider: LlmProvider::VertexAi,
                     base_url,
                     api_key,
                     model: model.to_string(),
@@ -412,6 +491,79 @@ pub fn detect_native_provider(requested_model: Option<&str>) -> Option<NativePro
             api_key,
             model: pick_model("openai/gpt-4o-mini"),
         });
+    }
+
+    // LiteLLM Proxy (OpenAI-compatible with Bearer auth)
+    if let Some(raw_url) = env_non_empty("LITELLM_BASE_URL") {
+        let clean = raw_url.trim_end_matches('/');
+        let base_url = if clean.ends_with("/v1") {
+            clean.to_string()
+        } else {
+            format!("{clean}/v1")
+        };
+        let api_key = env_non_empty("LITELLM_API_KEY")
+            .or_else(|| env_non_empty("LITELLM_MASTER_KEY"))
+            .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+            .unwrap_or_default();
+        return Some(NativeProviderConfig {
+            provider: LlmProvider::Litellm,
+            base_url,
+            api_key,
+            model: pick_model("gpt-4o-mini"),
+        });
+    }
+
+    // Azure AI Foundry / Azure OpenAI
+    if let Some(base_url) = env_non_empty("AZURE_AI_FOUNDRY_ENDPOINT")
+        .or_else(|| env_non_empty("AZURE_OPENAI_ENDPOINT"))
+    {
+        if let Some(api_key) = env_non_empty("AZURE_AI_FOUNDRY_API_KEY")
+            .or_else(|| env_non_empty("AZURE_OPENAI_API_KEY"))
+            .or_else(|| env_non_empty("BURL_LLM_API_KEY"))
+        {
+            return Some(NativeProviderConfig {
+                provider: LlmProvider::AzureFoundry,
+                base_url,
+                api_key,
+                model: pick_model("gpt-4o"),
+            });
+        }
+    }
+
+    // Google Vertex AI (OpenAI-compatible endpoint)
+    if let Some(base_url) = detect_vertex_env_base_url() {
+        if let Some(api_key) = env_non_empty("VERTEX_AI_API_KEY")
+            .or_else(|| env_non_empty("GOOGLE_OAUTH_ACCESS_TOKEN"))
+        {
+            return Some(NativeProviderConfig {
+                provider: LlmProvider::VertexAi,
+                base_url,
+                api_key,
+                model: pick_model("google/gemini-2.5-pro"),
+            });
+        }
+    }
+
+    // AWS Bedrock (Converse API with Bedrock Bearer key or AWS SigV4)
+    if let Some(api_key) = detect_bedrock_env_credentials() {
+        if env_non_empty("AWS_BEARER_TOKEN_BEDROCK").is_some()
+            || env_non_empty("AWS_BEDROCK_REGION").is_some()
+            || env_non_empty("AWS_BEDROCK_ENDPOINT").is_some()
+        {
+            let region = env_non_empty("AWS_BEDROCK_REGION")
+                .or_else(|| env_non_empty("AWS_REGION"))
+                .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let base_url = env_non_empty("AWS_BEDROCK_ENDPOINT")
+                .map(|u| normalize_bedrock_base_url(&u))
+                .unwrap_or_else(|| normalize_bedrock_base_url(&region));
+            return Some(NativeProviderConfig {
+                provider: LlmProvider::AwsBedrock,
+                base_url,
+                api_key,
+                model: pick_model("anthropic.claude-sonnet-4-20250514-v1:0"),
+            });
+        }
     }
 
     // Custom OpenAI-compatible endpoint (e.g., OpenRouter, vLLM, LiteLLM, local Ollama)
@@ -752,10 +904,28 @@ pub async fn run_native_job_with_mcp_and_env(
         || std::env::var("BURL_CONTAINER_EXEC_ENABLED")
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
+    let auto_spawn_enabled = extra_env
+        .get("BURL_AUTO_SPAWN_ENABLED")
+        .is_some_and(|v| v.trim() == "1")
+        || std::env::var("BURL_AUTO_SPAWN_ENABLED")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+    let slurm_tools_enabled = extra_env
+        .get("BURL_SLURM_TOOLS_ENABLED")
+        .is_some_and(|v| v.trim() == "1")
+        || std::env::var("BURL_SLURM_TOOLS_ENABLED")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
     let mut system_prompt =
         build_system_prompt(&workspace_dir, &routing, project_instructions.as_ref());
     if container_exec_enabled && !system_prompt.contains("Ephemeral Build/Test Containers:") {
         system_prompt.push_str(CONTAINER_EXEC_SYSTEM_HINT);
+    }
+    if auto_spawn_enabled && !system_prompt.contains("Auto-Create Child Jobs:") {
+        system_prompt.push_str(AUTO_SPAWN_SYSTEM_HINT);
+    }
+    if slurm_tools_enabled && !system_prompt.contains("SLURM HPC Cluster Testing:") {
+        system_prompt.push_str(SLURM_TOOLS_SYSTEM_HINT);
     }
     if mcp_manager.has_tools() {
         let mcp_list: Vec<String> = mcp_manager
@@ -782,6 +952,17 @@ pub async fn run_native_job_with_mcp_and_env(
     };
     if !container_exec_enabled {
         tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("run_in_container"));
+    }
+    if !auto_spawn_enabled {
+        tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("spawn_job"));
+    }
+    if !slurm_tools_enabled {
+        tools.retain(|t| {
+            !matches!(
+                t.get("name").and_then(Value::as_str),
+                Some("slurm_submit" | "slurm_status" | "slurm_logs" | "slurm_cancel")
+            )
+        });
     }
     if !orchestrated {
         tools.extend(mcp_manager.tool_definitions());
@@ -1322,6 +1503,7 @@ pub async fn run_native_job_with_mcp_and_env(
                     mcp_manager: &mcp_manager,
                     extra_env: &extra_env,
                     container_exec_enabled,
+                    slurm_tools_enabled,
                     project_instructions: project_instructions.as_ref(),
                     update_tx: &update_tx,
                     checkpoint: &mut checkpoint,
@@ -1684,6 +1866,15 @@ pub fn load_project_instructions(workspace_dir: &Path) -> Option<(String, String
 const CONTAINER_EXEC_SYSTEM_HINT: &str = "\n\nEphemeral Build/Test Containers: The control plane can spawn isolated toolchain Pods/containers \
              mounted on /workspace via `run_in_container` (presets: `rust`, `python`, `gcc`, `node`, `go`, or any OCI image). \
              Use `run_in_container` for Rust (`cargo build`/`cargo test`), Python (`pytest`/`python3`), or C/C++ (`gcc`/`cmake`/`make`) builds and tests.";
+
+const AUTO_SPAWN_SYSTEM_HINT: &str = "\n\nAuto-Create Child Jobs: This job has Auto-Create Jobs enabled. \
+             You may call `spawn_job` to queue independent follow-up or parallel child jobs when you identify substantial separate work (e.g. a distinct feature, refactor, or test suite) so work keeps moving automatically. \
+             Do NOT spawn child jobs for small steps you can finish directly in this run; always give each spawned job a clear, self-contained prompt.";
+
+const SLURM_TOOLS_SYSTEM_HINT: &str = "\n\nSLURM HPC Cluster Testing: A SLURM cluster connector is active for this workspace. \
+             Use `slurm_submit` to submit build/test/GPU/benchmark jobs to SLURM compute nodes (with `wait_secs` for inline waiting or `0` for async submission), \
+             `slurm_status` to monitor progress or wait for completion, `slurm_logs` to read stdout/stderr output and diagnose errors, and `slurm_cancel` to abort stuck jobs. \
+             Iterate cleanly: edit code -> `slurm_submit` -> inspect `slurm_logs` -> fix failures -> re-submit until tests pass.";
 
 const DEFAULT_PROMPT_STANDARD: &str = "\
 You are Burl, an autonomous software engineering agent operating inside an isolated workspace.
@@ -2890,6 +3081,7 @@ struct WorkerSubagentContext<'a> {
     mcp_manager: &'a McpClientManager,
     extra_env: &'a std::collections::HashMap<String, String>,
     container_exec_enabled: bool,
+    slurm_tools_enabled: bool,
     project_instructions: Option<&'a (String, String)>,
     update_tx: &'a mpsc::Sender<NativeRuntimeUpdate>,
     checkpoint: &'a mut NativeCheckpoint,
@@ -2958,6 +3150,9 @@ async fn run_worker_subagent(
     if ctx.container_exec_enabled {
         worker_system.push_str(CONTAINER_EXEC_SYSTEM_HINT);
     }
+    if ctx.slurm_tools_enabled {
+        worker_system.push_str(SLURM_TOOLS_SYSTEM_HINT);
+    }
     if let Some((source_file, body)) = ctx.project_instructions {
         worker_system.push_str(&format!(
             "\n\n## Project Instructions ({source_file})\n{body}"
@@ -2976,8 +3171,14 @@ async fn run_worker_subagent(
     worker_tools.retain(|t| {
         let name = t.get("name").and_then(Value::as_str);
         name != Some("spawn_subagent")
+            && name != Some("spawn_job")
             && name != Some("update_plan")
             && (ctx.container_exec_enabled || name != Some("run_in_container"))
+            && (ctx.slurm_tools_enabled
+                || !matches!(
+                    name,
+                    Some("slurm_submit" | "slurm_status" | "slurm_logs" | "slurm_cancel")
+                ))
     });
     worker_tools.extend(ctx.mcp_manager.tool_definitions());
 
@@ -3424,7 +3625,23 @@ async fn call_llm_with_routing<'a>(
                         )
                         .await
                     }
-                    LlmProvider::OpenAiCompatible | LlmProvider::Bifrost => {
+                    LlmProvider::AwsBedrock => {
+                        call_bedrock_converse(
+                            client,
+                            cfg,
+                            system_prompt,
+                            messages,
+                            tools,
+                            thinking_budget,
+                            delta_target,
+                        )
+                        .await
+                    }
+                    LlmProvider::OpenAiCompatible
+                    | LlmProvider::Bifrost
+                    | LlmProvider::Litellm
+                    | LlmProvider::AzureFoundry
+                    | LlmProvider::VertexAi => {
                         call_openai(
                             client,
                             cfg,
@@ -4017,7 +4234,18 @@ async fn call_openai(
         })
         .collect();
 
-    let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
+    let url = match config.provider {
+        LlmProvider::AzureFoundry => build_azure_chat_url(&config.base_url, &config.model),
+        LlmProvider::VertexAi => {
+            let norm = normalize_vertex_base_url(&config.base_url);
+            if norm.ends_with("/chat/completions") {
+                norm
+            } else {
+                format!("{}/chat/completions", norm.trim_end_matches('/'))
+            }
+        }
+        _ => format!("{}/chat/completions", config.base_url.trim_end_matches('/')),
+    };
     let want_stream = delta_ctx.is_some();
     let mut body = json!({
         "model": config.model,
@@ -4038,10 +4266,36 @@ async fn call_openai(
 
     let mut req = client.post(&url).json(&body);
     if !config.api_key.is_empty() {
-        if config.provider == LlmProvider::Bifrost {
-            req = req.header("x-bf-vk", &config.api_key);
-        } else {
-            req = req.bearer_auth(&config.api_key);
+        match config.provider {
+            LlmProvider::Bifrost => {
+                req = req.header("x-bf-vk", &config.api_key);
+            }
+            LlmProvider::AzureFoundry => {
+                if let Some(tok) = config
+                    .api_key
+                    .strip_prefix("bearer:")
+                    .or_else(|| config.api_key.strip_prefix("Bearer "))
+                {
+                    req = req.bearer_auth(tok.trim());
+                } else {
+                    req = req.header("api-key", &config.api_key);
+                }
+            }
+            LlmProvider::VertexAi => {
+                if config.api_key.starts_with("AIza") {
+                    req = req.header("x-goog-api-key", &config.api_key);
+                } else {
+                    let tok = config
+                        .api_key
+                        .strip_prefix("bearer:")
+                        .or_else(|| config.api_key.strip_prefix("Bearer "))
+                        .unwrap_or(&config.api_key);
+                    req = req.bearer_auth(tok.trim());
+                }
+            }
+            _ => {
+                req = req.bearer_auth(&config.api_key);
+            }
         }
     }
 
@@ -4065,6 +4319,564 @@ async fn call_openai(
         turn.output_tokens = estimate_turn_output_tokens(&turn);
     }
     Ok(turn)
+}
+
+// ---------------------------------------------------------------------------
+// Cloud LLM Providers: AWS Bedrock (Converse + SigV4), Azure AI Foundry, Vertex AI
+// ---------------------------------------------------------------------------
+
+fn detect_bedrock_env_credentials() -> Option<String> {
+    if let Some(tok) = env_non_empty("AWS_BEARER_TOKEN_BEDROCK") {
+        return Some(tok);
+    }
+    if let (Some(ak), Some(sk)) = (
+        env_non_empty("AWS_ACCESS_KEY_ID"),
+        env_non_empty("AWS_SECRET_ACCESS_KEY"),
+    ) {
+        if let Some(st) = env_non_empty("AWS_SESSION_TOKEN") {
+            return Some(format!("{ak}:{sk}:{st}"));
+        }
+        return Some(format!("{ak}:{sk}"));
+    }
+    None
+}
+
+fn detect_vertex_env_base_url() -> Option<String> {
+    if let Some(raw) = env_non_empty("VERTEX_AI_BASE_URL") {
+        return Some(normalize_vertex_base_url(&raw));
+    }
+    let project = env_non_empty("GOOGLE_CLOUD_PROJECT")?;
+    let location =
+        env_non_empty("GOOGLE_CLOUD_LOCATION").unwrap_or_else(|| "us-central1".to_string());
+    Some(normalize_vertex_base_url(&format!(
+        "projects/{project}/locations/{location}"
+    )))
+}
+
+/// Normalizes an AWS Bedrock runtime base URL or bare region name (e.g. `us-east-1`).
+pub fn normalize_bedrock_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://bedrock-runtime.us-east-1.amazonaws.com".to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://bedrock-runtime.{trimmed}.amazonaws.com")
+    }
+}
+
+/// Extracts the AWS region from a Bedrock endpoint URL (default `us-east-1`).
+pub fn extract_bedrock_region(base_url: &str) -> String {
+    let clean = base_url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(clean) {
+        if let Some(host) = parsed.host_str() {
+            let parts: Vec<&str> = host.split('.').collect();
+            if parts.len() >= 4
+                && (parts[0] == "bedrock-runtime" || parts[0] == "bedrock")
+                && parts[2] == "amazonaws"
+            {
+                return parts[1].to_string();
+            }
+        }
+    }
+    env_non_empty("AWS_BEDROCK_REGION")
+        .or_else(|| env_non_empty("AWS_REGION"))
+        .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|| "us-east-1".to_string())
+}
+
+/// Parses `ACCESS_KEY:SECRET_KEY[:SESSION_TOKEN]` into AWS SigV4 credentials.
+/// Returns `None` for Bedrock Bearer API keys (e.g. `ABSK...` or `bearer:...`).
+pub fn parse_aws_sigv4_credentials(api_key: &str) -> Option<(&str, &str, Option<&str>)> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("bearer:")
+        || trimmed.starts_with("Bearer ")
+        || trimmed.starts_with("ABSK")
+    {
+        return None;
+    }
+    let mut parts = trimmed.splitn(3, ':');
+    let ak = parts.next()?.trim();
+    let sk = parts.next()?.trim();
+    let st = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    if ak.is_empty() || sk.is_empty() {
+        return None;
+    }
+    Some((ak, sk, st))
+}
+
+/// Normalizes a Google Vertex AI OpenAI-compatible endpoint URL or `projects/<p>/locations/<l>` shorthand.
+pub fn normalize_vertex_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("projects/") {
+        let location = rest
+            .split('/')
+            .nth(2)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us-central1");
+        let host = if location.eq_ignore_ascii_case("global") {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{location}-aiplatform.googleapis.com")
+        };
+        return format!("https://{host}/v1beta1/{trimmed}/endpoints/openapi");
+    }
+    if trimmed.contains("/endpoints/openapi")
+        || trimmed.ends_with("/v1")
+        || trimmed.ends_with("/v1beta1")
+        || trimmed.ends_with("/chat/completions")
+    {
+        trimmed.to_string()
+    } else if trimmed.contains("/projects/") && trimmed.contains("/locations/") {
+        format!("{trimmed}/endpoints/openapi")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves the chat completions URL for Azure AI Foundry (`/openai/v1`, `/models`) or
+/// classic Azure OpenAI deployment URLs (`https://<res>.openai.azure.com`).
+pub fn build_azure_chat_url(base_url: &str, model: &str) -> String {
+    let trimmed = base_url.trim();
+    let (without_query, existing_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+        None => (trimmed.trim_end_matches('/'), None),
+    };
+    let api_version = env_non_empty("AZURE_OPENAI_API_VERSION")
+        .unwrap_or_else(|| "2024-10-21".to_string());
+
+    if without_query.ends_with("/chat/completions") {
+        return match existing_query {
+            Some(q) => format!("{without_query}?{q}"),
+            None => without_query.to_string(),
+        };
+    }
+    if without_query.ends_with("/openai/v1") || without_query.ends_with("/v1") {
+        return match existing_query {
+            Some(q) => format!("{without_query}/chat/completions?{q}"),
+            None => format!("{without_query}/chat/completions"),
+        };
+    }
+    if without_query.ends_with("/models") {
+        let q = existing_query
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "api-version=2024-05-01-preview".to_string());
+        return format!("{without_query}/chat/completions?{q}");
+    }
+    let encoded_deployment = aws_uri_encode(model, true);
+    let q = existing_query
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("api-version={api_version}"));
+    format!("{without_query}/openai/deployments/{encoded_deployment}/chat/completions?{q}")
+}
+
+fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.as_bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved || (!encode_slash && *b == b'/') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::sign(&k, data).as_ref().to_vec()
+}
+
+/// Computes AWS Signature Version 4 headers (`x-amz-date`, `x-amz-content-sha256`,
+/// optional `x-amz-security-token`, and `authorization`) for an HTTP request.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_sigv4(
+    method: &str,
+    url: &str,
+    region: &str,
+    service: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    payload: &[u8],
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let now = Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    sign_aws_sigv4_at(
+        method,
+        url,
+        region,
+        service,
+        access_key,
+        secret_key,
+        session_token,
+        payload,
+        &amz_date,
+        &date_stamp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_aws_sigv4_at(
+    method: &str,
+    url: &str,
+    region: &str,
+    service: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    payload: &[u8],
+    amz_date: &str,
+    date_stamp: &str,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid AWS URL '{url}': {e}"))?;
+    let host = match (parsed.host_str(), parsed.port()) {
+        (Some(h), Some(p)) => format!("{h}:{p}"),
+        (Some(h), None) => h.to_string(),
+        _ => return Err(format!("missing host in AWS URL '{url}'")),
+    };
+
+    let raw_path = parsed.path();
+    let canonical_uri = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        raw_path
+            .split('/')
+            .map(|seg| aws_uri_encode(&percent_decode_segment(seg), true))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+
+    let mut q_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (aws_uri_encode(&k, true), aws_uri_encode(&v, true)))
+        .collect();
+    q_pairs.sort();
+    let canonical_query = q_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let payload_hash = sha256_hex(payload);
+
+    let mut headers_to_sign: Vec<(&str, String)> = vec![
+        ("host", host),
+        ("x-amz-content-sha256", payload_hash.clone()),
+        ("x-amz-date", amz_date.to_string()),
+    ];
+    if let Some(st) = session_token.map(str::trim).filter(|s| !s.is_empty()) {
+        headers_to_sign.push(("x-amz-security-token", st.to_string()));
+    }
+    headers_to_sign.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_headers = headers_to_sign
+        .iter()
+        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        .collect::<String>();
+    let signed_headers = headers_to_sign
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_hash
+    );
+
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = burl_core::hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    let mut out: Vec<(String, String)> = headers_to_sign
+        .into_iter()
+        .filter(|(k, _)| *k != "host")
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    out.push(("authorization".to_string(), authorization));
+    Ok(out)
+}
+
+fn percent_decode_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Calls AWS Bedrock's native Converse API (`/model/{modelId}/converse`) with either
+/// Bedrock API Key Bearer authentication or AWS Signature Version 4 signing.
+async fn call_bedrock_converse(
+    client: &reqwest::Client,
+    config: &NativeProviderConfig,
+    system_prompt: &str,
+    messages: &[NativeMessage],
+    tools: &[Value],
+    thinking_token_budget: Option<u32>,
+    delta_ctx: Option<(&mpsc::Sender<NativeRuntimeUpdate>, &str)>,
+) -> std::result::Result<LlmTurnResponse, LlmCallError> {
+    let mut bedrock_messages: Vec<Value> = Vec::new();
+    let mut idx = 0;
+    while idx < messages.len() {
+        let msg = &messages[idx];
+        match msg.role.as_str() {
+            "tool" => {
+                let mut content_blocks = Vec::new();
+                while idx < messages.len() && messages[idx].role == "tool" {
+                    let tm = &messages[idx];
+                    content_blocks.push(json!({
+                        "toolResult": {
+                            "toolUseId": tm.tool_call_id.clone().unwrap_or_default(),
+                            "content": [{ "text": tm.text.clone().unwrap_or_default() }],
+                            "status": if tm.is_error { "error" } else { "success" },
+                        }
+                    }));
+                    idx += 1;
+                }
+                bedrock_messages.push(json!({
+                    "role": "user",
+                    "content": content_blocks,
+                }));
+            }
+            "assistant" => {
+                let mut content_blocks = Vec::new();
+                if let Some(ref text) = msg.text {
+                    if !text.is_empty() {
+                        content_blocks.push(json!({ "text": text }));
+                    }
+                }
+                for tc in &msg.tool_calls {
+                    let input_obj = if tc.input.is_object() {
+                        tc.input.clone()
+                    } else {
+                        json!({})
+                    };
+                    content_blocks.push(json!({
+                        "toolUse": {
+                            "toolUseId": tc.id,
+                            "name": tc.name,
+                            "input": input_obj,
+                        }
+                    }));
+                }
+                if content_blocks.is_empty() {
+                    content_blocks.push(json!({ "text": "" }));
+                }
+                bedrock_messages.push(json!({
+                    "role": "assistant",
+                    "content": content_blocks,
+                }));
+                idx += 1;
+            }
+            _ => {
+                bedrock_messages.push(json!({
+                    "role": "user",
+                    "content": [{ "text": msg.text.clone().unwrap_or_default() }],
+                }));
+                idx += 1;
+            }
+        }
+    }
+
+    let mut body = json!({
+        "system": [{ "text": system_prompt }],
+        "messages": bedrock_messages,
+        "inferenceConfig": {
+            "maxTokens": 8192
+        }
+    });
+
+    if !tools.is_empty() {
+        let tool_specs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "toolSpec": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "inputSchema": {
+                            "json": t["input_schema"]
+                        }
+                    }
+                })
+            })
+            .collect();
+        body["toolConfig"] = json!({ "tools": tool_specs });
+    }
+
+    if let Some(budget) = thinking_token_budget.filter(|&b| b >= 1024) {
+        if config.model.to_ascii_lowercase().contains("claude") {
+            let max_tokens = (budget + 8192).min(64_000);
+            body["inferenceConfig"]["maxTokens"] = json!(max_tokens);
+            body["additionalModelRequestFields"] = json!({
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+            });
+        }
+    }
+
+    let base = normalize_bedrock_base_url(&config.base_url);
+    let encoded_model = aws_uri_encode(&config.model, true);
+    let url = format!("{base}/model/{encoded_model}/converse");
+    let body_bytes = serde_json::to_vec(&body)
+        .map_err(|e| LlmCallError::NonRetryable(format!("Bedrock request encode failed: {e}")))?;
+
+    debug!(url = %url, model = %config.model, "calling AWS Bedrock Converse API");
+
+    let mut req = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(body_bytes.clone());
+
+    if let Some((ak, sk, st)) = parse_aws_sigv4_credentials(&config.api_key) {
+        let region = extract_bedrock_region(&base);
+        let sig_headers =
+            sign_aws_sigv4("POST", &url, &region, "bedrock", ak, sk, st, &body_bytes)
+                .map_err(LlmCallError::NonRetryable)?;
+        for (k, v) in sig_headers {
+            req = req.header(k, v);
+        }
+    } else if !config.api_key.trim().is_empty() {
+        let tok = config
+            .api_key
+            .trim()
+            .strip_prefix("bearer:")
+            .or_else(|| config.api_key.trim().strip_prefix("Bearer "))
+            .unwrap_or(config.api_key.trim());
+        req = req.bearer_auth(tok);
+    }
+
+    let (resp, _is_sse) = send_llm_request(req, "Bedrock", "AWS Bedrock Converse API error").await?;
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| LlmCallError::NonRetryable(format!("Bedrock response parse failed: {e}")))?;
+
+    let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(blocks) = payload
+        .pointer("/output/message/content")
+        .and_then(Value::as_array)
+    {
+        for block in blocks {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if !t.is_empty() {
+                    text_parts.push(t.to_string());
+                }
+            }
+            if let Some(rt) = block
+                .pointer("/reasoningContent/reasoningText/text")
+                .and_then(Value::as_str)
+            {
+                if !rt.trim().is_empty() {
+                    thinking_parts.push(rt.trim().to_string());
+                }
+            }
+            if let Some(tu) = block.get("toolUse") {
+                let id = tu
+                    .get("toolUseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bedrock-tool")
+                    .to_string();
+                let name = tu
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let input = tu.get("input").cloned().unwrap_or_else(|| json!({}));
+                if !name.is_empty() {
+                    tool_calls.push(NativeToolCall { id, name, input });
+                }
+            }
+        }
+    }
+
+    let text = if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join("\n"))
+    };
+    let thinking = if thinking_parts.is_empty() {
+        None
+    } else {
+        Some(thinking_parts.join("\n"))
+    };
+
+    let mut streamed_text_deltas = false;
+    if let (Some((tx, msg_id)), Some(ref full_text)) = (delta_ctx, &text) {
+        if !full_text.is_empty() {
+            let _ = tx
+                .send(NativeRuntimeUpdate::Event(EventPayload::AgentMessageDelta {
+                    message_id: Some(msg_id.to_string()),
+                    role: "assistant".to_string(),
+                    delta: full_text.clone(),
+                }))
+                .await;
+            streamed_text_deltas = true;
+        }
+    }
+
+    let input_tokens = payload
+        .pointer("/usage/inputTokens")
+        .and_then(json_u64)
+        .unwrap_or(0);
+    let output_tokens = payload
+        .pointer("/usage/outputTokens")
+        .and_then(json_u64)
+        .unwrap_or(0);
+
+    Ok(LlmTurnResponse {
+        text,
+        thinking,
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        streamed_text_deltas,
+        emitted_thinking: false,
+    })
 }
 
 fn json_u64(val: &Value) -> Option<u64> {
@@ -4789,6 +5601,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         }
     }
 
@@ -6241,5 +7060,115 @@ mod tests {
             ro_guard.record_turn(&r1, false),
             LoopGuardAction::Nudge(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn cloud_providers_url_normalization_sigv4_and_bedrock_converse_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(
+            normalize_bedrock_base_url("us-west-2"),
+            "https://bedrock-runtime.us-west-2.amazonaws.com"
+        );
+        assert_eq!(
+            extract_bedrock_region("https://bedrock-runtime.eu-central-1.amazonaws.com"),
+            "eu-central-1"
+        );
+        assert_eq!(
+            normalize_vertex_base_url("projects/my-proj/locations/us-central1"),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/us-central1/endpoints/openapi"
+        );
+        assert_eq!(
+            normalize_vertex_base_url("projects/my-proj/locations/global"),
+            "https://aiplatform.googleapis.com/v1beta1/projects/my-proj/locations/global/endpoints/openapi"
+        );
+        assert_eq!(
+            build_azure_chat_url("https://myres.services.ai.azure.com/openai/v1", "gpt-4o"),
+            "https://myres.services.ai.azure.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            build_azure_chat_url("https://myres.openai.azure.com", "my-deploy"),
+            "https://myres.openai.azure.com/openai/deployments/my-deploy/chat/completions?api-version=2024-10-21"
+        );
+        assert_eq!(
+            parse_aws_sigv4_credentials("AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY:sess123"),
+            Some((
+                "AKIAIOSFODNN7EXAMPLE",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                Some("sess123")
+            ))
+        );
+        assert_eq!(parse_aws_sigv4_credentials("ABSKbedrock-api-key-123"), None);
+
+        // Deterministic AWS SigV4 signature verification
+        let hdrs = sign_aws_sigv4_at(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4-20250514-v1%3A0/converse",
+            "us-east-1",
+            "bedrock",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            Some("TOKEN123"),
+            b"{\"messages\":[]}",
+            "20261229T050000Z",
+            "20261229",
+        )
+        .unwrap();
+        let auth = hdrs
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261229/us-east-1/bedrock/aws4_request"));
+        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+
+        // Live mock Bedrock Converse round-trip with SigV4 + toolUse response
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req_text.contains("/model/anthropic.claude-sonnet-4-20250514-v1%3A0/converse"),
+                "unexpected path:\n{req_text}"
+            );
+            let lower = req_text.to_ascii_lowercase();
+            assert!(lower.contains("authorization: aws4-hmac-sha256"), "{req_text}");
+            assert!(lower.contains("x-amz-date:"), "{req_text}");
+            let body = r#"{"output":{"message":{"role":"assistant","content":[{"text":"Done!"},{"toolUse":{"toolUseId":"tu_1","name":"read_file","input":{"path":"README.md"}}}]}},"usage":{"inputTokens":42,"outputTokens":17}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        burl_core::init_tls_provider();
+        let client = reqwest::Client::new();
+        let cfg = NativeProviderConfig {
+            provider: LlmProvider::AwsBedrock,
+            base_url: format!("http://{addr}"),
+            api_key: "AKIAEXAMPLE:SECRETEXAMPLE".into(),
+            model: "anthropic.claude-sonnet-4-20250514-v1:0".into(),
+        };
+        let turn = call_bedrock_converse(
+            &client,
+            &cfg,
+            "You are helpful.",
+            &[NativeMessage::user("hi")],
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bedrock converse failed: {}", e.message()));
+        server_task.await.unwrap();
+        assert_eq!(turn.text.as_deref(), Some("Done!"));
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "read_file");
+        assert_eq!(turn.input_tokens, 42);
+        assert_eq!(turn.output_tokens, 17);
     }
 }

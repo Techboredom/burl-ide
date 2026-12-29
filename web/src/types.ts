@@ -73,6 +73,13 @@ export interface Job {
   queue?: string | null;
   assigned_node_id?: string | null;
   assigned_node_name?: string | null;
+  auto_spawn_jobs?: boolean;
+  auto_spawn_max_depth?: number | null;
+  auto_spawn_max_children?: number | null;
+  parent_job_id?: string | null;
+  spawn_depth?: number;
+  applied_to_project_at?: string | null;
+  applied_commit_sha?: string | null;
 }
 
 export interface TurnCheckpointInfo {
@@ -124,6 +131,62 @@ export interface CreateJobRequest {
   task_id?: string;
   runner_tags?: string[];
   queue?: string;
+  auto_spawn_jobs?: boolean;
+  auto_spawn_max_depth?: number;
+  auto_spawn_max_children?: number;
+}
+
+export interface AutoSpawnConfig {
+  default_enabled: boolean;
+  default_max_depth: number;
+  default_max_children: number;
+  hard_max_depth: number;
+  hard_max_children: number;
+  auto_spawn_on_completion: boolean;
+  auto_spawn_next_project_task: boolean;
+  auto_commit_to_branch: boolean;
+}
+
+export type SlurmTransport = "local" | "ssh";
+
+export interface SlurmClusterConfigPublic {
+  enabled: boolean;
+  transport: SlurmTransport;
+  ssh_host?: string | null;
+  ssh_port: number;
+  ssh_user?: string | null;
+  has_ssh_private_key: boolean;
+  remote_workdir?: string | null;
+  partition?: string | null;
+  account?: string | null;
+  qos?: string | null;
+  time_limit?: string | null;
+  mem?: string | null;
+  cpus?: number | null;
+  gpus?: string | null;
+  gres?: string | null;
+  container_image?: string | null;
+  container_runtime?: string | null;
+  extra_sbatch_args: string[];
+  allowed_partitions: string[];
+  sbatch_bin: string;
+  squeue_bin: string;
+  sacct_bin: string;
+  scancel_bin: string;
+  sinfo_bin: string;
+}
+
+export interface UpsertSlurmClusterConfigRequest extends Omit<SlurmClusterConfigPublic, "has_ssh_private_key"> {
+  ssh_private_key?: string;
+  clear_ssh_private_key?: boolean;
+}
+
+export interface SlurmClusterTestResult {
+  ok: boolean;
+  transport: SlurmTransport;
+  version?: string | null;
+  partitions?: string | null;
+  error?: string | null;
 }
 
 export interface PlanEntry {
@@ -467,6 +530,10 @@ export type ModelProviderKind =
   | "lm-studio"
   | "vllm"
   | "bifrost"
+  | "litellm"
+  | "aws-bedrock"
+  | "azure-foundry"
+  | "vertex-ai"
   | "openai-compatible"
   | "anthropic";
 
@@ -873,6 +940,9 @@ export interface UserJobTemplate {
   orchestrator_thinking_token_budget?: number | null;
   system_prompt?: string | null;
   system_prompt_replace?: boolean;
+  auto_spawn_jobs?: boolean;
+  auto_spawn_max_depth?: number | null;
+  auto_spawn_max_children?: number | null;
   visibility: JobVisibility;
   created_at: string;
   updated_at: string;

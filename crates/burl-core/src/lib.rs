@@ -12,6 +12,7 @@ pub mod project;
 pub mod queue;
 pub mod runner;
 pub mod security;
+pub mod slurm;
 pub mod webpush;
 
 pub use analytics::{
@@ -34,10 +35,11 @@ pub use identity::{
     PresenceParticipant, Role, SessionRecord, User, UserJobTemplate,
 };
 pub use job::{
-    AgentKind, AgentPresetInfo, ApprovalDecisionRequest, ComparisonDetail,
+    AgentKind, AgentPresetInfo, ApprovalDecisionRequest, AutoSpawnConfig, ComparisonDetail,
     ComparisonVariantSpec, ComparisonVariantSummary, CreateComparisonRequest, CreateJobRequest,
     Job, JobComparison, JobStatus, JobVisibility, PromoteWinnerRequest, ResumeJobRequest,
-    RewindJobRequest, SteerJobRequest, TurnCheckpointInfo,
+    RewindJobRequest, SpawnChildJobRequest, SpawnChildJobResponse, SteerJobRequest,
+    TurnCheckpointInfo,
 };
 pub use layout::{
     ensure_private_dir, is_sensitive_home_credential_path, move_managed_dir,
@@ -71,10 +73,11 @@ pub use project::{
 };
 pub use queue::{JobQueueLimitsConfig, JobQueueStatus, QueueUsageSummary, UserQueueUsage};
 pub use runner::{
-    resolve_container_exec_image, resolve_docker_host_path, AuthTerminalSpec, ContainerExecResult,
+    detect_podman_runtime_mode, podman_global_args, resolve_container_exec_image,
+    resolve_container_host_path, resolve_docker_host_path, AuthTerminalSpec, ContainerExecResult,
     ContainerExecSpec, DetectedPort, ExecOutput, JobRunner, LaunchSpec, OutputChunk,
-    PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, RunSpec, RunningProcess,
-    WorkspaceHandle,
+    PodmanRuntimeMode, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, RunSpec,
+    RunningProcess, WorkspaceHandle,
 };
 pub use security::{
     constant_time_eq, csv_escape_safe, hex_encode, is_allowed_launch_env, is_blocked_child_env,
@@ -84,6 +87,11 @@ pub use security::{
     scrub_std_command_env, shell_single_quote, validate_auth_subpath,
     validate_container_image_ref, validate_env_key, validate_git_ref_name, validate_model_name,
     CONTROL_PLANE_SECRET_ENVS, DANGEROUS_CHILD_ENV_VARS,
+};
+pub use slurm::{
+    classify_slurm_state, validate_slurm_job_id, validate_slurm_value, SlurmClusterConfigPublic,
+    SlurmClusterTestResult, SlurmJobLogsResponse, SlurmSubmitRequest, SlurmSubmittedJobInfo,
+    SlurmTransport, UpsertSlurmClusterConfigRequest,
 };
 pub use webpush::{
     CreatePushSubscriptionRequest, PushSubscriptionKeys, PushSubscriptionPublic,

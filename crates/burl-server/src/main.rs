@@ -23,6 +23,8 @@ mod redact;
 mod repos;
 mod scheduler;
 mod settings;
+mod slurm_cluster;
+mod suggested_actions;
 mod tls;
 mod webpush;
 mod worker;
@@ -59,6 +61,7 @@ use burl_runner_k8s::{K8sPodRunner, K8sRunnerConfig};
 use burl_runner_local::{
     LocalSandboxConfig, LocalSandboxLimits, LocalSandboxMode, LocalWorktreeRunner,
 };
+use burl_runner_slurm::{SlurmJobRunner, SlurmRunnerConfig};
 use burl_store::JobStore;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
@@ -88,7 +91,7 @@ enum Commands {
     /// Start the Burl server and embedded web UI
     Serve(Box<ServeArgs>),
     /// Launch a new agentic coding job on a Burl server
-    Run(cli::RunArgs),
+    Run(Box<cli::RunArgs>),
     /// List jobs on a Burl server
     #[command(alias = "list")]
     Ls(cli::LsArgs),
@@ -101,6 +104,10 @@ enum Commands {
     /// Spawn an ephemeral toolchain build/test container mounted on the current job's /workspace
     #[command(alias = "sandbox")]
     ContainerRun(cli::ContainerRunArgs),
+    /// Spawn a follow-up or parallel child job from inside an active Burl job (requires Auto-Create Jobs)
+    SpawnJob(cli::SpawnJobArgs),
+    /// Submit, monitor, inspect logs, or cancel test/compute jobs on a configured SLURM HPC cluster
+    Slurm(cli::SlurmArgs),
     /// Run a headless Native Rust Agent worker connected to a Burl control plane (used inside K8s Pods and Docker/Podman containers)
     Worker(worker::WorkerArgs),
     /// Run a remote Burl compute node daemon that connects outbound to a Burl control plane and executes jobs
@@ -115,6 +122,7 @@ enum RunnerMode {
     Podman,
     Nodes,
     K8s,
+    Slurm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -166,7 +174,7 @@ struct ServeArgs {
     #[arg(long, env = "BURL_DATABASE_URL")]
     database_url: Option<String>,
 
-    /// Execution runner backend: `local` (git worktrees), `container` (OCI containers via auto-detected Docker/Podman; `docker`/`podman` aliases also accepted), `nodes` (remote compute node fleet), or `k8s` (Kubernetes Pods)
+    /// Execution runner backend: `local` (git worktrees), `container` (OCI containers via auto-detected Docker/Podman; `docker`/`podman` aliases also accepted), `nodes` (remote compute node fleet), `k8s` (Kubernetes Pods), or `slurm` (HPC SLURM cluster)
     #[arg(long, env = "BURL_RUNNER", value_enum, default_value_t = RunnerMode::Local)]
     runner: RunnerMode,
 
@@ -440,6 +448,71 @@ struct ServeArgs {
     /// Memory limit per agent Pod
     #[arg(long, env = "BURL_K8S_MEMORY_LIMIT", default_value = "4Gi")]
     k8s_memory_limit: String,
+
+    // --- SLURM HPC Runner options (`--runner slurm`) ---
+    /// Optional SLURM partition (`--partition`)
+    #[arg(long, env = "BURL_SLURM_PARTITION")]
+    slurm_partition: Option<String>,
+
+    /// Optional SLURM account (`--account`)
+    #[arg(long, env = "BURL_SLURM_ACCOUNT")]
+    slurm_account: Option<String>,
+
+    /// Optional SLURM QoS (`--qos`)
+    #[arg(long, env = "BURL_SLURM_QOS")]
+    slurm_qos: Option<String>,
+
+    /// Optional SLURM wall-clock time limit (`--time`, e.g. `02:00:00`)
+    #[arg(long, env = "BURL_SLURM_TIME_LIMIT")]
+    slurm_time_limit: Option<String>,
+
+    /// Optional SLURM memory request (`--mem`, e.g. `8G`, `16384M`)
+    #[arg(long, env = "BURL_SLURM_MEM")]
+    slurm_mem: Option<String>,
+
+    /// Optional SLURM CPUs per task (`--cpus-per-task`)
+    #[arg(long, env = "BURL_SLURM_CPUS")]
+    slurm_cpus: Option<u32>,
+
+    /// Optional SLURM GPU specification (`--gpus`, e.g. `1` or `a100:1`)
+    #[arg(long, env = "BURL_SLURM_GPUS")]
+    slurm_gpus: Option<String>,
+
+    /// Optional SLURM generic resource request (`--gres`, e.g. `gpu:1`)
+    #[arg(long, env = "BURL_SLURM_GRES")]
+    slurm_gres: Option<String>,
+
+    /// Optional Apptainer/Singularity container image (`.sif` or `docker://...`) for SLURM jobs
+    #[arg(long, env = "BURL_SLURM_CONTAINER_IMAGE")]
+    slurm_container_image: Option<String>,
+
+    /// HPC container CLI for `--slurm-container-image` (`apptainer`, `singularity`, or `none`)
+    #[arg(long, env = "BURL_SLURM_CONTAINER_RUNTIME")]
+    slurm_container_runtime: Option<String>,
+
+    /// Extra `sbatch` arguments (repeatable or comma-separated, e.g. `--slurm-sbatch-arg=--constraint=nvme`)
+    #[arg(long, env = "BURL_SLURM_SBATCH_ARGS", value_delimiter = ',')]
+    slurm_sbatch_arg: Vec<String>,
+
+    /// Optional shared filesystem directory for SLURM worktrees & `.burl-slurm/` state (defaults to `<data-dir>/worktrees`)
+    #[arg(long, env = "BURL_SLURM_SHARED_DIR")]
+    slurm_shared_dir: Option<PathBuf>,
+
+    /// Override `sbatch` binary path
+    #[arg(long, env = "BURL_SLURM_SBATCH_BIN", default_value = "sbatch")]
+    slurm_sbatch_bin: String,
+
+    /// Override `squeue` binary path
+    #[arg(long, env = "BURL_SLURM_SQUEUE_BIN", default_value = "squeue")]
+    slurm_squeue_bin: String,
+
+    /// Override `sacct` binary path
+    #[arg(long, env = "BURL_SLURM_SACCT_BIN", default_value = "sacct")]
+    slurm_sacct_bin: String,
+
+    /// Override `scancel` binary path
+    #[arg(long, env = "BURL_SLURM_SCANCEL_BIN", default_value = "scancel")]
+    slurm_scancel_bin: String,
 
     /// Internal control-plane URL reachable by containerized `burl worker` Pods and remote compute nodes
     /// (defaults to `BURL_PUBLIC_URL` when set, or `http://127.0.0.1:<port>` locally; same-host local
@@ -789,12 +862,14 @@ async fn main() -> Result<()> {
     burl_core::init_tls_provider();
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::Run(a)) => cli::cmd_run(a).await,
+        Some(Commands::Run(a)) => cli::cmd_run(*a).await,
         Some(Commands::Ls(a)) => cli::cmd_ls(a).await,
         Some(Commands::Logs(a)) => cli::cmd_logs(a).await,
         Some(Commands::Cancel(a)) => cli::cmd_cancel(a).await,
         Some(Commands::Attach(a)) => cli::cmd_attach(a).await,
         Some(Commands::ContainerRun(a)) => cli::cmd_container_run(a).await,
+        Some(Commands::SpawnJob(a)) => cli::cmd_spawn_job(a).await,
+        Some(Commands::Slurm(a)) => cli::cmd_slurm(a).await,
         Some(Commands::Worker(a)) => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -1434,6 +1509,46 @@ async fn run_server(args: ServeArgs) -> Result<()> {
                 runner_name: "k8s-pod",
             }
         }
+        RunnerMode::Slurm => {
+            let shared_root = args
+                .slurm_shared_dir
+                .clone()
+                .unwrap_or_else(|| layout.worktrees_dir().to_path_buf());
+            let cfg = SlurmRunnerConfig {
+                worktree_root: shared_root.clone(),
+                partition: args.slurm_partition.clone(),
+                account: args.slurm_account.clone(),
+                qos: args.slurm_qos.clone(),
+                time_limit: args.slurm_time_limit.clone(),
+                memory: args.slurm_mem.clone(),
+                cpus: args.slurm_cpus,
+                gpus: args.slurm_gpus.clone(),
+                gres: args.slurm_gres.clone(),
+                container_image: args.slurm_container_image.clone(),
+                container_runtime: args.slurm_container_runtime.clone(),
+                extra_sbatch_args: args.slurm_sbatch_arg.clone(),
+                sbatch_bin: args.slurm_sbatch_bin.clone(),
+                squeue_bin: args.slurm_squeue_bin.clone(),
+                sacct_bin: args.slurm_sacct_bin.clone(),
+                scancel_bin: args.slurm_scancel_bin.clone(),
+                poll_interval_secs: 2,
+            };
+            let sr = Arc::new(SlurmJobRunner::new(cfg)?);
+            let slurm_ver = sr.verify_cli().await?;
+            let lr = sr.local_worktrees();
+            info!(
+                slurm_version = %slurm_ver,
+                shared_dir = %shared_root.display(),
+                partition = ?args.slurm_partition,
+                "initializing SLURM HPC runner"
+            );
+            InitializedRunner {
+                runner: Some(Arc::clone(&sr) as Arc<dyn JobRunner>),
+                local_runner: Some(lr),
+                container_runner: None,
+                runner_name: "slurm",
+            }
+        }
     };
 
     let provider_auth = ProviderAuthService::new(
@@ -1569,10 +1684,37 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         RunnerMode::Local
         | RunnerMode::Container
         | RunnerMode::Docker
-        | RunnerMode::Podman => {
+        | RunnerMode::Podman
+        | RunnerMode::Slurm => {
             HybridFleetRunner::new(Arc::clone(&node_fleet), base_runner, false)
         }
     };
+
+    let slurm_cli_defaults = crate::settings::ResolvedSlurmClusterConfig {
+        public: burl_core::SlurmClusterConfigPublic {
+            enabled: args.runner == RunnerMode::Slurm,
+            transport: burl_core::SlurmTransport::Local,
+            partition: args.slurm_partition.clone(),
+            account: args.slurm_account.clone(),
+            qos: args.slurm_qos.clone(),
+            time_limit: args.slurm_time_limit.clone(),
+            mem: args.slurm_mem.clone(),
+            cpus: args.slurm_cpus,
+            gpus: args.slurm_gpus.clone(),
+            gres: args.slurm_gres.clone(),
+            container_image: args.slurm_container_image.clone(),
+            container_runtime: args.slurm_container_runtime.clone(),
+            extra_sbatch_args: args.slurm_sbatch_arg.clone(),
+            sbatch_bin: args.slurm_sbatch_bin.clone(),
+            squeue_bin: args.slurm_squeue_bin.clone(),
+            sacct_bin: args.slurm_sacct_bin.clone(),
+            scancel_bin: args.slurm_scancel_bin.clone(),
+            ..Default::default()
+        },
+        ssh_private_key_pem: None,
+    };
+    let slurm_cluster =
+        crate::slurm_cluster::SlurmClusterService::new(Arc::clone(&settings), slurm_cli_defaults);
 
     let manager = JobManager::new(
         store.clone(),
@@ -1610,6 +1752,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
             local_control_plane_url,
             worker_tls,
             node_fleet: Some(Arc::clone(&node_fleet)),
+            slurm_cluster: Arc::clone(&slurm_cluster),
         },
     );
 
@@ -1725,6 +1868,7 @@ async fn run_server(args: ServeArgs) -> Result<()> {
         lsp_semaphore,
         webpush,
         node_fleet,
+        slurm_cluster,
         layout: Arc::clone(&layout),
         multi_user_mode,
         default_visibility,

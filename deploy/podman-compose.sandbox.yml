@@ -1,0 +1,49 @@
+# Opt-in Podman Compose overlay enabling rootless Podman-ception (ephemeral build/test
+# containers via `run_in_container` / `burl container-run` or `--runner podman`) inside a
+# Podman-hosted Burl container.
+#
+# Mode A — Rootless host Podman socket (recommended, sibling containers, zero nested userns):
+#   systemctl --user enable --now podman.socket
+#   BURL_HOST_DATA_DIR="$PWD/.burl-data" \
+#   BURL_HOST_REPO="$PWD" \
+#   PODMAN_SOCK="${XDG_RUNTIME_DIR}/podman/podman.sock" \
+#     podman compose -f deploy/docker-compose.yml -f deploy/podman-compose.sandbox.yml up -d
+#
+# Mode B — True Nested Podman-in-Podman (no host socket required):
+#   Build with `deploy/Dockerfile.podman`, enable `/dev/fuse`, and set `BURL_PODMAN_NESTED=true`
+#   (see the `burl-nested` profile below).
+
+services:
+  burl:
+    security_opt:
+      - label=disable
+    environment:
+      BURL_CONTAINER_BIN: podman
+      CONTAINER_HOST: unix:///run/podman/podman.sock
+      BURL_PODMAN_HOST_DATA_DIR: ${BURL_HOST_DATA_DIR:?Set BURL_HOST_DATA_DIR to an absolute host path (e.g. $PWD/.burl-data)}
+      BURL_PODMAN_HOST_WORKSPACE_DIR: ${BURL_HOST_REPO:?Set BURL_HOST_REPO to an absolute host path (e.g. $PWD)}
+      BURL_CONTAINER_SELINUX_RELABEL: ${BURL_CONTAINER_SELINUX_RELABEL:-z}
+    volumes:
+      - ${PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock
+      - ${BURL_HOST_DATA_DIR:?Set BURL_HOST_DATA_DIR to an absolute host path}:/data:z
+      - ${BURL_HOST_REPO:?Set BURL_HOST_REPO to an absolute host path}:/workspace:z
+
+  burl-nested:
+    profiles: ["nested"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.podman
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - label=disable
+    ports:
+      - "3080:3080"
+    environment:
+      BURL_PODMAN_NESTED: "true"
+      BURL_PODMAN_STORAGE_DRIVER: ${BURL_PODMAN_STORAGE_DRIVER:-overlay}
+      BURL_CONTAINER_BIN: podman
+      BURL_DATA_DIR: /data
+    volumes:
+      - ${BURL_HOST_DATA_DIR:-./.burl-data}:/data:z
+      - ${BURL_HOST_REPO:-.}:/workspace:z

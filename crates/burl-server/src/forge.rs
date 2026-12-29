@@ -945,6 +945,9 @@ impl ForgeService {
             task_id: None,
             runner_tags: Vec::new(),
             queue: None,
+            auto_spawn_jobs: None,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
         };
 
         let job = self.jobs.create_and_start_job(req, &actor).await?;

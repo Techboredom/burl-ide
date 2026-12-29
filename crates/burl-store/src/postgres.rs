@@ -343,7 +343,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
@@ -351,7 +353,8 @@ impl PostgresStore {
                 $16, $17, $18, $19, $20,
                 $21, $22, $23, $24, $25,
                 $26, $27, $28, $29, $30,
-                $31, $32, $33, $34, $35, $36, $37, $38, $39, $40
+                $31, $32, $33, $34, $35, $36, $37, $38, $39, $40,
+                $41, $42, $43, $44, $45, $46, $47
             )
             "#,
         )
@@ -395,6 +398,13 @@ impl PostgresStore {
         .bind(&job.queue)
         .bind(job.assigned_node_id.map(|u| u.to_string()))
         .bind(&job.assigned_node_name)
+        .bind(job.auto_spawn_jobs)
+        .bind(job.auto_spawn_max_depth.map(|v| v as i32))
+        .bind(job.auto_spawn_max_children.map(|v| v as i32))
+        .bind(job.parent_job_id.map(|u| u.to_string()))
+        .bind(job.spawn_depth as i32)
+        .bind(job.applied_to_project_at.map(|t| t.to_rfc3339()))
+        .bind(&job.applied_commit_sha)
         .execute(&self.pool)
         .await
         .map_err(|e| BurlError::Store(format!("postgres create_job failed: {e}")))?;
@@ -417,7 +427,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE id = $1
             "#,
@@ -443,7 +455,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             ORDER BY created_at DESC
             "#,
@@ -468,7 +482,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE comparison_id = $1
             ORDER BY created_at ASC
@@ -495,7 +511,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE project_id = $1
             ORDER BY created_at DESC
@@ -522,7 +540,9 @@ impl PostgresStore {
                 orchestrator_model, orchestrator_thinking_token_budget,
                 system_prompt, system_prompt_replace,
                 created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
-                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
             FROM jobs
             WHERE task_id = $1
             ORDER BY created_at DESC
@@ -534,6 +554,68 @@ impl PostgresStore {
         .map_err(|e| BurlError::Store(format!("postgres list_jobs_for_task failed: {e}")))?;
 
         rows.into_iter().map(pg_row_to_job).collect()
+    }
+
+    pub async fn count_child_jobs(&self, parent_job_id: Uuid) -> Result<u64> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM jobs WHERE parent_job_id = $1")
+                .bind(parent_job_id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| BurlError::Store(format!("postgres count_child_jobs failed: {e}")))?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub async fn list_child_jobs(&self, parent_job_id: Uuid) -> Result<Vec<Job>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, title, prompt, agent, repo_path, base_branch,
+                worktree_branch, workspace_path, command_override, model,
+                status, exit_code, error_message, created_at, started_at,
+                finished_at, last_seq, turns, input_tokens, output_tokens,
+                estimated_cost_usd, (checkpoint_json IS NOT NULL) AS has_checkpoint,
+                require_approval, max_turns, max_cost_usd, thinking_token_budget,
+                orchestrator_model, orchestrator_thinking_token_budget,
+                system_prompt, system_prompt_replace,
+                created_by, created_by_name, visibility, runtime_plugin_id, comparison_id,
+                project_id, task_id, runner_tags_json, queue, assigned_node_id, assigned_node_name,
+                auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children, parent_job_id, spawn_depth,
+                applied_to_project_at, applied_commit_sha
+            FROM jobs
+            WHERE parent_job_id = $1
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(parent_job_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres list_child_jobs failed: {e}")))?;
+
+        rows.into_iter().map(pg_row_to_job).collect()
+    }
+
+    pub async fn mark_job_applied_to_project(
+        &self,
+        job_id: Uuid,
+        applied_at: DateTime<Utc>,
+        commit_sha: Option<&str>,
+    ) -> Result<Option<Job>> {
+        sqlx::query(
+            "UPDATE jobs SET applied_to_project_at = $2, applied_commit_sha = $3 WHERE id = $1",
+        )
+        .bind(job_id.to_string())
+        .bind(applied_at.to_rfc3339())
+        .bind(commit_sha)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| BurlError::Store(format!("postgres mark_job_applied_to_project failed: {e}")))?;
+        let updated = self.get_job(job_id).await?;
+        if updated.is_some() {
+            self.notify_dashboard(DashboardNotifyKind::JobUpdated, job_id)
+                .await;
+        }
+        Ok(updated)
     }
 
     pub async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot> {
@@ -1082,6 +1164,34 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
     let system_prompt_replace: bool = row
         .try_get::<bool, _>("system_prompt_replace")
         .unwrap_or(false);
+    let auto_spawn_jobs: bool = row
+        .try_get::<bool, _>("auto_spawn_jobs")
+        .unwrap_or(false);
+    let auto_spawn_max_depth: Option<i32> = row
+        .try_get::<Option<i32>, _>("auto_spawn_max_depth")
+        .ok()
+        .flatten();
+    let auto_spawn_max_children: Option<i32> = row
+        .try_get::<Option<i32>, _>("auto_spawn_max_children")
+        .ok()
+        .flatten();
+    let parent_job_id = row
+        .try_get::<Option<String>, _>("parent_job_id")
+        .ok()
+        .flatten()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+    let spawn_depth: i32 = row.try_get::<i32, _>("spawn_depth").unwrap_or(0);
+    let applied_to_project_at = row
+        .try_get::<Option<String>, _>("applied_to_project_at")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(parse_dt)
+        .transpose()?;
+    let applied_commit_sha: Option<String> = row
+        .try_get::<Option<String>, _>("applied_commit_sha")
+        .ok()
+        .flatten();
 
     Ok(Job {
         id: Uuid::parse_str(&id_str)
@@ -1164,6 +1274,13 @@ fn pg_row_to_job(row: PgRow) -> Result<Job> {
             .try_get::<Option<String>, _>("assigned_node_name")
             .ok()
             .flatten(),
+        auto_spawn_jobs,
+        auto_spawn_max_depth: auto_spawn_max_depth.and_then(|v| u32::try_from(v).ok()),
+        auto_spawn_max_children: auto_spawn_max_children.and_then(|v| u32::try_from(v).ok()),
+        parent_job_id,
+        spawn_depth: spawn_depth.max(0) as u32,
+        applied_to_project_at,
+        applied_commit_sha,
     })
 }
 

@@ -5,6 +5,7 @@ import {
   FolderGit2,
   FolderKanban,
   GitBranchPlus,
+  GitFork,
   Globe,
   Loader2,
   Lock,
@@ -20,6 +21,7 @@ import { api } from "../api";
 import type {
   AgentKind,
   AgentPresetInfo,
+  AutoSpawnConfig,
   CreateJobRequest,
   DiscoveredModel,
   GitCredentialPublic,
@@ -99,6 +101,11 @@ export function NewJobModal({
   const [nativePromptDefaults, setNativePromptDefaults] =
     useState<NativeSystemPromptDefaults | null>(null);
   const [requireApproval, setRequireApproval] = useState(false);
+  const [autoSpawnJobs, setAutoSpawnJobs] = useState(false);
+  const [autoSpawnMaxDepth, setAutoSpawnMaxDepth] = useState("");
+  const [autoSpawnMaxChildren, setAutoSpawnMaxChildren] = useState("");
+  const [autoSpawnDefaults, setAutoSpawnDefaults] = useState<AutoSpawnConfig | null>(null);
+  const autoSpawnTouchedRef = useRef(false);
   const [visibility, setVisibility] = useState<JobVisibility>(defaultVisibility);
   const [runnerTagsRaw, setRunnerTagsRaw] = useState("");
   const [queueName, setQueueName] = useState("");
@@ -150,6 +157,18 @@ export function NewJobModal({
     setSystemPromptReplace(Boolean(tpl.system_prompt_replace));
     setSystemPromptOpen(Boolean(tpl.system_prompt?.trim()));
     setRequireApproval(Boolean(tpl.require_approval));
+    autoSpawnTouchedRef.current = true;
+    setAutoSpawnJobs(Boolean(tpl.auto_spawn_jobs));
+    setAutoSpawnMaxDepth(
+      tpl.auto_spawn_max_depth !== undefined && tpl.auto_spawn_max_depth !== null
+        ? String(tpl.auto_spawn_max_depth)
+        : ""
+    );
+    setAutoSpawnMaxChildren(
+      tpl.auto_spawn_max_children !== undefined && tpl.auto_spawn_max_children !== null
+        ? String(tpl.auto_spawn_max_children)
+        : ""
+    );
     setVisibility(tpl.visibility ?? "shared");
   };
 
@@ -202,6 +221,10 @@ export function NewJobModal({
       setSystemPromptReplace(false);
       setSystemPromptOpen(false);
       setRequireApproval(false);
+      autoSpawnTouchedRef.current = false;
+      setAutoSpawnJobs(Boolean(autoSpawnDefaults?.default_enabled));
+      setAutoSpawnMaxDepth("");
+      setAutoSpawnMaxChildren("");
       setVisibility("shared");
       setRunnerTagsRaw("");
       setQueueName("");
@@ -289,6 +312,23 @@ export function NewJobModal({
       setSystemPrompt(initialDraft.systemPrompt ?? "");
       setSystemPromptReplace(Boolean(initialDraft.systemPromptReplace));
       setSystemPromptOpen(Boolean(initialDraft.systemPrompt?.trim()));
+      autoSpawnTouchedRef.current = initialDraft.autoSpawnJobs !== undefined;
+      setAutoSpawnJobs(
+        initialDraft.autoSpawnJobs !== undefined
+          ? Boolean(initialDraft.autoSpawnJobs)
+          : Boolean(autoSpawnDefaults?.default_enabled)
+      );
+      setAutoSpawnMaxDepth(
+        initialDraft.autoSpawnMaxDepth !== undefined && initialDraft.autoSpawnMaxDepth !== null
+          ? String(initialDraft.autoSpawnMaxDepth)
+          : ""
+      );
+      setAutoSpawnMaxChildren(
+        initialDraft.autoSpawnMaxChildren !== undefined &&
+          initialDraft.autoSpawnMaxChildren !== null
+          ? String(initialDraft.autoSpawnMaxChildren)
+          : ""
+      );
       setRunnerTagsRaw((initialDraft.runnerTags ?? []).join(", "));
       setQueueName(initialDraft.queueName ?? "");
       setError(null);
@@ -334,7 +374,8 @@ export function NewJobModal({
       api.listRunnerNodes().catch(() => []),
       api.listRuntimes().catch(() => []),
       api.agentsWithDefaults().catch(() => null),
-    ]).then(([repoList, modelList, credList, nodeList, runtimeList, agentsInfo]) => {
+      api.getAutoSpawnSettings().catch(() => null),
+    ]).then(([repoList, modelList, credList, nodeList, runtimeList, agentsInfo, autoSpawnRes]) => {
       if (cancelled) return;
       setRepos(repoList);
       setDiscoveredModels(modelList);
@@ -347,6 +388,11 @@ export function NewJobModal({
         nativeRuntime?.orchestrator_thinking_token_budget ?? null
       );
       setNativePromptDefaults(agentsInfo?.native_system_prompt ?? null);
+      const asCfg = autoSpawnRes?.config ?? null;
+      setAutoSpawnDefaults(asCfg);
+      if (asCfg && !autoSpawnTouchedRef.current && !initialTemplate && !initialDraft) {
+        setAutoSpawnJobs(Boolean(asCfg.default_enabled));
+      }
     });
     return () => {
       cancelled = true;
@@ -443,6 +489,13 @@ export function NewJobModal({
         agent === "native" && systemPrompt.trim() ? systemPrompt.trim() : undefined,
       system_prompt_replace:
         agent === "native" && systemPrompt.trim() ? systemPromptReplace : false,
+      auto_spawn_jobs: autoSpawnJobs,
+      auto_spawn_max_depth: autoSpawnMaxDepth.trim()
+        ? Number.parseInt(autoSpawnMaxDepth.trim(), 10)
+        : undefined,
+      auto_spawn_max_children: autoSpawnMaxChildren.trim()
+        ? Number.parseInt(autoSpawnMaxChildren.trim(), 10)
+        : undefined,
       require_approval: supportsHitl ? requireApproval : false,
       visibility,
     });
@@ -499,6 +552,28 @@ export function NewJobModal({
       .map((t) => t.trim().toLowerCase())
       .filter((t, idx, arr) => t.length > 0 && arr.indexOf(t) === idx);
 
+    const parsedAutoSpawnDepth = autoSpawnMaxDepth.trim()
+      ? Number.parseInt(autoSpawnMaxDepth.trim(), 10)
+      : undefined;
+    if (
+      parsedAutoSpawnDepth !== undefined &&
+      (!Number.isFinite(parsedAutoSpawnDepth) || parsedAutoSpawnDepth < 0)
+    ) {
+      setError("Auto-Create Max Depth must be a non-negative integer.");
+      return;
+    }
+
+    const parsedAutoSpawnChildren = autoSpawnMaxChildren.trim()
+      ? Number.parseInt(autoSpawnMaxChildren.trim(), 10)
+      : undefined;
+    if (
+      parsedAutoSpawnChildren !== undefined &&
+      (!Number.isFinite(parsedAutoSpawnChildren) || parsedAutoSpawnChildren <= 0)
+    ) {
+      setError("Auto-Create Max Children must be a positive integer.");
+      return;
+    }
+
     const omitDefaultRepoPath =
       !projectId &&
       !repoPathTouchedRef.current &&
@@ -534,6 +609,9 @@ export function NewJobModal({
         task_id: projectId && taskId ? taskId : undefined,
         runner_tags: parsedRunnerTags.length > 0 ? parsedRunnerTags : undefined,
         queue: queueName.trim() ? queueName.trim().toLowerCase() : undefined,
+        auto_spawn_jobs: autoSpawnJobs,
+        auto_spawn_max_depth: autoSpawnJobs ? parsedAutoSpawnDepth : undefined,
+        auto_spawn_max_children: autoSpawnJobs ? parsedAutoSpawnChildren : undefined,
       });
       setTitle("");
       setPrompt("");
@@ -1485,6 +1563,68 @@ export function NewJobModal({
               </div>
             </label>
           )}
+
+          {/* Auto-Create / Autonomous Job Spawning */}
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
+            <label className="flex cursor-pointer items-start gap-3">
+              <input
+                type="checkbox"
+                checked={autoSpawnJobs}
+                onChange={(e) => {
+                  autoSpawnTouchedRef.current = true;
+                  setAutoSpawnJobs(e.target.checked);
+                }}
+                className="mt-0.5 h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-zinc-200">
+                  <GitFork className="h-3.5 w-3.5 text-emerald-400" />
+                  Auto-create follow-up &amp; child jobs
+                  <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+                    depth cap {autoSpawnDefaults?.default_max_depth ?? 2} · max{" "}
+                    {autoSpawnDefaults?.default_max_children ?? 3} children
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  Lets the agent spawn child jobs while running (<code>spawn_job</code> /{" "}
+                  <code>burl spawn-job</code>) and automatically launches Suggested Actions or the
+                  next Todo Project task when this job succeeds.
+                </p>
+              </div>
+            </label>
+            {autoSpawnJobs && (
+              <div className="mt-2.5 grid grid-cols-2 gap-2.5 border-t border-zinc-800/80 pt-2.5 pl-7">
+                <label className="space-y-1 text-[11px] text-zinc-400">
+                  <span>
+                    Max Spawn Depth (max {autoSpawnDefaults?.hard_max_depth ?? 5})
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={autoSpawnDefaults?.hard_max_depth ?? 5}
+                    value={autoSpawnMaxDepth}
+                    onChange={(e) => setAutoSpawnMaxDepth(e.target.value)}
+                    placeholder={`Default (${autoSpawnDefaults?.default_max_depth ?? 2})`}
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/70 focus:outline-none"
+                  />
+                </label>
+                <label className="space-y-1 text-[11px] text-zinc-400">
+                  <span>
+                    Max Children / Job (max {autoSpawnDefaults?.hard_max_children ?? 10})
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={autoSpawnDefaults?.hard_max_children ?? 10}
+                    value={autoSpawnMaxChildren}
+                    onChange={(e) => setAutoSpawnMaxChildren(e.target.value)}
+                    placeholder={`Default (${autoSpawnDefaults?.default_max_children ?? 3})`}
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500/70 focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
 
           {/* Prompt / Script */}
           <div>

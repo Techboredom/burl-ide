@@ -215,6 +215,15 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
     let system_prompt_replace: i64 = row
         .try_get::<i64, _>("system_prompt_replace")
         .unwrap_or(0);
+    let auto_spawn_jobs: i64 = row.try_get::<i64, _>("auto_spawn_jobs").unwrap_or(0);
+    let auto_spawn_max_depth: Option<i64> = row
+        .try_get::<Option<i64>, _>("auto_spawn_max_depth")
+        .ok()
+        .flatten();
+    let auto_spawn_max_children: Option<i64> = row
+        .try_get::<Option<i64>, _>("auto_spawn_max_children")
+        .ok()
+        .flatten();
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -234,6 +243,9 @@ fn sqlite_row_to_template(row: &sqlx::sqlite::SqliteRow) -> Result<UserJobTempla
             .and_then(|v| u32::try_from(v).ok()),
         system_prompt,
         system_prompt_replace: system_prompt_replace != 0,
+        auto_spawn_jobs: auto_spawn_jobs != 0,
+        auto_spawn_max_depth: auto_spawn_max_depth.and_then(|v| u32::try_from(v).ok()),
+        auto_spawn_max_children: auto_spawn_max_children.and_then(|v| u32::try_from(v).ok()),
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -265,6 +277,17 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
     let system_prompt_replace: bool = row
         .try_get::<bool, _>("system_prompt_replace")
         .unwrap_or(false);
+    let auto_spawn_jobs: bool = row
+        .try_get::<bool, _>("auto_spawn_jobs")
+        .unwrap_or(false);
+    let auto_spawn_max_depth: Option<i32> = row
+        .try_get::<Option<i32>, _>("auto_spawn_max_depth")
+        .ok()
+        .flatten();
+    let auto_spawn_max_children: Option<i32> = row
+        .try_get::<Option<i32>, _>("auto_spawn_max_children")
+        .ok()
+        .flatten();
     let created_str: String = row.get("created_at");
     let updated_str: String = row.get("updated_at");
     Ok(UserJobTemplate {
@@ -284,6 +307,9 @@ fn pg_row_to_template(row: &sqlx::postgres::PgRow) -> Result<UserJobTemplate> {
             .and_then(|v| u32::try_from(v).ok()),
         system_prompt,
         system_prompt_replace,
+        auto_spawn_jobs,
+        auto_spawn_max_depth: auto_spawn_max_depth.and_then(|v| u32::try_from(v).ok()),
+        auto_spawn_max_children: auto_spawn_max_children.and_then(|v| u32::try_from(v).ok()),
         visibility: JobVisibility::from_str(&visibility_str).unwrap_or_default(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
@@ -1132,8 +1158,9 @@ pub async fn sqlite_upsert_user_template(
             id, user_id, name, description, agent, prompt, model,
             require_approval, max_turns, max_cost_usd, thinking_token_budget,
             orchestrator_model, orchestrator_thinking_token_budget,
-            system_prompt, system_prompt_replace, visibility, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            system_prompt, system_prompt_replace, auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children,
+            visibility, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         ON CONFLICT(user_id, id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
@@ -1148,6 +1175,9 @@ pub async fn sqlite_upsert_user_template(
             orchestrator_thinking_token_budget = excluded.orchestrator_thinking_token_budget,
             system_prompt = excluded.system_prompt,
             system_prompt_replace = excluded.system_prompt_replace,
+            auto_spawn_jobs = excluded.auto_spawn_jobs,
+            auto_spawn_max_depth = excluded.auto_spawn_max_depth,
+            auto_spawn_max_children = excluded.auto_spawn_max_children,
             visibility = excluded.visibility,
             updated_at = excluded.updated_at
         "#,
@@ -1167,6 +1197,9 @@ pub async fn sqlite_upsert_user_template(
     .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i64))
     .bind(&tpl.system_prompt)
     .bind(if tpl.system_prompt_replace { 1_i64 } else { 0_i64 })
+    .bind(if tpl.auto_spawn_jobs { 1_i64 } else { 0_i64 })
+    .bind(tpl.auto_spawn_max_depth.map(|v| v as i64))
+    .bind(tpl.auto_spawn_max_children.map(|v| v as i64))
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())
@@ -2041,8 +2074,9 @@ pub async fn pg_upsert_user_template(
             id, user_id, name, description, agent, prompt, model,
             require_approval, max_turns, max_cost_usd, thinking_token_budget,
             orchestrator_model, orchestrator_thinking_token_budget,
-            system_prompt, system_prompt_replace, visibility, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            system_prompt, system_prompt_replace, auto_spawn_jobs, auto_spawn_max_depth, auto_spawn_max_children,
+            visibility, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
         ON CONFLICT (user_id, id) DO UPDATE SET
             name = EXCLUDED.name,
             description = EXCLUDED.description,
@@ -2057,6 +2091,9 @@ pub async fn pg_upsert_user_template(
             orchestrator_thinking_token_budget = EXCLUDED.orchestrator_thinking_token_budget,
             system_prompt = EXCLUDED.system_prompt,
             system_prompt_replace = EXCLUDED.system_prompt_replace,
+            auto_spawn_jobs = EXCLUDED.auto_spawn_jobs,
+            auto_spawn_max_depth = EXCLUDED.auto_spawn_max_depth,
+            auto_spawn_max_children = EXCLUDED.auto_spawn_max_children,
             visibility = EXCLUDED.visibility,
             updated_at = EXCLUDED.updated_at
         "#,
@@ -2076,6 +2113,9 @@ pub async fn pg_upsert_user_template(
     .bind(tpl.orchestrator_thinking_token_budget.map(|v| v as i32))
     .bind(&tpl.system_prompt)
     .bind(tpl.system_prompt_replace)
+    .bind(tpl.auto_spawn_jobs)
+    .bind(tpl.auto_spawn_max_depth.map(|v| v as i32))
+    .bind(tpl.auto_spawn_max_children.map(|v| v as i32))
     .bind(tpl.visibility.as_str())
     .bind(tpl.created_at.to_rfc3339())
     .bind(tpl.updated_at.to_rfc3339())

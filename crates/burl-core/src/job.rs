@@ -262,6 +262,28 @@ pub struct Job {
     pub assigned_node_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_node_name: Option<String>,
+    /// When `true`, the agent may spawn child jobs mid-run (`spawn_job` / `burl spawn-job`)
+    /// and Burl will auto-launch follow-up suggestions or the next Project task on completion.
+    #[serde(default)]
+    pub auto_spawn_jobs: bool,
+    /// Optional per-job maximum recursion depth for auto-spawned child jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_depth: Option<u32>,
+    /// Optional per-job maximum child jobs this job (and descendants) may spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_children: Option<u32>,
+    /// Parent job UUID if this job was automatically or agent-spawned by another job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job_id: Option<Uuid>,
+    /// Recursion depth in the auto-spawn tree (`0` = root job).
+    #[serde(default)]
+    pub spawn_depth: u32,
+    /// Timestamp when this job's branch was applied/merged into its Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_to_project_at: Option<DateTime<Utc>>,
+    /// Resulting commit SHA recorded when this job was applied to its Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +323,144 @@ pub struct CreateJobRequest {
     pub runner_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<String>,
+    /// Explicit per-job opt-in/opt-out for Auto-Create Jobs. When `None`, uses the server default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_jobs: Option<bool>,
+    /// Optional per-job maximum recursion depth for auto-spawned child jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_depth: Option<u32>,
+    /// Optional per-job maximum child jobs per parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_children: Option<u32>,
+}
+
+fn default_auto_spawn_max_depth() -> u32 {
+    2
+}
+
+fn default_auto_spawn_max_children() -> u32 {
+    3
+}
+
+fn default_auto_spawn_hard_max_depth() -> u32 {
+    5
+}
+
+fn default_auto_spawn_hard_max_children() -> u32 {
+    10
+}
+
+fn default_true_auto_spawn() -> bool {
+    true
+}
+
+/// Global default settings and safety caps for Auto-Create / Auto-Spawn Jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoSpawnConfig {
+    /// Whether newly launched jobs default to `auto_spawn_jobs = true` when not explicitly set.
+    #[serde(default)]
+    pub default_enabled: bool,
+    /// Default max recursion depth (`0` = root job cannot spawn; `2` = root -> child -> grandchild).
+    #[serde(default = "default_auto_spawn_max_depth")]
+    pub default_max_depth: u32,
+    /// Default max child jobs a single parent job may spawn.
+    #[serde(default = "default_auto_spawn_max_children")]
+    pub default_max_children: u32,
+    /// Server-wide hard ceiling on spawn depth even if a job requests higher.
+    #[serde(default = "default_auto_spawn_hard_max_depth")]
+    pub hard_max_depth: u32,
+    /// Server-wide hard ceiling on child jobs per parent.
+    #[serde(default = "default_auto_spawn_hard_max_children")]
+    pub hard_max_children: u32,
+    /// When an auto-spawn job succeeds without having spawned children mid-run,
+    /// automatically launch extracted Suggested Actions (up to the child budget).
+    #[serde(default = "default_true_auto_spawn")]
+    pub auto_spawn_on_completion: bool,
+    /// When an auto-spawn job linked to a Project succeeds and has no extracted
+    /// suggested actions, automatically launch the next `Todo` task in that Project.
+    #[serde(default = "default_true_auto_spawn")]
+    pub auto_spawn_next_project_task: bool,
+    /// Automatically stage & commit changes made by autonomous jobs (`auto_spawn_jobs = true`)
+    /// to a branch upon completion so chained tasks accumulate cleanly on a reviewable branch.
+    #[serde(default = "default_true_auto_spawn")]
+    pub auto_commit_to_branch: bool,
+}
+
+impl Default for AutoSpawnConfig {
+    fn default() -> Self {
+        Self {
+            default_enabled: false,
+            default_max_depth: default_auto_spawn_max_depth(),
+            default_max_children: default_auto_spawn_max_children(),
+            hard_max_depth: default_auto_spawn_hard_max_depth(),
+            hard_max_children: default_auto_spawn_hard_max_children(),
+            auto_spawn_on_completion: true,
+            auto_spawn_next_project_task: true,
+            auto_commit_to_branch: true,
+        }
+    }
+}
+
+impl AutoSpawnConfig {
+    /// Clamps limits into safe operational bounds.
+    pub fn sanitized(mut self) -> Self {
+        self.hard_max_depth = self.hard_max_depth.clamp(1, 10);
+        self.hard_max_children = self.hard_max_children.clamp(1, 50);
+        self.default_max_depth = self.default_max_depth.min(self.hard_max_depth);
+        self.default_max_children = self
+            .default_max_children
+            .clamp(1, self.hard_max_children);
+        self
+    }
+
+    pub fn effective_max_depth(&self, requested: Option<u32>) -> u32 {
+        requested
+            .unwrap_or(self.default_max_depth)
+            .min(self.hard_max_depth)
+    }
+
+    pub fn effective_max_children(&self, requested: Option<u32>) -> u32 {
+        requested
+            .unwrap_or(self.default_max_children)
+            .clamp(1, self.hard_max_children)
+    }
+}
+
+/// Request sent by an active job (via `spawn_job` tool or `burl spawn-job` CLI)
+/// to spawn a child/follow-up job on the Burl control plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnChildJobRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// When `true` (default) and the parent belongs to a Project, creates and links a Project Task.
+    #[serde(default)]
+    pub create_project_task: Option<bool>,
+    /// Optional priority (`low`, `medium`, `high`, `urgent`) for the linked Project Task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_tags: Option<Vec<String>>,
+}
+
+/// Response returned to an active job after spawning a child job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnChildJobResponse {
+    pub job_id: Uuid,
+    pub title: String,
+    pub status: JobStatus,
+    pub spawn_depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
+    pub remaining_children: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

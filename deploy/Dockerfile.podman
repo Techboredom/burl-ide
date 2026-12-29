@@ -1,0 +1,99 @@
+# syntax=docker/dockerfile:1.7
+# Podman-ception runtime image: runs Burl inside a rootless Podman container while enabling
+# nested rootless Podman build/test sandboxes (`run_in_container` / `burl container-run` / `--runner podman`)
+# with fuse-overlayfs, slirp4netns, crun, and pre-configured subuid/subgid mappings.
+#
+# Build:
+#   podman build -f deploy/Dockerfile.podman -t burl-podman:latest .
+#
+# Run (true nested Podman-ception):
+#   podman run --rm -it --device /dev/fuse --security-opt label=disable \
+#     -p 3080:3080 -v "$PWD/.burl-data:/data:z" -v "$PWD:/workspace:z" \
+#     -e BURL_PODMAN_NESTED=true burl-podman:latest
+
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
+ARG BUILDARCH
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+WORKDIR /src
+RUN if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+        case "$TARGETARCH" in \
+            arm64) \
+                apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+                && rm -rf /var/lib/apt/lists/* \
+                && rustup target add aarch64-unknown-linux-gnu ;; \
+            amd64) \
+                apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
+                && rm -rf /var/lib/apt/lists/* \
+                && rustup target add x86_64-unknown-linux-gnu ;; \
+            *) echo "Unsupported cross TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+        esac; \
+    fi
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY --from=web-builder /src/web/dist ./web/dist
+RUN if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
+        CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p burl-server \
+        && cp target/release/burl /usr/local/bin/burl-out; \
+    else \
+        case "$TARGETARCH" in \
+            amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
+            arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
+            *) echo "Unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+        esac; \
+        CARGO_PROFILE_RELEASE_STRIP=symbols \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+        AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+        cargo build --release --locked -p burl-server --target "$RUST_TARGET" \
+        && cp "target/${RUST_TARGET}/release/burl" /usr/local/bin/burl-out; \
+    fi
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    openssh-client \
+    podman \
+    crun \
+    fuse-overlayfs \
+    slirp4netns \
+    uidmap \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /bin/bash burl \
+    && echo "burl:100000:65536" > /etc/subuid \
+    && echo "burl:100000:65536" > /etc/subgid \
+    && mkdir -p /etc/containers /data /workspace /home/burl/.local/share/containers \
+    && printf '[containers]\nnetns="host"\nuserns="host"\nipcns="host"\nutsns="host"\ncgroupns="host"\ncgroups="disabled"\nlog_driver="k8s-file"\n[engine]\ncgroup_manager="cgroupfs"\nevents_logger="file"\nruntime="crun"\n' > /etc/containers/containers.conf \
+    && printf '[storage]\ndriver="overlay"\n[storage.options.overlay]\nmount_program="/usr/bin/fuse-overlayfs"\n' > /etc/containers/storage.conf \
+    && chown -R burl:burl /data /workspace /home/burl
+
+COPY --from=rust-builder /usr/local/bin/burl-out /usr/local/bin/burl
+
+USER burl
+WORKDIR /workspace
+
+ENV BURL_HOST=0.0.0.0 \
+    BURL_PORT=3080 \
+    BURL_DATA_DIR=/data \
+    BURL_CONTAINER_BIN=podman \
+    BURL_PODMAN_NESTED=true
+
+EXPOSE 3080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:3080/api/v1/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/burl", "serve"]

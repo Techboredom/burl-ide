@@ -828,6 +828,12 @@ pub(super) struct UpsertTemplateRequest {
     #[serde(default)]
     system_prompt_replace: bool,
     #[serde(default)]
+    auto_spawn_jobs: bool,
+    #[serde(default)]
+    auto_spawn_max_depth: Option<u32>,
+    #[serde(default)]
+    auto_spawn_max_children: Option<u32>,
+    #[serde(default)]
     visibility: JobVisibility,
 }
 
@@ -893,6 +899,9 @@ pub(super) async fn upsert_my_template(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         system_prompt_replace: req.system_prompt_replace,
+        auto_spawn_jobs: req.auto_spawn_jobs,
+        auto_spawn_max_depth: req.auto_spawn_max_depth,
+        auto_spawn_max_children: req.auto_spawn_max_children,
         visibility: req.visibility,
         created_at: now,
         updated_at: now,

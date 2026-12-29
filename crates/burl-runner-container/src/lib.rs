@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use burl_core::{
-    is_allowed_launch_env, is_blocked_child_env, is_control_plane_secret_env,
-    normalize_lexical_rel_path, resolve_docker_host_path, validate_auth_subpath,
-    validate_container_image_ref, validate_env_key, validate_git_ref_name, AuthTerminalSpec,
-    BurlError, ContainerExecResult, ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec,
-    OutputChunk, OutputStream, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal,
-    Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    detect_podman_runtime_mode, is_allowed_launch_env, is_blocked_child_env,
+    is_control_plane_secret_env, normalize_lexical_rel_path, podman_global_args,
+    resolve_container_host_path, validate_auth_subpath, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, AuthTerminalSpec, BurlError, ContainerExecResult,
+    ContainerExecSpec, ExecOutput, JobRunner, LaunchSpec, OutputChunk, OutputStream,
+    PodmanRuntimeMode, PreviewEndpoint, RecoveredJob, RecoveredJobState, RemoteTerminal, Result,
+    RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use burl_runner_local::LocalWorktreeRunner;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -500,7 +501,19 @@ pub fn build_container_run_invocation(
         .filter(|&p| p > 0)
         .unwrap_or(DEFAULT_CONTAINER_PIDS);
 
-    let mut args = vec![
+    let podman_mode = if config.engine == ContainerEngine::Podman {
+        detect_podman_runtime_mode()
+    } else {
+        PodmanRuntimeMode::Host
+    };
+    let is_nested_podman = matches!(podman_mode, PodmanRuntimeMode::Nested { .. });
+
+    let mut args = if config.engine == ContainerEngine::Podman {
+        podman_global_args(&podman_mode)
+    } else {
+        Vec::new()
+    };
+    args.extend([
         "run".to_string(),
         "-d".to_string(),
         "--init".to_string(),
@@ -521,7 +534,15 @@ pub fn build_container_run_invocation(
         memory,
         "--cpus".to_string(),
         cpus,
-    ];
+    ]);
+
+    if let PodmanRuntimeMode::Nested {
+        cgroups_disabled: true,
+        ..
+    } = &podman_mode
+    {
+        args.push("--cgroups=disabled".to_string());
+    }
 
     let is_network_none = config
         .network
@@ -537,14 +558,21 @@ pub fn build_container_run_invocation(
 
     // Engine-specific ergonomics & non-root execution
     match config.engine {
-        ContainerEngine::Podman => {
-            if config.podman_userns_keep_id {
-                args.push("--userns=keep-id".to_string());
-            } else {
-                args.push("--user".to_string());
-                args.push(DEFAULT_CONTAINER_USER.to_string());
+        ContainerEngine::Podman => match &podman_mode {
+            PodmanRuntimeMode::Nested { keep_id, .. } => {
+                if *keep_id && config.podman_userns_keep_id {
+                    args.push("--userns=keep-id".to_string());
+                }
             }
-        }
+            _ => {
+                if config.podman_userns_keep_id {
+                    args.push("--userns=keep-id".to_string());
+                } else {
+                    args.push("--user".to_string());
+                    args.push(DEFAULT_CONTAINER_USER.to_string());
+                }
+            }
+        },
         ContainerEngine::Docker => {
             args.push("--user".to_string());
             args.push(DEFAULT_CONTAINER_USER.to_string());
@@ -559,7 +587,11 @@ pub fn build_container_run_invocation(
     // Host repository `.git` directories are NEVER bind-mounted into containers;
     // ContainerRunner::provision creates a self-contained clone inside `handle.path`.
     args.push("-v".to_string());
-    let host_ws = resolve_docker_host_path(&handle.path);
+    let host_ws = if is_nested_podman {
+        handle.path.clone()
+    } else {
+        resolve_container_host_path(&handle.path)
+    };
     args.push(format_bind_mount(&host_ws, "/workspace", relabel)?);
 
     // Optional pipeline artifacts directory bind-mount — strictly scoped to the current run_id
@@ -588,7 +620,11 @@ pub fn build_container_run_invocation(
         if !config.ephemeral_home {
             if let Some(raw_subpath) = launch.env.get("BURL_USER_HOME_SUBPATH") {
                 let subpath = validate_auth_subpath(raw_subpath)?;
-                let host_home_dir = resolve_docker_host_path(&home_root.join(&subpath));
+                let host_home_dir = if is_nested_podman {
+                    home_root.join(&subpath)
+                } else {
+                    resolve_container_host_path(&home_root.join(&subpath))
+                };
                 let home_relabel = relabel.map(|_| "z");
                 args.push("-v".to_string());
                 args.push(format_bind_mount(&host_home_dir, "/home/burl", home_relabel)?);
@@ -601,7 +637,11 @@ pub fn build_container_run_invocation(
     if let Some(ref auth_root) = config.auth_store_dir {
         if let Some(raw_subpath) = launch.env.get("BURL_AUTH_SUBPATH") {
             let subpath = validate_auth_subpath(raw_subpath)?;
-            let host_auth_dir = resolve_docker_host_path(&auth_root.join(&subpath));
+            let host_auth_dir = if is_nested_podman {
+                auth_root.join(&subpath)
+            } else {
+                resolve_container_host_path(&auth_root.join(&subpath))
+            };
             // Use shared SELinux relabel (`z`) when SELinux relabeling is enabled so
             // concurrent job containers can share the provider-auth directory safely.
             let auth_relabel = relabel.map(|_| "z");
@@ -622,7 +662,11 @@ pub fn build_container_run_invocation(
     {
         let ca_path = Path::new(raw_ca);
         if ca_path.is_file() {
-            let host_ca = resolve_docker_host_path(ca_path);
+            let host_ca = if is_nested_podman {
+                ca_path.to_path_buf()
+            } else {
+                resolve_container_host_path(ca_path)
+            };
             let host_ca_str = host_ca.to_string_lossy();
             if !host_ca_str.is_empty()
                 && !host_ca_str.contains(':')
@@ -1662,7 +1706,19 @@ impl JobRunner for ContainerRunner {
             .or_else(|| self.config.cpu_limit.clone())
             .unwrap_or_else(|| DEFAULT_CONTAINER_CPUS.to_string());
 
-        let mut args = vec![
+        let podman_mode = if self.config.engine == ContainerEngine::Podman {
+            detect_podman_runtime_mode()
+        } else {
+            PodmanRuntimeMode::Host
+        };
+        let is_nested_podman = matches!(podman_mode, PodmanRuntimeMode::Nested { .. });
+
+        let mut args = if self.config.engine == ContainerEngine::Podman {
+            podman_global_args(&podman_mode)
+        } else {
+            Vec::new()
+        };
+        args.extend([
             "run".to_string(),
             "--rm".to_string(),
             "--name".to_string(),
@@ -1684,7 +1740,15 @@ impl JobRunner for ContainerRunner {
             cpus,
             "--tmpfs".to_string(),
             "/tmp:rw,exec,size=4g".to_string(),
-        ];
+        ]);
+
+        if let PodmanRuntimeMode::Nested {
+            cgroups_disabled: true,
+            ..
+        } = &podman_mode
+        {
+            args.push("--cgroups=disabled".to_string());
+        }
 
         if let Some(ref net) = self.config.network {
             let trimmed = net.trim();
@@ -1695,21 +1759,32 @@ impl JobRunner for ContainerRunner {
         }
 
         match self.config.engine {
-            ContainerEngine::Podman => {
-                if self.config.podman_userns_keep_id {
-                    args.push("--userns=keep-id".to_string());
-                } else {
-                    args.push("--user".to_string());
-                    args.push(DEFAULT_CONTAINER_USER.to_string());
+            ContainerEngine::Podman => match &podman_mode {
+                PodmanRuntimeMode::Nested { keep_id, .. } => {
+                    if *keep_id && self.config.podman_userns_keep_id {
+                        args.push("--userns=keep-id".to_string());
+                    }
                 }
-            }
+                _ => {
+                    if self.config.podman_userns_keep_id {
+                        args.push("--userns=keep-id".to_string());
+                    } else {
+                        args.push("--user".to_string());
+                        args.push(DEFAULT_CONTAINER_USER.to_string());
+                    }
+                }
+            },
             ContainerEngine::Docker => {
                 args.push("--user".to_string());
                 args.push(DEFAULT_CONTAINER_USER.to_string());
             }
         }
 
-        let host_ws = resolve_docker_host_path(&spec.workspace_path);
+        let host_ws = if is_nested_podman {
+            spec.workspace_path.clone()
+        } else {
+            resolve_container_host_path(&spec.workspace_path)
+        };
         let relabel = self.config.selinux_relabel.as_deref().map(|_| "z");
         args.push("-v".to_string());
         args.push(format_bind_mount(&host_ws, "/workspace", relabel)?);
@@ -1737,6 +1812,8 @@ impl JobRunner for ContainerRunner {
                 && !is_control_plane_secret_env(k)
                 && !is_blocked_child_env(k)
                 && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+                && !k.eq_ignore_ascii_case("BURL_JOB_SPAWN_TOKEN")
+                && !k.eq_ignore_ascii_case("BURL_JOB_SLURM_TOKEN")
                 && !v.contains('\0')
             {
                 args.push("-e".to_string());

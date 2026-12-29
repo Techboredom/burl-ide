@@ -227,19 +227,145 @@ pub fn resolve_container_exec_image(raw: &str) -> Result<String> {
     Ok(resolved)
 }
 
+/// Execution topology detected for rootless Podman (including Podman-ception inside containers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodmanRuntimeMode {
+    /// Standard host Podman invocation.
+    Host,
+    /// Talking to a host Podman API socket mounted inside a container (`CONTAINER_HOST` or `podman.sock`).
+    RemoteSocket {
+        /// Explicit `--url` argument when `CONTAINER_HOST` env var is not already set.
+        socket_url: Option<String>,
+    },
+    /// Nested rootless Podman running inside a container (Podman-in-Podman / Podman-ception).
+    Nested {
+        storage_driver: String,
+        cgroups_disabled: bool,
+        keep_id: bool,
+    },
+}
+
+/// Detects whether Podman should run in `Host`, `RemoteSocket` (mounted host `podman.sock`),
+/// or `Nested` (Podman-ception inside a containerized Burl environment) mode.
+pub fn detect_podman_runtime_mode() -> PodmanRuntimeMode {
+    let in_container =
+        std::path::Path::new("/run/.containerenv").exists() || std::path::Path::new("/.dockerenv").exists();
+    let force_nested = std::env::var("BURL_PODMAN_NESTED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let container_host = std::env::var("CONTAINER_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mounted_sock = ["/run/podman/podman.sock", "/var/run/podman/podman.sock"]
+        .iter()
+        .map(PathBuf::from)
+        .chain(
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| PathBuf::from(d).join("podman/podman.sock")),
+        )
+        .find(|p| p.exists());
+    let explicit_driver = std::env::var("BURL_PODMAN_STORAGE_DRIVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_fuse = std::path::Path::new("/dev/fuse").exists();
+    let cgroups_writable = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let nested_keep_id = std::env::var("BURL_PODMAN_NESTED_KEEP_ID")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    detect_podman_runtime_mode_with(
+        in_container,
+        force_nested,
+        container_host.as_deref(),
+        mounted_sock.as_deref(),
+        explicit_driver.as_deref(),
+        has_fuse,
+        cgroups_writable,
+        nested_keep_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_podman_runtime_mode_with(
+    in_container: bool,
+    force_nested: bool,
+    container_host: Option<&str>,
+    mounted_sock: Option<&std::path::Path>,
+    explicit_driver: Option<&str>,
+    has_fuse: bool,
+    cgroups_writable: bool,
+    nested_keep_id: bool,
+) -> PodmanRuntimeMode {
+    if !force_nested {
+        if container_host.is_some() {
+            return PodmanRuntimeMode::RemoteSocket { socket_url: None };
+        }
+        if in_container {
+            if let Some(sock) = mounted_sock {
+                return PodmanRuntimeMode::RemoteSocket {
+                    socket_url: Some(format!("unix://{}", sock.display())),
+                };
+            }
+        }
+    }
+    if force_nested || in_container {
+        let storage_driver = explicit_driver
+            .map(ToString::to_string)
+            .unwrap_or_else(|| if has_fuse { "overlay" } else { "vfs" }.to_string());
+        return PodmanRuntimeMode::Nested {
+            storage_driver,
+            cgroups_disabled: !cgroups_writable,
+            keep_id: nested_keep_id,
+        };
+    }
+    PodmanRuntimeMode::Host
+}
+
+/// Global Podman CLI arguments that must be placed BEFORE subcommands (`run`, `ps`, `rm`, `inspect`).
+pub fn podman_global_args(mode: &PodmanRuntimeMode) -> Vec<String> {
+    match mode {
+        PodmanRuntimeMode::Host => Vec::new(),
+        PodmanRuntimeMode::RemoteSocket { socket_url } => match socket_url {
+            Some(url) => vec!["--remote".to_string(), "--url".to_string(), url.clone()],
+            None => vec!["--remote".to_string()],
+        },
+        PodmanRuntimeMode::Nested { storage_driver, .. } => vec![
+            "--cgroup-manager=cgroupfs".to_string(),
+            "--events-backend=file".to_string(),
+            format!("--storage-driver={storage_driver}"),
+        ],
+    }
+}
+
 /// Translates a container-local path (e.g. `/data/worktrees/job-1`) to its corresponding host path
-/// when `burl` itself runs inside a Docker container and spawns sibling containers via `/var/run/docker.sock`.
-/// Controlled by optional `BURL_DOCKER_HOST_DATA_DIR` (paired with `BURL_DATA_DIR`, default `/data`)
-/// and `BURL_DOCKER_HOST_WORKSPACE_DIR` (paired with `/workspace`). Returns `path` unchanged on hosts.
-pub fn resolve_docker_host_path(path: &std::path::Path) -> PathBuf {
+/// when `burl` itself runs inside a Docker or Podman container and spawns sibling containers via
+/// a mounted host socket. Controlled by `BURL_PODMAN_HOST_DATA_DIR` / `BURL_DOCKER_HOST_DATA_DIR`
+/// (paired with `BURL_DATA_DIR`, default `/data`) and `BURL_PODMAN_HOST_WORKSPACE_DIR` /
+/// `BURL_DOCKER_HOST_WORKSPACE_DIR` (paired with `/workspace`). Returns `path` unchanged on hosts.
+pub fn resolve_container_host_path(path: &std::path::Path) -> PathBuf {
     let data_dir = std::env::var("BURL_DATA_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/data".to_string());
-    let host_data = std::env::var("BURL_DOCKER_HOST_DATA_DIR").ok();
-    let host_ws = std::env::var("BURL_DOCKER_HOST_WORKSPACE_DIR").ok();
+    let host_data = std::env::var("BURL_PODMAN_HOST_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("BURL_DOCKER_HOST_DATA_DIR").ok());
+    let host_ws = std::env::var("BURL_PODMAN_HOST_WORKSPACE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("BURL_DOCKER_HOST_WORKSPACE_DIR").ok());
     resolve_docker_host_path_with(path, &data_dir, host_data.as_deref(), host_ws.as_deref())
+}
+
+/// Backwards-compatible alias for [`resolve_container_host_path`].
+pub fn resolve_docker_host_path(path: &std::path::Path) -> PathBuf {
+    resolve_container_host_path(path)
 }
 
 fn resolve_docker_host_path_with(
@@ -321,6 +447,73 @@ mod tests {
         assert_eq!(
             resolve_docker_host_path_with(Path::new("/home/alice/repo"), "/data", None, None),
             PathBuf::from("/home/alice/repo")
+        );
+    }
+
+    #[test]
+    fn detects_podman_host_remote_socket_and_nested_modes() {
+        use std::path::Path;
+
+        // 1. Bare host -> Host mode
+        assert_eq!(
+            detect_podman_runtime_mode_with(false, false, None, None, None, false, true, false),
+            PodmanRuntimeMode::Host
+        );
+        assert!(podman_global_args(&PodmanRuntimeMode::Host).is_empty());
+
+        // 2. Inside container with mounted host podman.sock -> RemoteSocket
+        let remote = detect_podman_runtime_mode_with(
+            true,
+            false,
+            None,
+            Some(Path::new("/run/podman/podman.sock")),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            remote,
+            PodmanRuntimeMode::RemoteSocket {
+                socket_url: Some("unix:///run/podman/podman.sock".to_string()),
+            }
+        );
+        assert_eq!(
+            podman_global_args(&remote),
+            vec!["--remote", "--url", "unix:///run/podman/podman.sock"]
+        );
+
+        // 3. Inside container with no socket -> Nested Podman-ception (vfs without /dev/fuse, overlay with /dev/fuse)
+        let nested_vfs = detect_podman_runtime_mode_with(
+            true, false, None, None, None, false, false, false,
+        );
+        assert_eq!(
+            nested_vfs,
+            PodmanRuntimeMode::Nested {
+                storage_driver: "vfs".to_string(),
+                cgroups_disabled: true,
+                keep_id: false,
+            }
+        );
+        assert_eq!(
+            podman_global_args(&nested_vfs),
+            vec![
+                "--cgroup-manager=cgroupfs",
+                "--events-backend=file",
+                "--storage-driver=vfs",
+            ]
+        );
+
+        let nested_fuse = detect_podman_runtime_mode_with(
+            true, true, Some("unix:///ignored"), None, None, true, true, true,
+        );
+        assert_eq!(
+            nested_fuse,
+            PodmanRuntimeMode::Nested {
+                storage_driver: "overlay".to_string(),
+                cgroups_disabled: false,
+                keep_id: true,
+            }
         );
     }
 }

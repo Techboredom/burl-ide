@@ -6,12 +6,13 @@ members = [
     "crates/burl-runner-local",
     "crates/burl-runner-container",
     "crates/burl-runner-k8s",
+    "crates/burl-runner-slurm",
     "crates/burl-agent",
     "crates/burl-server",
 ]
 
 [workspace.package]
-version = "1.6.10"
+version = "1.6.11"
 edition = "2021"
 license = "MIT"
 

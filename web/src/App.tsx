@@ -217,6 +217,11 @@ function serverTemplateToLocal(t: UserJobTemplate): JobTemplate {
     thinking_token_budget: t.thinking_token_budget,
     orchestrator_model: t.orchestrator_model,
     orchestrator_thinking_token_budget: t.orchestrator_thinking_token_budget,
+    system_prompt: t.system_prompt,
+    system_prompt_replace: t.system_prompt_replace,
+    auto_spawn_jobs: t.auto_spawn_jobs,
+    auto_spawn_max_depth: t.auto_spawn_max_depth,
+    auto_spawn_max_children: t.auto_spawn_max_children,
     require_approval: t.require_approval,
     visibility: t.visibility,
   };
@@ -947,6 +952,9 @@ export function App() {
         orchestrator_thinking_token_budget: tpl.orchestrator_thinking_token_budget,
         system_prompt: tpl.system_prompt,
         system_prompt_replace: tpl.system_prompt_replace,
+        auto_spawn_jobs: tpl.auto_spawn_jobs,
+        auto_spawn_max_depth: tpl.auto_spawn_max_depth,
+        auto_spawn_max_children: tpl.auto_spawn_max_children,
         require_approval: tpl.require_approval,
         visibility: tpl.visibility ?? "shared",
       })
@@ -1068,6 +1076,9 @@ export function App() {
       orchestratorThinkingTokenBudget: job.orchestrator_thinking_token_budget ?? null,
       systemPrompt: job.system_prompt ?? null,
       systemPromptReplace: job.system_prompt_replace ?? false,
+      autoSpawnJobs: job.auto_spawn_jobs ?? false,
+      autoSpawnMaxDepth: job.auto_spawn_max_depth ?? null,
+      autoSpawnMaxChildren: job.auto_spawn_max_children ?? null,
       runnerTags: job.runner_tags ?? null,
       queueName: job.queue ?? null,
     });
@@ -2663,6 +2674,49 @@ export function App() {
                           Approval Gate
                         </span>
                       )}
+                      {selectedJob.auto_spawn_jobs && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300"
+                          title={`Auto-Create Jobs active (depth ${selectedJob.spawn_depth ?? 0}/${selectedJob.auto_spawn_max_depth ?? "?"}, max ${selectedJob.auto_spawn_max_children ?? "?"} children)`}
+                        >
+                          <GitFork className="h-3 w-3" />
+                          Auto-Spawn d{selectedJob.spawn_depth ?? 0}
+                          {selectedJob.auto_spawn_max_depth !== undefined &&
+                          selectedJob.auto_spawn_max_depth !== null
+                            ? `/${selectedJob.auto_spawn_max_depth}`
+                            : ""}
+                        </span>
+                      )}
+                      {selectedJob.parent_job_id && (
+                        <button
+                          type="button"
+                          onClick={() => attemptSwitchJob(selectedJob.parent_job_id!)}
+                          className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-300 hover:bg-sky-500/20"
+                          title={`Jump to parent job ${selectedJob.parent_job_id}`}
+                        >
+                          ↳ Parent {selectedJob.parent_job_id.slice(0, 8)}
+                        </button>
+                      )}
+                      {(() => {
+                        const spawnedChildren = jobs.filter(
+                          (j) => j.parent_job_id === selectedJob.id
+                        );
+                        if (spawnedChildren.length === 0) return null;
+                        const latestChild = spawnedChildren[0];
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => attemptSwitchJob(latestChild.id)}
+                            className="inline-flex items-center gap-1 rounded-full border border-teal-500/40 bg-teal-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-teal-300 hover:bg-teal-500/20"
+                            title={`Spawned children: ${spawnedChildren
+                              .map((c) => `${c.title} (${c.status})`)
+                              .join(", ")}`}
+                          >
+                            <GitFork className="h-3 w-3" />
+                            {spawnedChildren.length} spawned
+                          </button>
+                        );
+                      })()}
                       {selectedJob.orchestrator_model &&
                         !["off", "none"].includes(
                           selectedJob.orchestrator_model.trim().toLowerCase()
@@ -2806,7 +2860,18 @@ export function App() {
                       <>
                         {canCreateJobs &&
                           selectedJob.project_id &&
-                          projectsById.get(selectedJob.project_id) && (
+                          projectsById.get(selectedJob.project_id) &&
+                          (selectedJob.applied_to_project_at ? (
+                            <button
+                              type="button"
+                              onClick={() => setApplyJobModalOpen(true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/50 px-3 py-1.5 text-xs font-medium text-emerald-300/90 hover:bg-emerald-900/50"
+                              title={`Applied to project${selectedJob.applied_commit_sha ? ` (${selectedJob.applied_commit_sha.slice(0, 8)})` : ""} at ${new Date(selectedJob.applied_to_project_at).toLocaleString()} — click to re-apply or merge to another branch`}
+                            >
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              Applied to Project
+                            </button>
+                          ) : (
                             <button
                               type="button"
                               onClick={() => setApplyJobModalOpen(true)}
@@ -2816,7 +2881,7 @@ export function App() {
                               <GitMerge className="h-3.5 w-3.5" />
                               Apply to Project
                             </button>
-                          )}
+                          ))}
                         {canCreateJobs && (
                           <button
                             type="button"

@@ -341,6 +341,12 @@ pub struct UserJobTemplate {
     #[serde(default)]
     pub system_prompt_replace: bool,
     #[serde(default)]
+    pub auto_spawn_jobs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_spawn_max_children: Option<u32>,
+    #[serde(default)]
     pub visibility: JobVisibility,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -8,6 +8,7 @@ license.workspace = true
 burl-core = { path = "../burl-core" }
 chrono.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

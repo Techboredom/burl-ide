@@ -5,11 +5,12 @@ pub use sandbox::{
 
 use async_trait::async_trait;
 use burl_core::{
-    is_allowed_launch_env, is_blocked_child_env, is_control_plane_secret_env,
-    normalize_lexical_rel_path, resolve_docker_host_path, scrub_std_command_env,
-    validate_container_image_ref, validate_env_key, validate_git_ref_name, BurlError,
-    ContainerExecResult, ContainerExecSpec, JobRunner, LaunchSpec, OutputChunk, OutputStream,
-    RecoveredJob, Result, RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
+    detect_podman_runtime_mode, is_allowed_launch_env, is_blocked_child_env,
+    is_control_plane_secret_env, normalize_lexical_rel_path, podman_global_args,
+    resolve_container_host_path, scrub_std_command_env, validate_container_image_ref,
+    validate_env_key, validate_git_ref_name, BurlError, ContainerExecResult, ContainerExecSpec,
+    JobRunner, LaunchSpec, OutputChunk, OutputStream, PodmanRuntimeMode, RecoveredJob, Result,
+    RunSpec, RunningProcess, WorkspaceHandle, CONTROL_PLANE_SECRET_ENVS,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -213,8 +214,19 @@ impl LocalWorktreeRunner {
         if find_in_path("docker") && docker_sock_ready {
             return Some("docker".to_string());
         }
+        let podman_remote_ready = std::env::var("CONTAINER_HOST")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || Path::new("/run/podman/podman.sock").exists()
+            || Path::new("/var/run/podman/podman.sock").exists()
+            || std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| PathBuf::from(d).join("podman/podman.sock").exists())
+                .unwrap_or(false);
         if find_in_path("podman") {
             return Some("podman".to_string());
+        }
+        if find_in_path("podman-remote") && podman_remote_ready {
+            return Some("podman-remote".to_string());
         }
         None
     }
@@ -724,10 +736,17 @@ impl JobRunner for LocalWorktreeRunner {
 
         // Also stop and remove any ephemeral build/test containers spawned for this job.
         if let Some(bin) = Self::detect_container_cli() {
+            let is_podman = bin.contains("podman");
+            let podman_prefix = if is_podman {
+                podman_global_args(&detect_podman_runtime_mode())
+            } else {
+                Vec::new()
+            };
             let label_filter = format!("label=burl.dev/parent-job-id={job_id}");
             let mut ps = Command::new(&bin);
             scrub_std_command_env(ps.as_std_mut());
             if let Ok(out) = ps
+                .args(&podman_prefix)
                 .args(["ps", "-aq", "--filter", &label_filter])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -745,6 +764,7 @@ impl JobRunner for LocalWorktreeRunner {
                     let mut rm = Command::new(&bin);
                     scrub_std_command_env(rm.as_std_mut());
                     let _ = rm
+                        .args(&podman_prefix)
                         .arg("rm")
                         .arg("-f")
                         .args(&ids)
@@ -864,8 +884,25 @@ impl JobRunner for LocalWorktreeRunner {
             &spec.job_id.simple().to_string()[..8],
             &spec.exec_id.simple().to_string()[..8]
         );
-        let host_ws = resolve_docker_host_path(&spec.workspace_path);
-        let mut args = vec![
+        let is_podman = bin.contains("podman");
+        let podman_mode = if is_podman {
+            detect_podman_runtime_mode()
+        } else {
+            PodmanRuntimeMode::Host
+        };
+        let is_nested_podman = matches!(podman_mode, PodmanRuntimeMode::Nested { .. });
+
+        let host_ws = if is_nested_podman {
+            spec.workspace_path.clone()
+        } else {
+            resolve_container_host_path(&spec.workspace_path)
+        };
+        let mut args = if is_podman {
+            podman_global_args(&podman_mode)
+        } else {
+            Vec::new()
+        };
+        args.extend([
             "run".to_string(),
             "--rm".to_string(),
             "--name".to_string(),
@@ -887,10 +924,27 @@ impl JobRunner for LocalWorktreeRunner {
             spec.cpu_limit.clone().unwrap_or_else(|| "4".to_string()),
             "--tmpfs".to_string(),
             "/tmp:rw,exec,size=4g".to_string(),
-        ];
+        ]);
 
-        if bin.contains("podman") {
-            args.push("--userns=keep-id".to_string());
+        if let PodmanRuntimeMode::Nested {
+            cgroups_disabled: true,
+            ..
+        } = &podman_mode
+        {
+            args.push("--cgroups=disabled".to_string());
+        }
+
+        if is_podman {
+            match &podman_mode {
+                PodmanRuntimeMode::Nested { keep_id, .. } => {
+                    if *keep_id {
+                        args.push("--userns=keep-id".to_string());
+                    }
+                }
+                _ => {
+                    args.push("--userns=keep-id".to_string());
+                }
+            }
         } else {
             #[cfg(unix)]
             {
@@ -904,8 +958,15 @@ impl JobRunner for LocalWorktreeRunner {
             }
         }
 
+        let selinux_suffix = std::env::var("BURL_CONTAINER_SELINUX_RELABEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s == "z" || s == "Z");
         args.push("-v".to_string());
-        args.push(format!("{}:/workspace:rw", host_ws.display()));
+        args.push(match selinux_suffix {
+            Some(ref lbl) => format!("{}:/workspace:rw,{lbl}", host_ws.display()),
+            None => format!("{}:/workspace:rw", host_ws.display()),
+        });
         args.push("-w".to_string());
         args.push(workdir);
 
@@ -931,6 +992,8 @@ impl JobRunner for LocalWorktreeRunner {
                 && !is_control_plane_secret_env(k)
                 && !is_blocked_child_env(k)
                 && !k.eq_ignore_ascii_case("BURL_JOB_EXEC_TOKEN")
+                && !k.eq_ignore_ascii_case("BURL_JOB_SPAWN_TOKEN")
+                && !k.eq_ignore_ascii_case("BURL_JOB_SLURM_TOKEN")
                 && !v.contains('\0')
             {
                 args.push("-e".to_string());

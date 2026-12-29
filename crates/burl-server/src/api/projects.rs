@@ -749,6 +749,10 @@ pub(super) async fn apply_job_to_project(
     .await?;
 
     let _ = state.manager.store().touch_project(project_id).await;
+    let _ = state
+        .manager
+        .mark_job_applied_to_project(job_id, res.commit_sha.as_deref())
+        .await;
 
     if req.mark_task_done {
         if let Some(tid) = job.task_id {
@@ -1045,6 +1049,9 @@ pub(super) async fn launch_project_task_job(
         task_id: Some(task_id),
         runner_tags: Vec::new(),
         queue: None,
+        auto_spawn_jobs: None,
+        auto_spawn_max_depth: None,
+        auto_spawn_max_children: None,
     };
 
     let job = state.manager.create_and_start_job(job_req, &actor).await?;

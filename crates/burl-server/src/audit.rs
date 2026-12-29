@@ -885,6 +885,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         };
         let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
         let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);
@@ -969,6 +976,13 @@ mod tests {
             queue: None,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs: false,
+            auto_spawn_max_depth: None,
+            auto_spawn_max_children: None,
+            parent_job_id: None,
+            spawn_depth: 0,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         };
         let policy = Arc::new(PolicyEngine::new(burl_core::default_policy_rules()));
         let mut tracker = CliEventAuditTracker::new(job, "/repo".into(), policy);

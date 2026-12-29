@@ -1361,6 +1361,9 @@ impl PipelineManager {
                 task_id: None,
                 runner_tags: Vec::new(),
                 queue: None,
+                auto_spawn_jobs: Some(false),
+                auto_spawn_max_depth: None,
+                auto_spawn_max_children: None,
             };
 
             let created_job = match self

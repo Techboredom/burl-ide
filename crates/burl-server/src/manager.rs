@@ -83,6 +83,7 @@ pub struct JobManagerConfig {
     pub local_control_plane_url: String,
     pub worker_tls: crate::tls::ClientTlsOptions,
     pub node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
+    pub slurm_cluster: Arc<crate::slurm_cluster::SlurmClusterService>,
 }
 
 /// Active channels handed to the Axum `/api/v1/worker/jobs/{id}/bridge` WebSocket handler
@@ -156,7 +157,10 @@ pub struct JobManager {
     worker_tls: crate::tls::ClientTlsOptions,
     worker_sessions: RwLock<HashMap<Uuid, WorkerSessionEntry>>,
     spend_limit_lock: Mutex<()>,
+    auto_spawn_lock: Mutex<()>,
+    self_weak: std::sync::Weak<Self>,
     node_fleet: Option<Arc<crate::nodes::NodeFleet>>,
+    slurm_cluster: Arc<crate::slurm_cluster::SlurmClusterService>,
 }
 
 impl JobManager {
@@ -181,7 +185,7 @@ impl JobManager {
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .collect();
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             store,
             runner,
             local_runner: config.local_runner,
@@ -225,7 +229,10 @@ impl JobManager {
             worker_tls: config.worker_tls,
             worker_sessions: RwLock::new(HashMap::new()),
             spend_limit_lock: Mutex::new(()),
+            auto_spawn_lock: Mutex::new(()),
+            self_weak: weak.clone(),
             node_fleet: config.node_fleet,
+            slurm_cluster: config.slurm_cluster,
         })
     }
 
@@ -482,6 +489,7 @@ impl JobManager {
                     debug!(job_id = %job_id, "applying cross-replica Cancel command");
                     self.cancelled_jobs.write().await.insert(job_id);
                     self.scheduler.cancel_queued(job_id);
+        self.slurm_cluster.cancel_all_for_burl_job(job_id).await;
                     if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
                         tok.cancel();
                     }
@@ -1026,6 +1034,1032 @@ impl JobManager {
         }
     }
 
+    /// Injects job-scoped auto-spawn environment variables when the job has `auto_spawn_jobs`
+    /// enabled and has not yet reached its maximum spawn recursion depth.
+    pub async fn inject_job_spawn_env(&self, job: &Job, env: &mut HashMap<String, String>) {
+        if !job.auto_spawn_jobs {
+            return;
+        }
+        let cfg = self
+            .settings
+            .get_auto_spawn_config()
+            .await
+            .unwrap_or_default();
+        let max_depth = cfg.effective_max_depth(job.auto_spawn_max_depth);
+        if job.spawn_depth >= max_depth {
+            return;
+        }
+        let max_children = cfg.effective_max_children(job.auto_spawn_max_children);
+        let spawn_token = self.settings.derive_job_spawn_token(job.id);
+        let control_url = self.control_plane_url_for_job(job.id).await;
+        env.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
+        env.insert("BURL_JOB_ID".to_string(), job.id.to_string());
+        env.insert("BURL_JOB_SPAWN_TOKEN".to_string(), spawn_token);
+        env.insert("BURL_AUTO_SPAWN_ENABLED".to_string(), "1".to_string());
+        env.insert(
+            "BURL_AUTO_SPAWN_REMAINING_DEPTH".to_string(),
+            (max_depth - job.spawn_depth).to_string(),
+        );
+        env.insert(
+            "BURL_AUTO_SPAWN_MAX_CHILDREN".to_string(),
+            max_children.to_string(),
+        );
+        env.insert(
+            "BURL_SPAWN_JOB_HINT".to_string(),
+            "Auto-Create Jobs is enabled: spawn independent follow-up or parallel child jobs via `burl spawn-job --title \"...\" --prompt \"...\"` (or the `spawn_job` tool)."
+                .to_string(),
+        );
+        self.inject_worker_tls_env(env);
+    }
+
+    /// Injects job-scoped SLURM cluster connector env vars when SLURM submission is enabled.
+    pub async fn inject_slurm_tools_env(&self, job_id: Uuid, env: &mut HashMap<String, String>) {
+        if !self.slurm_cluster.is_enabled().await {
+            return;
+        }
+        let slurm_token = self.settings.derive_job_slurm_token(job_id);
+        let control_url = self.control_plane_url_for_job(job_id).await;
+        env.insert("BURL_CONTROL_PLANE_URL".to_string(), control_url);
+        env.insert("BURL_JOB_ID".to_string(), job_id.to_string());
+        env.insert("BURL_JOB_SLURM_TOKEN".to_string(), slurm_token);
+        env.insert("BURL_SLURM_TOOLS_ENABLED".to_string(), "1".to_string());
+        env.insert(
+            "BURL_SLURM_HINT".to_string(),
+            "SLURM cluster submission is enabled: submit, monitor, inspect logs, and cancel cluster test jobs via `burl slurm submit|status|logs|cancel|list` (or `slurm_submit`/`slurm_status`/`slurm_logs`/`slurm_cancel` tools)."
+                .to_string(),
+        );
+        self.inject_worker_tls_env(env);
+    }
+
+    async fn verify_active_slurm_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+    ) -> Result<Job> {
+        if !self.settings.verify_job_slurm_token(job_id, raw_token) {
+            return Err(BurlError::Unauthorized(
+                "invalid job SLURM token".to_string(),
+            ));
+        }
+        let job = self
+            .store
+            .get_job(job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(job_id))?;
+        if !job.status.is_active() {
+            return Err(BurlError::InvalidState(format!(
+                "job '{job_id}' is no longer active (status: {})",
+                job.status
+            )));
+        }
+        Ok(job)
+    }
+
+    pub async fn slurm_submit_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+        req: burl_core::SlurmSubmitRequest,
+    ) -> Result<burl_core::SlurmSubmittedJobInfo> {
+        let job = self.verify_active_slurm_job(job_id, raw_token).await?;
+        let policy = self.settings.policy_engine().await;
+        let decision = policy.evaluate_command(&req.command);
+        if decision.action == PolicyAction::Deny {
+            let reason = if decision.reason.trim().is_empty() {
+                "blocked by policy".to_string()
+            } else {
+                decision.reason
+            };
+            return Err(BurlError::Forbidden(format!(
+                "SLURM job command denied by policy: {reason}"
+            )));
+        }
+
+        let ws_dir = match self.resolve_job_workspace_target(job_id).await? {
+            WorkspaceTarget::Local(p) => p,
+            WorkspaceTarget::RemoteExec(_) => {
+                return Err(BurlError::InvalidState(
+                    "SLURM cluster submission requires a control-plane accessible workspace (local, container, SLURM, or K8s shared RWX PVC)".to_string(),
+                ));
+            }
+        };
+
+        let started_at = Utc::now();
+        let cmd_preview: String = req.command.trim().chars().take(160).collect();
+        let info = self
+            .slurm_cluster
+            .submit_for_job(job_id, &ws_dir, req)
+            .await?;
+        let finished_at = Utc::now();
+
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "[slurm] Submitted job {} ({}) — state: {} — cmd: {}",
+                        info.slurm_job_id, info.name, info.state, cmd_preview
+                    ),
+                },
+            )
+            .await;
+
+        let _ = self
+            .audit
+            .record_command(NewCommandRun {
+                job_id,
+                job_title: job.title.clone(),
+                repo_path: job.repo_path.clone(),
+                agent: job.agent,
+                turn: Some(job.turns),
+                event_seq: None,
+                tool_call_id: Some(format!("slurm-{}", info.slurm_job_id)),
+                tool_name: "slurm_submit".to_string(),
+                command: format!("[slurm:{}] {}", info.slurm_job_id, cmd_preview),
+                working_dir: Some(info.workdir.clone()),
+                started_at,
+                finished_at: Some(finished_at),
+                duration_ms: Some((finished_at - started_at).num_milliseconds().max(0)),
+                exit_code: info.exit_code,
+                output_excerpt: info.output_tail.clone(),
+                approval_outcome: ApprovalOutcome::Auto,
+                policy_rule: decision.rule_name,
+                policy_action: Some(decision.action),
+                actor_id: job.created_by,
+                actor_name: job.created_by_name.clone(),
+            })
+            .await;
+
+        Ok(info)
+    }
+
+    pub async fn slurm_status_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+        slurm_job_id: &str,
+        wait_secs: u64,
+    ) -> Result<burl_core::SlurmSubmittedJobInfo> {
+        let _ = self.verify_active_slurm_job(job_id, raw_token).await?;
+        self.slurm_cluster
+            .status_for_job(job_id, slurm_job_id, wait_secs)
+            .await
+    }
+
+    pub async fn slurm_logs_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+        slurm_job_id: &str,
+        tail_lines: Option<usize>,
+    ) -> Result<burl_core::SlurmJobLogsResponse> {
+        let _ = self.verify_active_slurm_job(job_id, raw_token).await?;
+        self.slurm_cluster
+            .logs_for_job(job_id, slurm_job_id, tail_lines)
+            .await
+    }
+
+    pub async fn slurm_cancel_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+        slurm_job_id: &str,
+    ) -> Result<burl_core::SlurmSubmittedJobInfo> {
+        let _ = self.verify_active_slurm_job(job_id, raw_token).await?;
+        let info = self
+            .slurm_cluster
+            .cancel_for_job(job_id, slurm_job_id)
+            .await?;
+        let _ = self
+            .emit_event(
+                job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Warn,
+                    message: format!(
+                        "[slurm] Cancelled SLURM job {} (state: {})",
+                        info.slurm_job_id, info.state
+                    ),
+                },
+            )
+            .await;
+        Ok(info)
+    }
+
+    pub async fn slurm_list_for_job(
+        &self,
+        job_id: Uuid,
+        raw_token: &str,
+    ) -> Result<Vec<burl_core::SlurmSubmittedJobInfo>> {
+        let _ = self.verify_active_slurm_job(job_id, raw_token).await?;
+        self.slurm_cluster.list_for_job(job_id).await
+    }
+
+    async fn resolve_actor_for_job_owner(&self, job: &Job) -> Result<ActorContext> {
+        if let Some(uid) = job.created_by {
+            let user = self.store.get_user(uid).await?.ok_or_else(|| {
+                BurlError::Forbidden(format!(
+                    "parent job owner '{uid}' no longer exists; refusing to auto-spawn"
+                ))
+            })?;
+            if user.disabled {
+                return Err(BurlError::Forbidden(format!(
+                    "parent job owner '{}' is disabled; refusing to auto-spawn",
+                    user.username
+                )));
+            }
+            if !user.role.can_create_jobs() {
+                return Err(BurlError::Forbidden(format!(
+                    "parent job owner '{}' lacks permission to create jobs",
+                    user.username
+                )));
+            }
+            Ok(ActorContext::from_user(
+                &user,
+                burl_core::AuthMethod::SessionCookie,
+            ))
+        } else {
+            Ok(ActorContext::synthetic_admin(burl_core::AuthMethod::Loopback))
+        }
+    }
+
+    /// Spawns a follow-up or parallel child job on behalf of an active parent job.
+    /// Authenticated via `BURL_JOB_SPAWN_TOKEN` and bounded by `auto_spawn_max_depth` and
+    /// `auto_spawn_max_children` (clamped by server-wide hard caps).
+    pub async fn spawn_child_job_for_job(
+        self: &Arc<Self>,
+        parent_job_id: Uuid,
+        raw_token: &str,
+        req: burl_core::SpawnChildJobRequest,
+    ) -> Result<burl_core::SpawnChildJobResponse> {
+        if !self.settings.verify_job_spawn_token(parent_job_id, raw_token) {
+            return Err(BurlError::Unauthorized(
+                "invalid job spawn token".to_string(),
+            ));
+        }
+
+        let _spawn_guard = self.auto_spawn_lock.lock().await;
+
+        let parent = self
+            .store
+            .get_job(parent_job_id)
+            .await?
+            .ok_or(BurlError::JobNotFound(parent_job_id))?;
+        if !parent.status.is_active() {
+            return Err(BurlError::InvalidState(format!(
+                "parent job '{parent_job_id}' is no longer active (status: {})",
+                parent.status
+            )));
+        }
+        if !parent.auto_spawn_jobs {
+            return Err(BurlError::Forbidden(
+                "auto-create jobs is not enabled for this job".to_string(),
+            ));
+        }
+
+        let prompt_trimmed = req.prompt.trim();
+        if prompt_trimmed.is_empty() {
+            return Err(BurlError::InvalidRequest(
+                "spawn_job prompt cannot be empty".to_string(),
+            ));
+        }
+
+        let cfg = self.settings.get_auto_spawn_config().await?;
+        let max_depth = cfg.effective_max_depth(parent.auto_spawn_max_depth);
+        let max_children = cfg.effective_max_children(parent.auto_spawn_max_children);
+
+        if parent.spawn_depth >= max_depth {
+            return Err(BurlError::InvalidState(format!(
+                "auto-spawn depth limit reached ({}/{max_depth}); cannot spawn further child jobs",
+                parent.spawn_depth
+            )));
+        }
+
+        let existing_children = self.store.count_child_jobs(parent_job_id).await? as u32;
+        if existing_children >= max_children {
+            return Err(BurlError::InvalidState(format!(
+                "auto-spawn child limit reached ({existing_children}/{max_children}) for parent job {parent_job_id}"
+            )));
+        }
+
+        let actor = self.resolve_actor_for_job_owner(&parent).await?;
+        let child_agent = req.agent.unwrap_or(parent.agent);
+        if child_agent == AgentKind::CustomShell && !actor.role.can_manage_system() {
+            return Err(BurlError::Forbidden(
+                "cannot spawn custom-shell child job without Admin or Operator role".to_string(),
+            ));
+        }
+
+        let child_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| derive_title(prompt_trimmed));
+
+        let root_id = self.resolve_auto_spawn_root_job_id(&parent).await;
+        let auto_branch_name = format!("burl/auto-{}", &root_id.to_string()[..8]);
+        let child_base_branch = req
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if cfg.auto_commit_to_branch
+                    && local_git_branch_exists(Path::new(&parent.repo_path), &auto_branch_name)
+                {
+                    Some(auto_branch_name.clone())
+                } else {
+                    parent.base_branch.clone()
+                }
+            });
+
+        let create_task = req.create_project_task.unwrap_or(true);
+        let mut linked_task_id: Option<Uuid> = None;
+        if create_task {
+            if let Some(project_id) = parent.project_id {
+                let priority = req
+                    .priority
+                    .as_deref()
+                    .and_then(|s| s.parse::<burl_core::ProjectTaskPriority>().ok())
+                    .unwrap_or(burl_core::ProjectTaskPriority::Medium);
+                let now = Utc::now();
+                let task = burl_core::ProjectTask {
+                    id: Uuid::new_v4(),
+                    project_id,
+                    title: child_title.clone(),
+                    description: prompt_trimmed.to_string(),
+                    status: burl_core::ProjectTaskStatus::Todo,
+                    priority,
+                    labels: vec!["auto-spawned".to_string()],
+                    default_agent: Some(child_agent),
+                    default_model: req.model.clone().or_else(|| parent.model.clone()),
+                    base_branch: child_base_branch.clone(),
+                    latest_job_id: None,
+                    created_by: actor.user_id,
+                    created_by_name: Some(actor.display_name.clone()),
+                    created_at: now,
+                    updated_at: now,
+                };
+                if self.store.create_project_task(&task).await.is_ok() {
+                    linked_task_id = Some(task.id);
+                }
+            }
+        }
+
+        let child_depth = parent.spawn_depth.saturating_add(1);
+        let child_req = CreateJobRequest {
+            title: Some(child_title.clone()),
+            prompt: prompt_trimmed.to_string(),
+            agent: child_agent,
+            runtime_plugin_id: if child_agent == AgentKind::Plugin {
+                parent.runtime_plugin_id.clone()
+            } else {
+                None
+            },
+            repo_path: Some(parent.repo_path.clone()),
+            base_branch: child_base_branch,
+            command_override: None,
+            model: req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| parent.model.clone()),
+            require_approval: parent.require_approval,
+            max_turns: parent.max_turns,
+            max_cost_usd: parent.max_cost_usd,
+            thinking_token_budget: parent.thinking_token_budget,
+            orchestrator_model: parent.orchestrator_model.clone(),
+            orchestrator_thinking_token_budget: parent.orchestrator_thinking_token_budget,
+            system_prompt: parent.system_prompt.clone(),
+            system_prompt_replace: parent.system_prompt_replace,
+            visibility: Some(parent.visibility),
+            project_id: parent.project_id,
+            task_id: linked_task_id,
+            runner_tags: req.runner_tags.unwrap_or_else(|| parent.runner_tags.clone()),
+            queue: req.queue.or_else(|| parent.queue.clone()),
+            auto_spawn_jobs: Some(true),
+            auto_spawn_max_depth: Some(max_depth),
+            auto_spawn_max_children: Some(max_children),
+        };
+
+        let spawned = self
+            .create_and_start_job_internal(
+                child_req,
+                &actor,
+                HashMap::new(),
+                None,
+                Some((parent_job_id, child_depth)),
+            )
+            .await?;
+
+        let remaining = max_children.saturating_sub(existing_children + 1);
+        let _ = self
+            .emit_event(
+                parent_job_id,
+                EventPayload::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "[auto-spawn] Spawned child job \"{}\" ({}, depth {}/{}, {} child slot(s) remaining)",
+                        spawned.title,
+                        &spawned.id.to_string()[..8],
+                        child_depth,
+                        max_depth,
+                        remaining
+                    ),
+                },
+            )
+            .await;
+
+        crate::auth::record_control_audit(
+            &self.store,
+            Some(&actor),
+            "job.auto_spawned",
+            Some("job"),
+            Some(&spawned.id.to_string()),
+            format!(
+                "Job {} spawned child job '{}' (depth {}/{})",
+                parent_job_id, spawned.title, child_depth, max_depth
+            ),
+            serde_json::json!({
+                "parent_job_id": parent_job_id,
+                "child_job_id": spawned.id,
+                "spawn_depth": child_depth,
+                "max_depth": max_depth,
+                "trigger": "agent_tool",
+                "task_id": linked_task_id,
+            }),
+            None,
+        )
+        .await;
+
+        Ok(burl_core::SpawnChildJobResponse {
+            job_id: spawned.id,
+            title: spawned.title,
+            status: spawned.status,
+            spawn_depth: child_depth,
+            task_id: linked_task_id,
+            remaining_children: remaining,
+        })
+    }
+
+    /// Walks `parent_job_id` up to the root job of an autonomous spawn tree (bounded to 20 hops).
+    async fn resolve_auto_spawn_root_job_id(&self, job: &Job) -> Uuid {
+        let mut current_id = job.id;
+        let mut next_parent = job.parent_job_id;
+        for _ in 0..20 {
+            let Some(pid) = next_parent else {
+                break;
+            };
+            current_id = pid;
+            match self.store.get_job(pid).await {
+                Ok(Some(p)) => next_parent = p.parent_job_id,
+                _ => break,
+            }
+        }
+        current_id
+    }
+
+    /// Auto-commits any uncommitted edits in a completed autonomous job's workspace to its branch,
+    /// syncs the committed ref back to the shared autonomous branch `burl/auto-<root-short-id>`
+    /// in the parent local repository (when applicable), and returns the branch name for child jobs
+    /// to build upon.
+    async fn auto_commit_autonomous_job(
+        &self,
+        job: &Job,
+        actor: &ActorContext,
+    ) -> Option<String> {
+        let target = match self.resolve_job_workspace_target(job.id).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(job_id = %job.id, error = %e, "auto-commit: failed to resolve workspace");
+                return None;
+            }
+        };
+        let exec = match &target {
+            WorkspaceTarget::Local(ws) => crate::workspace::WorkspaceExec::Local(ws),
+            WorkspaceTarget::RemoteExec(jid) => crate::workspace::WorkspaceExec::Remote {
+                runner: self.runner.as_ref(),
+                job_id: *jid,
+            },
+        };
+
+        let status = match crate::workspace::git_status(exec).await {
+            Ok(s) if s.is_git_repo => s,
+            _ => return None,
+        };
+
+        let current_branch = status
+            .branch
+            .clone()
+            .filter(|b| !b.is_empty() && b != "HEAD")
+            .or_else(|| job.worktree_branch.clone());
+
+        let author = crate::workspace::GitAuthor {
+            name: actor.display_name.clone(),
+            email: actor
+                .email
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{}@burl.local", actor.username)),
+        };
+
+        let mut committed_now = false;
+        if !status.clean {
+            let commit_msg = format!(
+                "burl(auto): {} [{}]",
+                job.title.trim(),
+                &job.id.to_string()[..8]
+            );
+            match crate::workspace::git_commit(
+                exec,
+                &crate::workspace::GitCommitRequest {
+                    message: commit_msg.clone(),
+                    stage_all: true,
+                },
+                Some(&author),
+            )
+            .await
+            {
+                Ok(res) => {
+                    committed_now = true;
+                    let branch_label = current_branch.as_deref().unwrap_or("HEAD");
+                    let _ = self
+                        .emit_event(
+                            job.id,
+                            EventPayload::SystemNotice {
+                                level: NoticeLevel::Info,
+                                message: format!(
+                                    "[auto-commit] Committed changes to branch '{branch_label}': {}",
+                                    res.output.lines().next().unwrap_or(&commit_msg)
+                                ),
+                            },
+                        )
+                        .await;
+                    crate::auth::record_control_audit(
+                        &self.store,
+                        Some(actor),
+                        "job.auto_committed",
+                        Some("job"),
+                        Some(&job.id.to_string()),
+                        format!(
+                            "Auto-committed autonomous job '{}' to branch '{}'",
+                            job.title, branch_label
+                        ),
+                        serde_json::json!({
+                            "job_id": job.id,
+                            "branch": branch_label,
+                            "message": commit_msg,
+                        }),
+                        None,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let _ = self
+                        .emit_event(
+                            job.id,
+                            EventPayload::SystemNotice {
+                                level: NoticeLevel::Warn,
+                                message: format!("[auto-commit] Failed to commit workspace changes: {e}"),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // Sync the committed HEAD into the parent local repository onto the shared autonomous
+        // branch `burl/auto-<root-short-id>` (fast-forward only so parallel children never clobber
+        // each other's commits) and the per-job branch ref (important for multi-user standalone clones).
+        let root_id = self.resolve_auto_spawn_root_job_id(job).await;
+        let auto_branch = format!("burl/auto-{}", &root_id.to_string()[..8]);
+        if let WorkspaceTarget::Local(ws_dir) = &target {
+            let repo_dir = PathBuf::from(&job.repo_path);
+            if repo_dir.is_dir() && repo_dir.join(".git").exists() {
+                if let Some(ref jb) = current_branch {
+                    let _ = sync_branch_ref_into_local_repo(&repo_dir, ws_dir, jb, true).await;
+                }
+                match sync_branch_ref_into_local_repo(&repo_dir, ws_dir, &auto_branch, false).await
+                {
+                    Ok(true) => {
+                        if committed_now {
+                            let _ = self
+                                .emit_event(
+                                    job.id,
+                                    EventPayload::SystemNotice {
+                                        level: NoticeLevel::Info,
+                                        message: format!(
+                                            "[auto-commit] Updated shared autonomous branch '{auto_branch}' in repository."
+                                        ),
+                                    },
+                                )
+                                .await;
+                        }
+                        return Some(auto_branch);
+                    }
+                    Ok(false) => {
+                        // Diverged parallel child — keep its own branch ref intact without force-pushing.
+                        if let Some(ref jb) = current_branch {
+                            if local_git_branch_exists(&repo_dir, jb) {
+                                return Some(jb.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!(
+                            job_id = %job.id,
+                            branch = %auto_branch,
+                            error = %e,
+                            "auto-commit: failed to sync autonomous branch ref into parent repo"
+                        );
+                    }
+                }
+            }
+        }
+
+        current_branch
+    }
+
+    /// Runs asynchronously after a job with `auto_spawn_jobs = true` succeeds:
+    /// 0. Auto-commits any uncommitted changes to the job's branch (and updates `burl/auto-<root>`).
+    /// 1. If the job already spawned children while running, does not duplicate work.
+    /// 2. Otherwise, extracts actionable Suggested Actions and spawns them (up to child cap).
+    /// 3. If no suggested actions were found and the job belongs to a Project, launches the
+    ///    next highest-priority `Todo` task in that Project so the backlog keeps moving.
+    fn handle_auto_spawn_on_succeeded(
+        self: Arc<Self>,
+        parent: Job,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+        if !parent.auto_spawn_jobs || parent.status != JobStatus::Succeeded {
+            return;
+        }
+        let _spawn_guard = self.auto_spawn_lock.lock().await;
+
+        let cfg = match self.settings.get_auto_spawn_config().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(job_id = %parent.id, error = %e, "auto-spawn: failed to read config");
+                return;
+            }
+        };
+
+        let actor = match self.resolve_actor_for_job_owner(&parent).await {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = self
+                    .emit_event(
+                        parent.id,
+                        EventPayload::SystemNotice {
+                            level: NoticeLevel::Warn,
+                            message: format!("[auto-spawn] Skipped completion automation: {e}"),
+                        },
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        // 0. Always auto-commit completed autonomous task edits to a branch (even for leaf tasks)
+        let next_base_branch = if cfg.auto_commit_to_branch {
+            self.auto_commit_autonomous_job(&parent, &actor)
+                .await
+                .or_else(|| parent.base_branch.clone())
+        } else {
+            parent.base_branch.clone()
+        };
+
+        // Mark linked Project Task done once the autonomous job succeeded and committed
+        if let (Some(project_id), Some(task_id)) = (parent.project_id, parent.task_id) {
+            if let Ok(Some(mut task)) = self.store.get_project_task(task_id).await {
+                if task.project_id == project_id
+                    && task.status != burl_core::ProjectTaskStatus::Done
+                {
+                    task.status = burl_core::ProjectTaskStatus::Done;
+                    task.updated_at = Utc::now();
+                    let _ = self.store.update_project_task(&task).await;
+                }
+            }
+        }
+
+        let max_depth = cfg.effective_max_depth(parent.auto_spawn_max_depth);
+        let max_children = cfg.effective_max_children(parent.auto_spawn_max_children);
+
+        if parent.spawn_depth >= max_depth {
+            let _ = self
+                .emit_event(
+                    parent.id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Info,
+                        message: format!(
+                            "[auto-spawn] Reached max auto-spawn depth ({}/{}); stopping chain here.",
+                            parent.spawn_depth, max_depth
+                        ),
+                    },
+                )
+                .await;
+            return;
+        }
+
+        let existing_children = match self.store.count_child_jobs(parent.id).await {
+            Ok(n) => n as u32,
+            Err(e) => {
+                warn!(job_id = %parent.id, error = %e, "auto-spawn: failed to count children");
+                return;
+            }
+        };
+        if existing_children > 0 {
+            let _ = self
+                .emit_event(
+                    parent.id,
+                    EventPayload::SystemNotice {
+                        level: NoticeLevel::Info,
+                        message: format!(
+                            "[auto-spawn] Parent already spawned {} child job(s) during execution; skipping completion auto-spawn.",
+                            existing_children
+                        ),
+                    },
+                )
+                .await;
+            return;
+        }
+
+        let child_depth = parent.spawn_depth.saturating_add(1);
+        let mut spawned_count: u32 = 0;
+
+        // 1. Extract and spawn Suggested Actions from the completed job's output
+        if cfg.auto_spawn_on_completion {
+            if let Ok(events) = self.store.list_events_after(parent.id, 0, 5000).await {
+                let actions = crate::suggested_actions::extract_suggested_actions(
+                    &events,
+                    max_children as usize,
+                );
+                for action in actions {
+                    let mut linked_task_id: Option<Uuid> = None;
+                    if let Some(project_id) = parent.project_id {
+                        let now = Utc::now();
+                        let task = burl_core::ProjectTask {
+                            id: Uuid::new_v4(),
+                            project_id,
+                            title: action.title.clone(),
+                            description: action.prompt.clone(),
+                            status: burl_core::ProjectTaskStatus::Todo,
+                            priority: action.priority,
+                            labels: vec!["auto-spawned".to_string()],
+                            default_agent: Some(parent.agent),
+                            default_model: parent.model.clone(),
+                            base_branch: next_base_branch.clone(),
+                            latest_job_id: None,
+                            created_by: actor.user_id,
+                            created_by_name: Some(actor.display_name.clone()),
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        if self.store.create_project_task(&task).await.is_ok() {
+                            linked_task_id = Some(task.id);
+                        }
+                    }
+
+                    let child_req = CreateJobRequest {
+                        title: Some(action.title.clone()),
+                        prompt: format!(
+                            "Follow-up task auto-spawned from completed job \"{}\" ({}):\n\n{}",
+                            parent.title,
+                            &parent.id.to_string()[..8],
+                            action.prompt
+                        ),
+                        agent: parent.agent,
+                        runtime_plugin_id: parent.runtime_plugin_id.clone(),
+                        repo_path: Some(parent.repo_path.clone()),
+                        base_branch: next_base_branch.clone(),
+                        command_override: None,
+                        model: parent.model.clone(),
+                        require_approval: parent.require_approval,
+                        max_turns: parent.max_turns,
+                        max_cost_usd: parent.max_cost_usd,
+                        thinking_token_budget: parent.thinking_token_budget,
+                        orchestrator_model: parent.orchestrator_model.clone(),
+                        orchestrator_thinking_token_budget: parent
+                            .orchestrator_thinking_token_budget,
+                        system_prompt: parent.system_prompt.clone(),
+                        system_prompt_replace: parent.system_prompt_replace,
+                        visibility: Some(parent.visibility),
+                        project_id: parent.project_id,
+                        task_id: linked_task_id,
+                        runner_tags: parent.runner_tags.clone(),
+                        queue: parent.queue.clone(),
+                        auto_spawn_jobs: Some(true),
+                        auto_spawn_max_depth: Some(max_depth),
+                        auto_spawn_max_children: Some(max_children),
+                    };
+
+                    match self
+                        .create_and_start_job_internal(
+                            child_req,
+                            &actor,
+                            HashMap::new(),
+                            None,
+                            Some((parent.id, child_depth)),
+                        )
+                        .await
+                    {
+                        Ok(child) => {
+                            spawned_count += 1;
+                            let _ = self
+                                .emit_event(
+                                    parent.id,
+                                    EventPayload::SystemNotice {
+                                        level: NoticeLevel::Info,
+                                        message: format!(
+                                            "[auto-spawn] Auto-launched suggested follow-up \"{}\" ({}, depth {}/{})",
+                                            child.title,
+                                            &child.id.to_string()[..8],
+                                            child_depth,
+                                            max_depth
+                                        ),
+                                    },
+                                )
+                                .await;
+                            crate::auth::record_control_audit(
+                                &self.store,
+                                Some(&actor),
+                                "job.auto_spawned",
+                                Some("job"),
+                                Some(&child.id.to_string()),
+                                format!(
+                                    "Completion auto-spawn launched '{}' from parent {}",
+                                    child.title, parent.id
+                                ),
+                                serde_json::json!({
+                                    "parent_job_id": parent.id,
+                                    "child_job_id": child.id,
+                                    "spawn_depth": child_depth,
+                                    "trigger": "completion_suggestion",
+                                    "task_id": linked_task_id,
+                                }),
+                                None,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .emit_event(
+                                    parent.id,
+                                    EventPayload::SystemNotice {
+                                        level: NoticeLevel::Warn,
+                                        message: format!(
+                                            "[auto-spawn] Failed to launch suggested follow-up \"{}\": {e}",
+                                            action.title
+                                        ),
+                                    },
+                                )
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. If no suggested actions were spawned and job is linked to a Project, launch next Todo task
+        if spawned_count == 0 && cfg.auto_spawn_next_project_task {
+            if let Some(project_id) = parent.project_id {
+                if let Ok(tasks) = self.store.list_project_tasks(project_id).await {
+                    let priority_rank = |p: burl_core::ProjectTaskPriority| -> u8 {
+                        match p {
+                            burl_core::ProjectTaskPriority::Urgent => 0,
+                            burl_core::ProjectTaskPriority::High => 1,
+                            burl_core::ProjectTaskPriority::Medium => 2,
+                            burl_core::ProjectTaskPriority::Low => 3,
+                        }
+                    };
+                    let mut todo_tasks: Vec<_> = tasks
+                        .into_iter()
+                        .filter(|t| {
+                            t.status == burl_core::ProjectTaskStatus::Todo
+                                && Some(t.id) != parent.task_id
+                        })
+                        .collect();
+                    todo_tasks.sort_by(|a, b| {
+                        priority_rank(a.priority)
+                            .cmp(&priority_rank(b.priority))
+                            .then_with(|| a.created_at.cmp(&b.created_at))
+                    });
+
+                    if let Some(next_task) = todo_tasks.into_iter().next() {
+                        let task_prompt = if next_task.description.trim().is_empty() {
+                            next_task.title.clone()
+                        } else {
+                            format!("{}\n\n{}", next_task.title, next_task.description.trim())
+                        };
+                        let child_req = CreateJobRequest {
+                            title: Some(next_task.title.clone()),
+                            prompt: task_prompt,
+                            agent: next_task.default_agent.unwrap_or(parent.agent),
+                            runtime_plugin_id: parent.runtime_plugin_id.clone(),
+                            repo_path: Some(parent.repo_path.clone()),
+                            base_branch: next_base_branch
+                                .clone()
+                                .or_else(|| next_task.base_branch.clone())
+                                .or_else(|| parent.base_branch.clone()),
+                            command_override: None,
+                            model: next_task
+                                .default_model
+                                .clone()
+                                .or_else(|| parent.model.clone()),
+                            require_approval: parent.require_approval,
+                            max_turns: parent.max_turns,
+                            max_cost_usd: parent.max_cost_usd,
+                            thinking_token_budget: parent.thinking_token_budget,
+                            orchestrator_model: parent.orchestrator_model.clone(),
+                            orchestrator_thinking_token_budget: parent
+                                .orchestrator_thinking_token_budget,
+                            system_prompt: parent.system_prompt.clone(),
+                            system_prompt_replace: parent.system_prompt_replace,
+                            visibility: Some(parent.visibility),
+                            project_id: Some(project_id),
+                            task_id: Some(next_task.id),
+                            runner_tags: parent.runner_tags.clone(),
+                            queue: parent.queue.clone(),
+                            auto_spawn_jobs: Some(true),
+                            auto_spawn_max_depth: Some(max_depth),
+                            auto_spawn_max_children: Some(max_children),
+                        };
+
+                        match self
+                            .create_and_start_job_internal(
+                                child_req,
+                                &actor,
+                                HashMap::new(),
+                                None,
+                                Some((parent.id, child_depth)),
+                            )
+                            .await
+                        {
+                            Ok(child) => {
+                                let _ = self
+                                    .emit_event(
+                                        parent.id,
+                                        EventPayload::SystemNotice {
+                                            level: NoticeLevel::Info,
+                                            message: format!(
+                                                "[auto-spawn] Auto-launched next Project task \"{}\" ({}, depth {}/{})",
+                                                child.title,
+                                                &child.id.to_string()[..8],
+                                                child_depth,
+                                                max_depth
+                                            ),
+                                        },
+                                    )
+                                    .await;
+                                crate::auth::record_control_audit(
+                                    &self.store,
+                                    Some(&actor),
+                                    "job.auto_spawned",
+                                    Some("job"),
+                                    Some(&child.id.to_string()),
+                                    format!(
+                                        "Completion auto-spawn launched next project task '{}' from parent {}",
+                                        child.title, parent.id
+                                    ),
+                                    serde_json::json!({
+                                        "parent_job_id": parent.id,
+                                        "child_job_id": child.id,
+                                        "spawn_depth": child_depth,
+                                        "trigger": "next_project_task",
+                                        "task_id": next_task.id,
+                                    }),
+                                    None,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let _ = self
+                                    .emit_event(
+                                        parent.id,
+                                        EventPayload::SystemNotice {
+                                            level: NoticeLevel::Warn,
+                                            message: format!(
+                                                "[auto-spawn] Failed to launch next Project task \"{}\": {e}",
+                                                next_task.title
+                                            ),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        })
+    }
+
     /// Executes an ephemeral build/test container/Pod on behalf of an active job.
     /// Authenticated via a job-scoped HMAC token (valid across all HA replicas while the job is active),
     /// policy-checked, audited in `job_command_runs`, and surfaced on the job timeline.
@@ -1532,6 +2566,12 @@ impl JobManager {
         if to.is_terminal() {
             self.notifier.notify_terminal(&updated);
         }
+        if to == JobStatus::Succeeded && updated.auto_spawn_jobs {
+            if let Some(mgr) = self.self_weak.upgrade() {
+                let finished_job = updated.clone();
+                tokio::spawn(mgr.handle_auto_spawn_on_succeeded(finished_job));
+            }
+        }
         Ok(updated)
     }
 
@@ -1813,7 +2853,7 @@ impl JobManager {
         actor: &ActorContext,
         extra_env: HashMap<String, String>,
     ) -> Result<Job> {
-        self.create_and_start_job_internal(req, actor, extra_env, None)
+        self.create_and_start_job_internal(req, actor, extra_env, None, None)
             .await
     }
 
@@ -1823,6 +2863,7 @@ impl JobManager {
         actor: &ActorContext,
         extra_env: HashMap<String, String>,
         comparison_id: Option<Uuid>,
+        parent_lineage: Option<(Uuid, u32)>,
     ) -> Result<Job> {
         let _spend_guard = self.spend_limit_lock.lock().await;
         self.enforce_monthly_spend_limits(actor).await?;
@@ -2086,6 +3127,31 @@ impl JobManager {
             .map(ToString::to_string);
         let system_prompt_replace = req.system_prompt_replace && system_prompt.is_some();
 
+        let auto_spawn_cfg = self
+            .settings
+            .get_auto_spawn_config()
+            .await
+            .unwrap_or_default();
+        let auto_spawn_jobs = req
+            .auto_spawn_jobs
+            .unwrap_or(auto_spawn_cfg.default_enabled);
+        let auto_spawn_max_depth = if auto_spawn_jobs {
+            Some(auto_spawn_cfg.effective_max_depth(req.auto_spawn_max_depth))
+        } else {
+            req.auto_spawn_max_depth
+                .map(|d| d.min(auto_spawn_cfg.hard_max_depth))
+        };
+        let auto_spawn_max_children = if auto_spawn_jobs {
+            Some(auto_spawn_cfg.effective_max_children(req.auto_spawn_max_children))
+        } else {
+            req.auto_spawn_max_children
+                .map(|c| c.clamp(1, auto_spawn_cfg.hard_max_children))
+        };
+        let (parent_job_id, spawn_depth) = match parent_lineage {
+            Some((pid, depth)) => (Some(pid), depth),
+            None => (None, 0),
+        };
+
         let job = Job {
             id: Uuid::new_v4(),
             title,
@@ -2133,6 +3199,13 @@ impl JobManager {
             queue: job_queue,
             assigned_node_id: None,
             assigned_node_name: None,
+            auto_spawn_jobs,
+            auto_spawn_max_depth,
+            auto_spawn_max_children,
+            parent_job_id,
+            spawn_depth,
+            applied_to_project_at: None,
+            applied_commit_sha: None,
         };
 
         // Atomically reserve/enqueue in the scheduler while still holding `_spend_guard` so
@@ -2489,12 +3562,16 @@ impl JobManager {
                 task_id: None,
                 runner_tags: Vec::new(),
                 queue: None,
+                auto_spawn_jobs: Some(false),
+                auto_spawn_max_depth: None,
+                auto_spawn_max_children: None,
             };
             self.create_and_start_job_internal(
                 job_req,
                 actor,
                 HashMap::new(),
                 Some(comparison.id),
+                None,
             )
             .await?;
         }
@@ -2830,6 +3907,7 @@ impl JobManager {
             Ok(Some(u)) => u,
             Ok(None) => {
                 self.scheduler.cancel_queued(job_id);
+        self.slurm_cluster.cancel_all_for_burl_job(job_id).await;
                 drop(acquire_outcome);
                 return Err(BurlError::InvalidState(
                     "job is already active or no longer terminal".to_string(),
@@ -2837,6 +3915,7 @@ impl JobManager {
             }
             Err(e) => {
                 self.scheduler.cancel_queued(job_id);
+        self.slurm_cluster.cancel_all_for_burl_job(job_id).await;
                 drop(acquire_outcome);
                 return Err(e);
             }
@@ -3399,6 +4478,7 @@ impl JobManager {
                 tokio::select! {
                     _ = queued_cancel.cancelled() => {
                         self.scheduler.cancel_queued(job_id);
+        self.slurm_cluster.cancel_all_for_burl_job(job_id).await;
                         self.queued_cancels.write().await.remove(&job_id);
                         self.cancelled_jobs.write().await.remove(&job_id);
                         let _ = self
@@ -3702,6 +4782,9 @@ impl JobManager {
         let mut job_env_clone = job_extra_env.clone();
         self.inject_container_exec_env(job_id, &mut job_env_clone)
             .await;
+        self.inject_job_spawn_env(job, &mut job_env_clone).await;
+        self.inject_slurm_tools_env(job_id, &mut job_env_clone)
+            .await;
         let acp_sandbox_runner = if self.local_sandbox_active() {
             self.local_runner.clone()
         } else {
@@ -3957,6 +5040,7 @@ impl JobManager {
         let is_remote_node = self.is_remote_node_job(job_id).await;
         let is_local_sandboxed = self.local_sandbox_active() && !is_remote_node;
         let use_worker_bridge = self.is_containerized_runner()
+            || self.runner_name == "slurm"
             || is_remote_node
             || is_local_sandboxed
             || std::env::var("BURL_NATIVE_WORKER_MODE")
@@ -4087,6 +5171,7 @@ impl JobManager {
             let control_url = self.control_plane_url_for_job(job_id).await;
             let worker_token_cleanup = worker_token.clone();
             let job_owner_id = job.created_by;
+            let job_for_spawn_env = job.clone();
             tokio::spawn(async move {
                 let res = if mgr.is_containerized_runner() || is_remote_node || is_local_sandboxed {
                     let mut env_vars = HashMap::new();
@@ -4101,6 +5186,9 @@ impl JobManager {
                     env_vars.insert("BURL_WORKER_TOKEN".to_string(), worker_token);
                     mgr.inject_worker_tls_env(&mut env_vars);
                     mgr.inject_container_exec_env(job_id, &mut env_vars).await;
+                    mgr.inject_job_spawn_env(&job_for_spawn_env, &mut env_vars)
+                        .await;
+                    mgr.inject_slurm_tools_env(job_id, &mut env_vars).await;
                     env_vars.insert(
                         "BURL_WORKSPACE_DIR".to_string(),
                         handle_clone.path.display().to_string(),
@@ -4182,6 +5270,9 @@ impl JobManager {
                     .stderr(std::process::Stdio::piped());
                     let mut exec_env = HashMap::new();
                     mgr.inject_container_exec_env(job_id, &mut exec_env).await;
+                    mgr.inject_job_spawn_env(&job_for_spawn_env, &mut exec_env)
+                        .await;
+                    mgr.inject_slurm_tools_env(job_id, &mut exec_env).await;
                     for (k, v) in exec_env {
                         cmd.env(k, v);
                     }
@@ -4247,6 +5338,10 @@ impl JobManager {
             let ws_path = handle.path.clone();
             let mut extra_env_clone = job_extra_env.clone();
             self.inject_container_exec_env(job_id, &mut extra_env_clone)
+                .await;
+            self.inject_job_spawn_env(&job_clone, &mut extra_env_clone)
+                .await;
+            self.inject_slurm_tools_env(job_id, &mut extra_env_clone)
                 .await;
             tokio::spawn(async move {
                 burl_agent::native::run_native_job_with_mcp_and_env(
@@ -4631,6 +5726,9 @@ impl JobManager {
         }
         self.inject_user_home_env(job.created_by, &mut launch_spec.env);
         self.inject_container_exec_env(job_id, &mut launch_spec.env)
+            .await;
+        self.inject_job_spawn_env(job, &mut launch_spec.env).await;
+        self.inject_slurm_tools_env(job_id, &mut launch_spec.env)
             .await;
 
         let mut custom_shell_audit: Option<CustomShellAuditCtx> = None;
@@ -5144,6 +6242,7 @@ impl JobManager {
             .await;
 
         self.scheduler.cancel_queued(job_id);
+        self.slurm_cluster.cancel_all_for_burl_job(job_id).await;
         if let Some(tok) = self.queued_cancels.read().await.get(&job_id) {
             tok.cancel();
         }
@@ -5198,9 +6297,29 @@ impl JobManager {
             task_id: existing.task_id,
             runner_tags: existing.runner_tags,
             queue: existing.queue,
+            auto_spawn_jobs: Some(existing.auto_spawn_jobs),
+            auto_spawn_max_depth: existing.auto_spawn_max_depth,
+            auto_spawn_max_children: existing.auto_spawn_max_children,
         };
 
         self.create_and_start_job(req, actor).await
+    }
+
+    pub async fn mark_job_applied_to_project(
+        &self,
+        job_id: Uuid,
+        commit_sha: Option<&str>,
+    ) -> Result<Option<Job>> {
+        let updated = self
+            .store
+            .mark_job_applied_to_project(job_id, Utc::now(), commit_sha)
+            .await?;
+        if let Some(ref job) = updated {
+            let _ = self
+                .dashboard_tx
+                .send(DashboardEvent::JobUpdated { job: job.clone() });
+        }
+        Ok(updated)
     }
 
     pub async fn delete_job(&self, job_id: Uuid) -> Result<()> {
@@ -5540,6 +6659,81 @@ async fn collect_local_git_diff_stats(ws_dir: &Path) -> Option<(Vec<String>, usi
     Some(parse_git_numstat_and_porcelain(&numstat, &porcelain))
 }
 
+fn local_git_branch_exists(repo_dir: &Path, branch: &str) -> bool {
+    if !repo_dir.is_dir() || branch.trim().is_empty() {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("git");
+    burl_core::scrub_std_command_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Fetches `HEAD` from `source_ws` into `refs/heads/<target_branch>` inside `repo_dir`.
+/// When `allow_force` is `false`, performs a fast-forward-only update (returning `Ok(false)`
+/// cleanly if `target_branch` diverged, without clobbering commits from parallel children).
+async fn sync_branch_ref_into_local_repo(
+    repo_dir: &Path,
+    source_ws: &Path,
+    target_branch: &str,
+    allow_force: bool,
+) -> Result<bool> {
+    burl_core::validate_git_ref_name(target_branch)?;
+    let same_dir = std::fs::canonicalize(repo_dir)
+        .ok()
+        .zip(std::fs::canonicalize(source_ws).ok())
+        .is_some_and(|(a, b)| a == b);
+    if same_dir {
+        return Ok(true);
+    }
+
+    let refspec = if allow_force {
+        format!("+HEAD:refs/heads/{target_branch}")
+    } else {
+        format!("HEAD:refs/heads/{target_branch}")
+    };
+
+    let mut cmd = tokio::process::Command::new("git");
+    burl_core::scrub_std_command_env(cmd.as_std_mut());
+    let out = cmd
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["fetch", "--no-tags", "--"])
+        .arg(source_ws)
+        .arg(&refspec)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| BurlError::Runner(format!("git fetch autonomous branch failed: {e}")))?;
+
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !allow_force
+        && (stderr.contains("non-fast-forward") || stderr.contains("[rejected]"))
+    {
+        return Ok(false);
+    }
+    Err(BurlError::Runner(format!(
+        "git fetch into '{target_branch}' failed: {}",
+        stderr.trim()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5647,5 +6841,87 @@ mod tests {
             files,
             vec!["src/main.rs", "assets/logo.png", "src/new_file.rs", "src/renamed.rs"]
         );
+    }
+
+    #[tokio::test]
+    async fn sync_branch_ref_accumulates_fast_forward_and_protects_diverged_branches() {
+        let dir = std::env::temp_dir().join(format!("burl-autocommit-{}", Uuid::new_v4()));
+        let base_repo = dir.join("base");
+        let clone_a = dir.join("clone-a");
+        let clone_b = dir.join("clone-b");
+        std::fs::create_dir_all(&base_repo).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@burl.local"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+
+        run_git(&base_repo, &["init", "-b", "main"]);
+        std::fs::write(base_repo.join("README.md"), "init\n").unwrap();
+        run_git(&base_repo, &["add", "-A"]);
+        run_git(&base_repo, &["commit", "-m", "initial"]);
+
+        // Clone A commits task 1 -> creates shared autonomous branch `burl/auto-11111111`
+        let st = std::process::Command::new("git")
+            .args(["clone", "--no-hardlinks"])
+            .arg(&base_repo)
+            .arg(&clone_a)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(clone_a.join("task1.txt"), "one\n").unwrap();
+        run_git(&clone_a, &["add", "-A"]);
+        run_git(&clone_a, &["commit", "-m", "task 1"]);
+
+        assert!(sync_branch_ref_into_local_repo(
+            &base_repo,
+            &clone_a,
+            "burl/auto-11111111",
+            false
+        )
+        .await
+        .unwrap());
+        assert!(local_git_branch_exists(&base_repo, "burl/auto-11111111"));
+
+        // Clone A commits task 2 -> fast-forwards `burl/auto-11111111` cleanly
+        std::fs::write(clone_a.join("task2.txt"), "two\n").unwrap();
+        run_git(&clone_a, &["add", "-A"]);
+        run_git(&clone_a, &["commit", "-m", "task 2"]);
+        assert!(sync_branch_ref_into_local_repo(
+            &base_repo,
+            &clone_a,
+            "burl/auto-11111111",
+            false
+        )
+        .await
+        .unwrap());
+
+        // Parallel diverged clone B from `main` must NOT clobber `burl/auto-11111111` (returns Ok(false))
+        let st = std::process::Command::new("git")
+            .args(["clone", "--no-hardlinks", "-b", "main"])
+            .arg(&base_repo)
+            .arg(&clone_b)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(clone_b.join("parallel.txt"), "div\n").unwrap();
+        run_git(&clone_b, &["add", "-A"]);
+        run_git(&clone_b, &["commit", "-m", "parallel task"]);
+        assert!(!sync_branch_ref_into_local_repo(
+            &base_repo,
+            &clone_b,
+            "burl/auto-11111111",
+            false
+        )
+        .await
+        .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

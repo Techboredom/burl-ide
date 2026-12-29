@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.11] - 2026-12-29
+
+### Added
+- **Auto-Create Jobs (Autonomous Job Spawning):** Added a per-job **Auto-Create Jobs** toggle (`NewJobModal`, `burl run --auto-spawn` / `--no-auto-spawn`, `--auto-spawn-max-depth`, `--auto-spawn-max-children`, and Job Templates via schema migration `v19`) plus Admin default & safety-cap settings in **Settings → General → Auto-Create Jobs** (`GET/PUT /api/v1/settings/auto-spawn`). When enabled:
+  - **Mid-Run Spawning:** Agents gain the `spawn_job` tool (Native Rust Agent) and `burl spawn-job` CLI (`POST /api/v1/worker/jobs/{id}/spawn-job`, authenticated via job-scoped `BURL_JOB_SPAWN_TOKEN`) to queue independent child jobs while running.
+  - **Completion Auto-Launch & Auto-Commit to Branch:** When an auto-spawn job succeeds, Burl automatically stages & commits its workspace changes to its branch (syncing into a shared `burl/auto-<root-id>` branch in local/Project repos without clobbering parallel runs, and marking linked Project Tasks `Done`), then extracts actionable Suggested Actions (or launches the next highest-priority `Todo` task in the job's Project) branched directly off the accumulated autonomous branch up to configured max depth and max children caps.
+- **One-Click "Add All" in Suggested Actions:** Added an **Add All (N)** button to the Suggested Actions header bar (`SuggestedActionsPanel`) to add all unsaved suggestions to the selected project's task board in a single click.
+- **Persisted "Applied to Project" State:** Recorded `applied_to_project_at` and `applied_commit_sha` on jobs (migration `v19`, broadcast live over WebSockets) so **Apply Latest Job to Project** / **Apply to Project** switches to an **Applied to Project** badge once merged instead of remaining an unapplied action button.
+- **LiteLLM Proxy Provider Support:** Added `ModelProviderKind::Litellm` / `LlmProvider::Litellm` (`litellm/<model>`), `LITELLM_BASE_URL` / `LITELLM_API_KEY` / `LITELLM_MASTER_KEY` env auto-detection, `/v1/models` live discovery, secret redaction, and a Settings UI preset.
+- **Cloud LLM Providers (AWS Bedrock, Azure AI Foundry, Google Vertex AI):**
+  - **AWS Bedrock (`aws-bedrock` / `bedrock/<model>`):** Native Bedrock Converse API (`/model/{id}/converse`) with tool calling, Claude thinking budgets, pure-Rust AWS SigV4 signing (`ACCESS_KEY:SECRET_KEY[:SESSION_TOKEN]`) and Bedrock API Key Bearer auth, plus `/foundation-models` discovery.
+  - **Azure AI Foundry (`azure-foundry` / `azure/<model>`):** Supports Foundry `/openai/v1`, Foundry `/models`, and Azure OpenAI `/openai/deployments/{model}` endpoints with `api-key` or Entra `bearer:<token>` auth and model/deployment discovery.
+  - **Google Vertex AI (`vertex-ai` / `vertex/<model>`):** Vertex OpenAI-compatible endpoint normalization (including `projects/<p>/locations/<l>` shorthand and `global`), OAuth Bearer or `x-goog-api-key` Express auth, and Model Garden discovery fallback.
+- **Podman-ception (Nested & Remote Rootless Podman):** Added `PodmanRuntimeMode` detection (`Host`, `RemoteSocket`, `Nested`) across `burl-core`, `burl-runner-local`, and `burl-runner-container` with nested `--cgroup-manager=cgroupfs`, `--events-backend=file`, `--storage-driver` (`overlay`/`vfs`), `--cgroups=disabled` fallback, `BURL_PODMAN_HOST_*` path mapping, `deploy/Dockerfile.podman`, and `deploy/podman-compose.sandbox.yml`.
+- **SLURM HPC Connector (`burl-runner-slurm` + Iterative Cluster Testing Tools):**
+  - Added `burl-runner-slurm` (`--runner slurm`, `--slurm-*` flags, optional Apptainer/Singularity wrapping, shared-FS log streaming, and restart reconciliation) to run Burl jobs directly on SLURM clusters.
+  - Added **SLURM Cluster Submission & Monitoring Tools** (`SlurmClusterService`, **Settings → General → SLURM HPC Cluster Connector**, `GET/PUT /api/v1/settings/slurm`, `POST /api/v1/settings/slurm/test`, local `sbatch` or remote SSH login-node transport with automatic workspace sync & encrypted SSH keys, partition allowlist, policy/audit integration, auto-cancel on parent cancel) exposing `slurm_submit` / `slurm_status` / `slurm_logs` / `slurm_cancel` to the Native Rust Agent and `burl slurm submit|status|logs|cancel|list` to CLI agents so agents can submit code tests to SLURM, monitor progress, read output logs, and iterate automatically.
+
+### Fixed
+- **Git Credential Host Matching & Push Diagnostics:** Normalized saved and matched Git credential hosts (`host:port` and full URLs normalize cleanly to plain lowercase hostnames), added `*` wildcard fallback for Forge PR REST API tokens (`resolve_git_token_for_host`), and surfaced a clear Settings → Git Auth hint when `git push` fails due to missing credentials.
+
 ## [1.6.10] - 2026-12-25
 
 ### Added

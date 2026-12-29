@@ -60,6 +60,10 @@ export interface SuggestedJobDraft {
   taskId?: string | null;
   /** Carried over when re-running a failed/edited custom-shell/ACP/binary-override job. */
   commandOverride?: string | null;
+  /** Carried over when re-running a job with Auto-Create Jobs enabled. */
+  autoSpawnJobs?: boolean;
+  autoSpawnMaxDepth?: number | null;
+  autoSpawnMaxChildren?: number | null;
 }
 
 interface Props {
@@ -151,6 +155,7 @@ export function SuggestedActionsPanel({
   };
 
   const unspawnedActions = actions.filter((a) => !spawnedJobs[a.id]);
+  const unsavedTaskActions = actions.filter((a) => !savedTasks[a.id] && !spawnedJobs[a.id]);
   const allUnspawnedSelected =
     unspawnedActions.length > 0 && unspawnedActions.every((a) => selectedIds.has(a.id));
 
@@ -313,10 +318,27 @@ export function SuggestedActionsPanel({
     try {
       for (const action of selectedActions) {
         if (!savedTasks[action.id]) {
-          await saveActionAsTask(action);
+          const ok = await saveActionAsTask(action);
+          if (!ok) break;
         }
       }
       setSelectedIds(new Set());
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleAddAllTasks = async () => {
+    if (!selectedProject || unsavedTaskActions.length === 0) return;
+    setBatchBusy(true);
+    setError(null);
+    try {
+      for (const action of unsavedTaskActions) {
+        if (!savedTasks[action.id] && !spawnedJobs[action.id]) {
+          const ok = await saveActionAsTask(action);
+          if (!ok) break;
+        }
+      }
     } finally {
       setBatchBusy(false);
     }
@@ -376,6 +398,34 @@ export function SuggestedActionsPanel({
               />
               <span>Track as task</span>
             </label>
+          )}
+
+          {!collapsed && unspawnedActions.length > 0 && (selectedProject || projects.length > 0) && (
+            unsavedTaskActions.length > 0 ? (
+              <button
+                type="button"
+                disabled={!selectedProject || batchBusy || busyIds.size > 0}
+                onClick={() => void handleAddAllTasks()}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                title={
+                  selectedProject
+                    ? `Add all ${unsavedTaskActions.length} unsaved suggestions to "${selectedProject.name}" tasks`
+                    : "Select a project to add all suggestions to its task board"
+                }
+              >
+                {batchBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <BookmarkPlus className="h-3 w-3" />
+                )}
+                Add All ({unsavedTaskActions.length})
+              </button>
+            ) : selectedProject && Object.keys(savedTasks).length > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-950/40 px-2 py-0.5 text-[10.5px] text-indigo-300">
+                <Check className="h-3 w-3" />
+                All added
+              </span>
+            ) : null
           )}
 
           {!collapsed && unspawnedActions.length > 1 && (

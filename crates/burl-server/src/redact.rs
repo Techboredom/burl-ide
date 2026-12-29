@@ -42,6 +42,10 @@ fn redact_rules() -> &'static [RedactRule] {
                 replacement: "[REDACTED:BURL_PAT]",
             },
             RedactRule {
+                regex: Regex::new(r"burl_(?:exec|spawn|bndl|slurm)_[A-Za-z0-9_-]{16,}").unwrap(),
+                replacement: "[REDACTED:BURL_JOB_TOKEN]",
+            },
+            RedactRule {
                 regex: Regex::new(r"burl_fwh_[A-Za-z0-9_-]{16,}").unwrap(),
                 replacement: "[REDACTED:BURL_WEBHOOK_SECRET]",
             },
@@ -78,7 +82,7 @@ fn redact_rules() -> &'static [RedactRule] {
             },
             RedactRule {
                 regex: Regex::new(
-                    r"(?i)((?:PRIVATE-TOKEN|X-Api-Key|X-Bf-Vk|X-Burl-Webhook-Secret|X-Gitlab-Token):\s*)[^\s\x22']+",
+                    r"(?i)((?:PRIVATE-TOKEN|Api-Key|X-Api-Key|X-Bf-Vk|X-Goog-Api-Key|X-Litellm-Api-Key|X-Burl-Webhook-Secret|X-Gitlab-Token):\s*)[^\s\x22']+",
                 )
                 .unwrap(),
                 replacement: "${1}[REDACTED]",
@@ -126,6 +130,15 @@ impl SecretRedactor {
             "OPENAI_API_KEY",
             "BIFROST_API_KEY",
             "BIFROST_VIRTUAL_KEY",
+            "LITELLM_API_KEY",
+            "LITELLM_MASTER_KEY",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AZURE_AI_FOUNDRY_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "VERTEX_AI_API_KEY",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
             "BURL_LLM_API_KEY",
             "GITHUB_TOKEN",
             "GH_TOKEN",

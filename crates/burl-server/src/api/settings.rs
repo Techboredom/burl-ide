@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use burl_core::{
-    csv_escape_safe, starter_runtime_plugins, ActorContext, AgentKind, BurlError,
+    csv_escape_safe, starter_runtime_plugins, ActorContext, AgentKind, AutoSpawnConfig, BurlError,
     JobQueueLimitsConfig, SpendLimitsConfig, UsageAnalyticsResponse,
 };
 use crate::settings::WorkspaceLocationConfig;
@@ -1000,4 +1000,92 @@ pub(super) async fn update_job_limits(
         "limits": saved,
         "status": status,
     })))
+}
+
+pub(super) async fn get_auto_spawn_settings(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = state.settings.get_auto_spawn_config().await?;
+    Ok(Json(serde_json::json!({ "config": config })))
+}
+
+pub(super) async fn update_auto_spawn_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<AutoSpawnConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let saved = state.settings.set_auto_spawn_config(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.auto_spawn_updated",
+        Some("auto_spawn"),
+        Some("config"),
+        format!(
+            "Updated auto-create jobs settings (default_enabled={}, default_depth={}, default_children={}, hard_depth={}, hard_children={}, on_completion={}, next_project_task={})",
+            saved.default_enabled,
+            saved.default_max_depth,
+            saved.default_max_children,
+            saved.hard_max_depth,
+            saved.hard_max_children,
+            saved.auto_spawn_on_completion,
+            saved.auto_spawn_next_project_task
+        ),
+        serde_json::json!({ "config": saved }),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "config": saved })))
+}
+
+pub(super) async fn get_slurm_settings(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let resolved = state.slurm_cluster.effective_config().await?;
+    Ok(Json(serde_json::json!({ "config": resolved.public })))
+}
+
+pub(super) async fn update_slurm_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<burl_core::UpsertSlurmClusterConfigRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_system_admin(&actor)?;
+    let saved = state.settings.set_slurm_cluster_config(req).await?;
+    let ip = extract_client_ip(&state, &headers, Some(peer));
+    record_control_audit(
+        state.manager.store(),
+        Some(&actor),
+        "settings.slurm_updated",
+        Some("slurm_cluster"),
+        Some("config"),
+        format!(
+            "Updated SLURM cluster connector settings (enabled={}, transport={:?}, partition={:?})",
+            saved.enabled, saved.transport, saved.partition
+        ),
+        serde_json::json!({
+            "enabled": saved.enabled,
+            "transport": saved.transport,
+            "ssh_host": saved.ssh_host,
+            "partition": saved.partition,
+        }),
+        ip,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "config": saved })))
+}
+
+pub(super) async fn test_slurm_settings(
+    State(state): State<AppState>,
+    Extension(actor): Extension<ActorContext>,
+) -> Result<Json<burl_core::SlurmClusterTestResult>, ApiError> {
+    require_system_admin(&actor)?;
+    let res = state.slurm_cluster.test_connection().await?;
+    Ok(Json(res))
 }

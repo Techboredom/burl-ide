@@ -15,7 +15,7 @@ pub struct AppliedMigration {
     pub applied_at: String,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 18;
+pub const LATEST_SCHEMA_VERSION: i64 = 19;
 
 async fn ensure_sqlite_migrations_table(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -1201,6 +1201,93 @@ pub async fn run_sqlite_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigra
         );
     }
 
+    if !applied.contains(&19) {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| BurlError::Store(format!("begin sqlite migration 19 failed: {e}")))?;
+
+        let job_cols = sqlite_table_columns(&mut tx, "jobs").await?;
+        for (col, ddl) in [
+            (
+                "auto_spawn_jobs",
+                "ALTER TABLE jobs ADD COLUMN auto_spawn_jobs INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "auto_spawn_max_depth",
+                "ALTER TABLE jobs ADD COLUMN auto_spawn_max_depth INTEGER",
+            ),
+            (
+                "auto_spawn_max_children",
+                "ALTER TABLE jobs ADD COLUMN auto_spawn_max_children INTEGER",
+            ),
+            (
+                "parent_job_id",
+                "ALTER TABLE jobs ADD COLUMN parent_job_id TEXT",
+            ),
+            (
+                "spawn_depth",
+                "ALTER TABLE jobs ADD COLUMN spawn_depth INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "applied_to_project_at",
+                "ALTER TABLE jobs ADD COLUMN applied_to_project_at TEXT",
+            ),
+            (
+                "applied_commit_sha",
+                "ALTER TABLE jobs ADD COLUMN applied_commit_sha TEXT",
+            ),
+        ] {
+            if !job_cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!("sqlite migration 19 (jobs.{col}) failed: {e}"))
+                })?;
+            }
+        }
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_parent_job_id ON jobs(parent_job_id)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                BurlError::Store(format!(
+                    "sqlite migration 19 (idx_jobs_parent_job_id) failed: {e}"
+                ))
+            })?;
+
+        let tpl_cols = sqlite_table_columns(&mut tx, "user_templates").await?;
+        for (col, ddl) in [
+            (
+                "auto_spawn_jobs",
+                "ALTER TABLE user_templates ADD COLUMN auto_spawn_jobs INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "auto_spawn_max_depth",
+                "ALTER TABLE user_templates ADD COLUMN auto_spawn_max_depth INTEGER",
+            ),
+            (
+                "auto_spawn_max_children",
+                "ALTER TABLE user_templates ADD COLUMN auto_spawn_max_children INTEGER",
+            ),
+        ] {
+            if !tpl_cols.contains(col) {
+                sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                    BurlError::Store(format!(
+                        "sqlite migration 19 (user_templates.{col}) failed: {e}"
+                    ))
+                })?;
+            }
+        }
+
+        record_sqlite_migration(&mut tx, 19, "0019_auto_spawn_jobs").await?;
+        tx.commit()
+            .await
+            .map_err(|e| BurlError::Store(format!("commit sqlite migration 19 failed: {e}")))?;
+        info!(
+            version = 19,
+            name = "0019_auto_spawn_jobs",
+            "applied SQLite schema migration"
+        );
+    }
+
     list_sqlite_migrations(pool).await
 }
 
@@ -1917,6 +2004,32 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> Result<Vec<AppliedMigrati
         info!(
             version = 18,
             name = "0018_system_prompt",
+            "applied PostgreSQL schema migration"
+        );
+    }
+
+    if !applied.contains(&19) {
+        for ddl in [
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS auto_spawn_jobs BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS auto_spawn_max_depth INTEGER",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS auto_spawn_max_children INTEGER",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS parent_job_id TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS spawn_depth INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS applied_to_project_at TEXT",
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS applied_commit_sha TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_parent_job_id ON jobs(parent_job_id)",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS auto_spawn_jobs BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS auto_spawn_max_depth INTEGER",
+            "ALTER TABLE user_templates ADD COLUMN IF NOT EXISTS auto_spawn_max_children INTEGER",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.map_err(|e| {
+                BurlError::Store(format!("postgres migration 19 failed: {e}"))
+            })?;
+        }
+        record_pg_migration(&mut tx, 19, "0019_auto_spawn_jobs").await?;
+        info!(
+            version = 19,
+            name = "0019_auto_spawn_jobs",
             "applied PostgreSQL schema migration"
         );
     }
