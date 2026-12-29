@@ -387,6 +387,29 @@ fn resolve_docker_host_path_with(
     path.to_path_buf()
 }
 
+/// Network target resolved by a `JobRunner` for authenticated live app preview proxying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewEndpoint {
+    /// Local host loopback (`127.0.0.1` / `::1`).
+    Loopback,
+    /// Isolated remote container/Pod IP address (e.g. Kubernetes Pod IP).
+    PodIp(IpAddr),
+}
+
+/// A listening TCP port detected for a job's running processes or container/Pod.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedPort {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Origin of detection: `"job_process"`, `"terminal_pty"`, `"pod"`, or `"localhost"`.
+    pub source: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,27 +539,4 @@ mod tests {
             }
         );
     }
-}
-
-/// Network target resolved by a `JobRunner` for authenticated live app preview proxying.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PreviewEndpoint {
-    /// Local host loopback (`127.0.0.1` / `::1`).
-    Loopback,
-    /// Isolated remote container/Pod IP address (e.g. Kubernetes Pod IP).
-    PodIp(IpAddr),
-}
-
-/// A listening TCP port detected for a job's running processes or container/Pod.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DetectedPort {
-    pub port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    /// Origin of detection: `"job_process"`, `"terminal_pty"`, `"pod"`, or `"localhost"`.
-    pub source: String,
 }
