@@ -194,9 +194,21 @@ impl SlurmJobRunner {
                         return;
                     }
                     Ok(None) => {
-                        // Job has left squeue; re-check exit_code file and sacct.
-                        flush_log_lines(&log_path, &mut read_offset, &mut partial, &output_tx)
-                            .await;
+                        // Job has left squeue; re-check exit_code file and sacct, allowing brief
+                        // shared-filesystem flush lag (e.g. NFS/Lustre) if neither is visible yet.
+                        let mut final_code = None;
+                        for attempt in 0..4 {
+                            flush_log_lines(&log_path, &mut read_offset, &mut partial, &output_tx)
+                                .await;
+                            final_code = match read_exit_code_file(&exit_file).await {
+                                Some(c) => Some(c),
+                                None => query_sacct_exit_code(&sacct_bin, &slurm_id).await,
+                            };
+                            if final_code.is_some() || attempt == 3 {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        }
                         if !partial.is_empty() {
                             let _ = output_tx
                                 .send(OutputChunk {
@@ -205,10 +217,6 @@ impl SlurmJobRunner {
                                 })
                                 .await;
                         }
-                        let final_code = match read_exit_code_file(&exit_file).await {
-                            Some(c) => Some(c),
-                            None => query_sacct_exit_code(&sacct_bin, &slurm_id).await,
-                        };
                         active_map.lock().await.remove(&job_id);
                         let _ = exit_tx.send(Ok(final_code));
                         return;
@@ -917,29 +925,53 @@ mod tests {
         std::fs::create_dir_all(&worktrees).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
 
-        // Create mock `sbatch` that executes the batch script in the background and redirects to --output
+        // Create mock `sbatch` that executes the batch script in the background, records its PID
+        // so mock `squeue` reports RUNNING until it exits, and redirects output to --output.
         let mock_sbatch = bin_dir.join("sbatch");
         let mock_squeue = bin_dir.join("squeue");
+        let mock_sacct = bin_dir.join("sacct");
         let mock_scancel = bin_dir.join("scancel");
+        let pid_file = tmp.join("mock_slurm.pid");
 
         write_private_file(
             &mock_sbatch,
-            "#!/usr/bin/env bash\n\
-             OUT=\"\"\n\
-             SCRIPT=\"\"\n\
-             for a in \"$@\"; do\n\
-               case \"$a\" in\n\
-                 --output=*) OUT=\"${a#--output=}\" ;;\n\
-                 -*) ;;\n\
-                 *) SCRIPT=\"$a\" ;;\n\
-               esac\n\
-             done\n\
-             bash \"$SCRIPT\" >> \"$OUT\" 2>&1 &\n\
-             echo \"424242\"\n",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 OUT=\"\"\n\
+                 SCRIPT=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --output=*) OUT=\"${{a#--output=}}\" ;;\n\
+                     -*) ;;\n\
+                     *) SCRIPT=\"$a\" ;;\n\
+                   esac\n\
+                 done\n\
+                 bash \"$SCRIPT\" >> \"$OUT\" 2>&1 &\n\
+                 echo \"$!\" > {}\n\
+                 echo \"424242\"\n",
+                posix_quote(&pid_file.display().to_string())
+            ),
             0o755,
         )
         .unwrap();
-        write_private_file(&mock_squeue, "#!/usr/bin/env bash\nexit 0\n", 0o755).unwrap();
+        write_private_file(
+            &mock_squeue,
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 PID_FILE={}\n\
+                 if [ -f \"$PID_FILE\" ]; then\n\
+                   PID=$(cat \"$PID_FILE\")\n\
+                   if [ -n \"$PID\" ] && kill -0 \"$PID\" 2>/dev/null; then\n\
+                     echo \"RUNNING\"\n\
+                   fi\n\
+                 fi\n\
+                 exit 0\n",
+                posix_quote(&pid_file.display().to_string())
+            ),
+            0o755,
+        )
+        .unwrap();
+        write_private_file(&mock_sacct, "#!/usr/bin/env bash\nexit 0\n", 0o755).unwrap();
         write_private_file(&mock_scancel, "#!/usr/bin/env bash\nexit 0\n", 0o755).unwrap();
 
         let cfg = SlurmRunnerConfig {
@@ -947,7 +979,7 @@ mod tests {
             partition: Some("debug".into()),
             sbatch_bin: mock_sbatch.display().to_string(),
             squeue_bin: mock_squeue.display().to_string(),
-            sacct_bin: mock_squeue.display().to_string(),
+            sacct_bin: mock_sacct.display().to_string(),
             scancel_bin: mock_scancel.display().to_string(),
             poll_interval_secs: 1,
             ..Default::default()
